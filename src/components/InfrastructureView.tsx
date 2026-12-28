@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Server, Database, HardDrive, Cable, Map } from 'lucide-react';
+import { Server, Database, HardDrive, Cable, Map, ShieldCheck, Activity } from 'lucide-react';
 import type { InfrastructureStatusReport } from '../../server/infra/ports.ts';
 import { api } from '../lib/api.ts';
 import { formatLocalTime } from './format.ts';
@@ -10,6 +10,8 @@ interface InfrastructureViewProps {
 
 const COMPONENT_ICONS = {
   DATABASE: Database,
+  AUTH: ShieldCheck,
+  WORKER: Activity,
   PRESENCE_CACHE: Server,
   EVIDENCE_STORAGE: HardDrive,
   INTEGRATION_CONTRACT: Cable,

@@ -90,15 +90,22 @@ export default function App() {
 
   useEffect(() => {
     let alive = true;
-    Promise.all([api.getMeta(), api.listDemoUsers()])
-      .then(([m, u]) => {
+    api
+      .getMeta()
+      .then(async (m) => {
         if (!alive) return;
         setMeta(m);
-        setDemoUsers(u.users);
+        if (m.demoModeAllowed !== false) {
+          const u = await api.listDemoUsers();
+          if (!alive) return;
+          setDemoUsers(u.users);
+        } else {
+          setDemoUsers([]);
+        }
       })
       .catch((err) => {
         if (!alive) return;
-        setAuthError(err instanceof Error ? err.message : 'Unable to reach local Driver Platform API.');
+        setAuthError(err instanceof Error ? err.message : 'Unable to reach Driver Platform API.');
       })
       .finally(() => {
         if (alive) setLoadingBoot(false);

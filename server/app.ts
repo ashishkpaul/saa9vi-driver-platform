@@ -1,15 +1,18 @@
+import crypto from 'node:crypto';
 import express, { type Request, type Response, type NextFunction } from 'express';
-import type { LocalDurableStore } from './store/db.ts';
-import { defaultStore } from './store/db.ts';
+import { LocalDurableStore, defaultStore } from './store/db.ts';
+import { createSeedDatabase } from './store/seed.ts';
 import { INTEGRATION_CONTRACT, OPEN_GOVERNANCE_GATES } from '../shared/contract.ts';
 import { EVENT_TO_SAA9VI_MAPPING } from '../shared/stateMachine.ts';
 import {
   assertCanViewDelivery,
   assertCanViewDriver,
   assertCanViewPartner,
+  assertIsSuperAdmin,
   canViewDelivery,
   canViewDriver,
   canViewPartner,
+  countActiveSessionsForUser,
   DomainError,
   filterZonesForUser,
   getAllowedZoneIds,
@@ -62,7 +65,7 @@ import {
   updateZoneFullConfig,
   verifyPartnerDocument,
 } from './modules/admin/service.ts';
-import { getInfrastructureStatus } from './infra/status.ts';
+import { getInfrastructureStatus, getInfrastructureStatusAsync } from './infra/status.ts';
 import {
   createBackupExport,
   getPlatformSettings,
@@ -73,20 +76,42 @@ import {
   rollbackSettingsToVersion,
   updateSettingsSection,
 } from './modules/settings/service.ts';
-import { assertIsSuperAdmin, countActiveSessionsForUser } from './modules/auth/rbac.ts';
 import type { PlatformUser, SettingsSectionKey } from '../shared/types.ts';
-import { requireFirebaseAuth, type FirebaseAuthRequest } from '../src/middleware/auth.ts';
-import { isPostgresConfigured } from '../src/db/index.ts';
+import {
+  createFirebaseAuthMiddleware,
+  type FirebaseAuthRequest,
+  type FirebaseTokenVerifier,
+} from '../src/middleware/auth.ts';
+import {
+  checkDatabaseHealth,
+  getAppMode,
+  isDemoModeAllowed,
+  isPostgresConfigured,
+} from '../src/db/index.ts';
 import {
   createDurableSession,
+  generateSessionToken,
+  getActiveSessionCountsMap,
+  revokeAllDurableSessionsForUser,
   revokeDurableSession,
-  seedPostgresIfEmpty,
   upsertFirebaseUser,
-} from '../src/db/repository.ts';
+  validateDurableSession,
+} from '../src/db/authRepository.ts';
+import { runPgRead, withPgTransaction } from '../src/db/pgRepository.ts';
+import { getLatestWorkerHealth, runPgWorkerCycle } from '../src/db/pgWorker.ts';
 
-interface RequestWithRawBody extends Request {
+interface RequestWithContext extends Request {
   rawBody?: string;
   authUser?: PlatformUser;
+  authToken?: string;
+  correlationId?: string;
+}
+
+export interface ApiRouterOptions {
+  mode?: 'postgres' | 'local-store';
+  store?: LocalDurableStore;
+  allowDemoMode?: boolean;
+  firebaseVerifier?: FirebaseTokenVerifier;
 }
 
 function extractBearer(req: Request): string | undefined {
@@ -95,104 +120,327 @@ function extractBearer(req: Request): string | undefined {
   return header.slice(7).trim();
 }
 
-export function createApiRouter(store: LocalDurableStore = defaultStore): express.Router {
+function resolveOptions(arg?: LocalDurableStore | ApiRouterOptions) {
+  if (!arg) {
+    return {
+      mode: isPostgresConfigured() ? ('postgres' as const) : ('local-store' as const),
+      store: defaultStore,
+      allowDemoMode: isDemoModeAllowed(),
+      firebaseVerifier: undefined,
+    };
+  }
+  if (arg instanceof LocalDurableStore) {
+    return {
+      mode: 'local-store' as const,
+      store: arg,
+      allowDemoMode: true,
+      firebaseVerifier: undefined,
+    };
+  }
+  const mode = arg.mode ?? (arg.store ? 'local-store' : isPostgresConfigured() ? 'postgres' : 'local-store');
+  return {
+    mode,
+    store: arg.store ?? defaultStore,
+    allowDemoMode: arg.allowDemoMode ?? isDemoModeAllowed(),
+    firebaseVerifier: arg.firebaseVerifier,
+  };
+}
+
+function logError(correlationId: string, err: unknown, path: string, method: string) {
+  const message = err instanceof Error ? err.message : 'Unknown error';
+  const code = err instanceof DomainError ? err.code : 'INTERNAL_ERROR';
+  const status = err instanceof DomainError ? err.statusCode : 500;
+  if (status >= 500) {
+    console.error(
+      JSON.stringify({
+        level: 'error',
+        component: 'api',
+        correlationId,
+        method,
+        path,
+        status,
+        code,
+        error: message,
+        timestamp: new Date().toISOString(),
+      })
+    );
+  }
+}
+
+export function createApiRouter(storeOrOptions?: LocalDurableStore | ApiRouterOptions): express.Router {
+  const opts = resolveOptions(storeOrOptions);
+  const usePg = opts.mode === 'postgres';
+  const localStore = opts.store;
+  const allowDemo = opts.allowDemoMode;
+  const firebaseAuthMiddleware = createFirebaseAuthMiddleware(opts.firebaseVerifier);
+
   const router = express.Router();
+
+  // Correlation ID propagation
+  router.use((req: RequestWithContext, res: Response, next: NextFunction) => {
+    const incoming = req.header('X-Correlation-Id')?.trim();
+    const correlationId = incoming && incoming.length <= 64 ? incoming : `req_${crypto.randomBytes(6).toString('hex')}`;
+    req.correlationId = correlationId;
+    res.setHeader('X-Correlation-Id', correlationId);
+    next();
+  });
 
   router.use(
     express.json({
       limit: '1mb',
       verify: (req, _res, buf) => {
-        (req as RequestWithRawBody).rawBody = buf.toString('utf8');
+        (req as RequestWithContext).rawBody = buf.toString('utf8');
       },
     })
   );
 
-  const requireAuth = (req: RequestWithRawBody, _res: Response, next: NextFunction) => {
-    const db = store.read();
-    const sec = db.settings?.security;
-    const user = resolveSessionUser(extractBearer(req), db, {
-      sessionMaxAgeMinutes: sec?.sessionMaxAgeMinutes,
-      sessionIdleTimeoutMinutes: sec?.sessionIdleTimeoutMinutes,
-    });
-    if (!user) {
-      return next(new DomainError(401, 'UNAUTHENTICATED', 'Sign in with a valid demo session token.'));
+  // Unified transaction runners — ZERO JSON access when usePg === true.
+  const runRead = async <T,>(fn: (s: LocalDurableStore) => T | Promise<T>): Promise<T> => {
+    if (usePg) {
+      return runPgRead(fn);
     }
-    req.authUser = user;
-    next();
+    return fn(localStore);
   };
 
-  // Require mandatory HMAC-SHA256 signature verification on service-to-service endpoints
-  const requireSignedService = (req: RequestWithRawBody, _res: Response, next: NextFunction) => {
-    const db = store.read();
-    const rawBody = req.rawBody ?? '';
-    const check = verifySignedRequest({
-      timestampHeader: req.header('X-Timestamp'),
-      signatureHeader: req.header('X-Signature'),
-      rawBody,
-      seenSignatures: db.seenSignatures,
-    });
-    if (!check.valid) {
+  const runTx = async <T,>(
+    fn: (s: LocalDurableStore) => T | Promise<T>,
+    txOptions?: { allowReset?: boolean }
+  ): Promise<T> => {
+    if (usePg) {
+      return withPgTransaction(fn, {
+        allowReset: txOptions?.allowReset ? () => createSeedDatabase() : undefined,
+      });
+    }
+    return fn(localStore);
+  };
+
+  // Strict production vs demo gate
+  const requireDemoEnabled = (_req: Request, _res: Response, next: NextFunction) => {
+    if (!allowDemo) {
       return next(
         new DomainError(
-          401,
-          check.reason ?? 'INVALID_SIGNATURE',
-          `Service request signature rejected (${check.reason}). Live integration remains disabled.`
+          403,
+          'DEMO_MODE_DISABLED',
+          'Demo endpoints and fictional role selection are disabled in this environment.'
         )
       );
     }
-    if (check.signatureHex) {
-      store.runTransaction((tx) => {
-        tx.seenSignatures[`${req.header('X-Timestamp')}:${check.signatureHex}`] = new Date().toISOString();
-      });
-    }
     next();
   };
 
-  // Public metadata & demo user directory (fictional non-sensitive profiles only)
-  router.get('/meta', (_req, res) => {
-    const branding = getPublicBrandingConfig(store);
+  // Authentication middleware:
+  // - PostgreSQL mode ALWAYS validates durable SHA-256 session hashes in PostgreSQL `auth_sessions`
+  //   and live `platform_users` rows. NEVER consults process-local memory maps.
+  // - Local-store unit-test mode validates via in-memory demo session map.
+  const requireAuth = async (req: RequestWithContext, _res: Response, next: NextFunction) => {
+    try {
+      const token = extractBearer(req);
+      if (!token) {
+        return next(new DomainError(401, 'UNAUTHENTICATED', 'Authentication bearer token is required.'));
+      }
+
+      if (usePg) {
+        const sec = await runRead((s) => s.read().settings?.security);
+        const validated = await validateDurableSession(token, {
+          sessionMaxAgeMinutes: sec?.sessionMaxAgeMinutes,
+          sessionIdleTimeoutMinutes: sec?.sessionIdleTimeoutMinutes,
+        });
+        if (!validated) {
+          return next(new DomainError(401, 'UNAUTHENTICATED', 'Session is invalid, expired, or revoked.'));
+        }
+        req.authUser = validated.user;
+        req.authToken = token;
+        return next();
+      }
+
+      const db = localStore.read();
+      const sec = db.settings?.security;
+      const user = resolveSessionUser(token, db, {
+        sessionMaxAgeMinutes: sec?.sessionMaxAgeMinutes,
+        sessionIdleTimeoutMinutes: sec?.sessionIdleTimeoutMinutes,
+      });
+      if (!user) {
+        return next(new DomainError(401, 'UNAUTHENTICATED', 'Sign in with a valid session token.'));
+      }
+      req.authUser = user;
+      req.authToken = token;
+      next();
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  // Mandatory HMAC-SHA256 verification on service-to-service endpoints
+  const requireSignedService = async (req: RequestWithContext, _res: Response, next: NextFunction) => {
+    try {
+      const rawBody = req.rawBody ?? '';
+      await runTx((s) => {
+        const db = s.read();
+        const check = verifySignedRequest({
+          timestampHeader: req.header('X-Timestamp'),
+          signatureHeader: req.header('X-Signature'),
+          rawBody,
+          seenSignatures: db.seenSignatures,
+        });
+        if (!check.valid) {
+          throw new DomainError(
+            401,
+            check.reason ?? 'INVALID_SIGNATURE',
+            `Service request signature rejected (${check.reason}). Live integration remains disabled.`
+          );
+        }
+        if (check.signatureHex) {
+          s.runTransaction((tx) => {
+            tx.seenSignatures[`${req.header('X-Timestamp')}:${check.signatureHex}`] = new Date().toISOString();
+          });
+        }
+      });
+      next();
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  // ============================================================
+  // Liveness & Readiness Endpoints
+  // ============================================================
+
+  router.get('/health', (req: RequestWithContext, res) => {
     res.json({
-      appName: branding.platformName,
-      branding,
-      environment: 'DEMO_LOCAL_ONLY',
-      integrationContract: INTEGRATION_CONTRACT,
-      governanceGates: OPEN_GOVERNANCE_GATES,
-      eventMapping: EVENT_TO_SAA9VI_MAPPING,
-      demoModeNotice:
-        'Demo / Mock Mode only. No Vendure connection, no live Saa9vi Shipping integration, no real buyer data or payments.',
+      ok: true,
+      service: 'saa9vi-driver-platform-api',
+      mode: usePg ? 'POSTGRES' : 'LOCAL_STORE',
+      appMode: getAppMode(),
+      demoModeAllowed: allowDemo,
+      correlationId: req.correlationId,
+      timestamp: new Date().toISOString(),
     });
   });
 
-  router.get('/auth/demo-users', (_req, res) => {
-    const db = store.read();
-    res.json({
-      users: db.users.map((u) => ({
-        id: u.id,
-        name: u.name,
-        email: u.email,
-        role: u.role,
-        active: u.active,
-        assignedZoneIds: u.assignedZoneIds,
-        partnerId: u.partnerId,
-        driverId: u.driverId,
-        canOverride: u.canOverride,
-      })),
+  router.get('/ready', async (req: RequestWithContext, res) => {
+    if (!usePg) {
+      res.json({
+        ready: true,
+        mode: 'LOCAL_STORE',
+        demoModeAllowed: allowDemo,
+        database: { configured: false, connected: false, migrationStatus: 'LOCAL_DEMO_MODE' },
+        workers: [],
+        correlationId: req.correlationId,
+        checkedAt: new Date().toISOString(),
+      });
+      return;
+    }
+
+    const dbHealth = await checkDatabaseHealth();
+    let workers: Awaited<ReturnType<typeof getLatestWorkerHealth>> = [];
+    if (dbHealth.connected && dbHealth.requiredTablesPresent) {
+      try {
+        workers = await getLatestWorkerHealth();
+      } catch {
+        workers = [];
+      }
+    }
+
+    const ready = dbHealth.connected && dbHealth.requiredTablesPresent;
+    res.status(ready ? 200 : 503).json({
+      ready,
+      mode: 'POSTGRES',
+      appMode: getAppMode(),
+      demoModeAllowed: allowDemo,
+      database: {
+        configured: dbHealth.configured,
+        connected: dbHealth.connected,
+        latencyMs: dbHealth.latencyMs,
+        tableCount: dbHealth.tableCount,
+        requiredTablesPresent: dbHealth.requiredTablesPresent,
+        missingTables: dbHealth.missingTables,
+        migrationStatus: dbHealth.migrationStatus,
+        poolTotal: dbHealth.poolTotal,
+        poolIdle: dbHealth.poolIdle,
+        poolWaiting: dbHealth.poolWaiting,
+      },
+      workers,
+      correlationId: req.correlationId,
+      checkedAt: new Date().toISOString(),
     });
   });
 
-  router.post('/auth/demo-signin', (req, res, next) => {
+  // ============================================================
+  // Public metadata & Authentication Endpoints
+  // ============================================================
+
+  router.get('/meta', async (_req, res, next) => {
+    try {
+      const branding = await runRead((s) => getPublicBrandingConfig(s));
+      res.json({
+        appName: branding.platformName,
+        branding,
+        environment: usePg
+          ? allowDemo
+            ? 'POSTGRES_PREVIEW'
+            : 'POSTGRES_PRODUCTION'
+          : 'DEMO_LOCAL_ONLY',
+        demoModeAllowed: allowDemo,
+        integrationContract: INTEGRATION_CONTRACT,
+        governanceGates: OPEN_GOVERNANCE_GATES,
+        eventMapping: EVENT_TO_SAA9VI_MAPPING,
+        demoModeNotice: allowDemo
+          ? 'Live Saa9vi Shipping integration disabled. Demo role selection is explicitly enabled for preview inspection.'
+          : 'Production mode. Live Saa9vi Shipping integration remains disabled pending Stage 0 approval gates.',
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/auth/demo-users', requireDemoEnabled, async (_req, res, next) => {
+    try {
+      const users = await runRead((s) =>
+        s.read().users.map((u) => ({
+          id: u.id,
+          name: u.name,
+          email: u.email,
+          role: u.role,
+          active: u.active,
+          assignedZoneIds: u.assignedZoneIds,
+          partnerId: u.partnerId,
+          driverId: u.driverId,
+          canOverride: u.canOverride,
+        }))
+      );
+      res.json({ users });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/auth/demo-signin', requireDemoEnabled, async (req, res, next) => {
     try {
       const userId = String(req.body?.userId ?? '');
-      const result = store.runTransaction((db) => {
-        const user = db.users.find((u) => u.id === userId);
-        if (!user) return null;
-        if (!user.active) {
-          throw new DomainError(403, 'ACCOUNT_SUSPENDED', 'Account is suspended and cannot sign in.');
-        }
-        user.lastLoginAt = new Date().toISOString();
-        return { user: { ...user }, security: db.settings?.security };
-      });
-      if (!result) throw new DomainError(404, 'USER_NOT_FOUND', 'Demo user not found.');
+      const result = await runTx((s) =>
+        s.runTransaction((db) => {
+          const user = db.users.find((u) => u.id === userId);
+          if (!user) return null;
+          if (!user.active) {
+            throw new DomainError(403, 'ACCOUNT_SUSPENDED', 'Account is suspended and cannot sign in.');
+          }
+          user.lastLoginAt = new Date().toISOString();
+          return { user: { ...user }, security: db.settings?.security };
+        })
+      );
+      if (!result) throw new DomainError(404, 'USER_NOT_FOUND', 'User not found.');
+
+      if (usePg) {
+        const token = generateSessionToken();
+        const created = await createDurableSession(result.user.id, token, {
+          authProvider: 'DEMO_MODE',
+          sessionMaxAgeMinutes: result.security?.sessionMaxAgeMinutes,
+          allowMultipleSessionsPerUser: result.security?.allowMultipleSessionsPerUser,
+        });
+        res.json({ token, user: result.user, issuedAt: created.issuedAt });
+        return;
+      }
+
       const session = issueDemoSession(result.user, {
         allowMultipleSessionsPerUser: result.security?.allowMultipleSessionsPerUser,
       });
@@ -202,7 +450,7 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
     }
   });
 
-  router.post('/auth/firebase-signin', requireFirebaseAuth, async (req: FirebaseAuthRequest, res, next) => {
+  router.post('/auth/firebase-signin', firebaseAuthMiddleware, async (req: FirebaseAuthRequest, res, next) => {
     try {
       const decoded = req.firebaseUser!;
       const email = (decoded.email ?? '').trim().toLowerCase();
@@ -210,71 +458,95 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
         throw new DomainError(400, 'EMAIL_REQUIRED', 'Verified Google/Firebase account must include an email address.');
       }
 
-      let syncedUser: PlatformUser;
-      if (isPostgresConfigured()) {
-        await seedPostgresIfEmpty();
-        syncedUser = await upsertFirebaseUser(decoded.uid, email, decoded.name);
-      } else {
-        syncedUser = store.runTransaction((db) => {
-          const existing = db.users.find((u) => u.email.toLowerCase() === email);
-          if (existing) {
-            existing.lastLoginAt = new Date().toISOString();
-            return { ...existing };
-          }
-          const created: PlatformUser = {
-            id: `usr_fb_${decoded.uid.slice(0, 12)}`,
-            email,
-            name: (decoded.name ?? email.split('@')[0] ?? 'Operator').slice(0, 100),
-            role: 'ZONE_ADMIN',
-            active: true,
-            assignedRegionIds: [],
-            assignedZoneIds: [],
-            partnerId: null,
-            driverId: null,
-            canOverride: false,
-            lastLoginAt: new Date().toISOString(),
-            invitedBy: 'FIREBASE_AUTH',
-            statusReason: 'Authenticated via Google/Firebase; awaiting Super Admin role/zone assignment.',
-            createdAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
-          };
-          db.users.push(created);
-          return created;
+      if (usePg) {
+        const { user, createdPendingApproval } = await upsertFirebaseUser(decoded.uid, email, decoded.name);
+        if (createdPendingApproval) {
+          throw new DomainError(
+            403,
+            'ACCOUNT_PENDING_APPROVAL',
+            'Your account has been registered and is pending Super Admin approval and role assignment.'
+          );
+        }
+        if (!user.active) {
+          const isPending = user.statusReason?.startsWith('PENDING_APPROVAL');
+          throw new DomainError(
+            403,
+            isPending ? 'ACCOUNT_PENDING_APPROVAL' : 'ACCOUNT_SUSPENDED',
+            isPending
+              ? 'Your account is pending Super Admin approval and role assignment.'
+              : 'Account is suspended and cannot sign in.'
+          );
+        }
+
+        const sec = await runRead((s) => s.read().settings?.security);
+        const token = generateSessionToken();
+        const created = await createDurableSession(user.id, token, {
+          authProvider: 'FIREBASE',
+          sessionMaxAgeMinutes: sec?.sessionMaxAgeMinutes,
+          allowMultipleSessionsPerUser: sec?.allowMultipleSessionsPerUser,
         });
+        res.json({ token, user, issuedAt: created.issuedAt });
+        return;
       }
 
-      if (!syncedUser.active) {
-        throw new DomainError(403, 'ACCOUNT_SUSPENDED', 'Account is suspended and cannot sign in.');
-      }
-
-      const sec = store.read().settings?.security;
-      const session = issueDemoSession(syncedUser, {
-        allowMultipleSessionsPerUser: sec?.allowMultipleSessionsPerUser,
+      // Local-store unit test mode only
+      const synced = localStore.runTransaction((db) => {
+        const existing = db.users.find((u) => u.email.toLowerCase() === email);
+        if (existing) {
+          if (!existing.active) {
+            throw new DomainError(403, 'ACCOUNT_SUSPENDED', 'Account is suspended and cannot sign in.');
+          }
+          existing.lastLoginAt = new Date().toISOString();
+          return { user: { ...existing }, security: db.settings?.security };
+        }
+        const created: PlatformUser = {
+          id: `usr_fb_${decoded.uid.slice(0, 12)}`,
+          email,
+          name: (decoded.name ?? email.split('@')[0] ?? 'Applicant').slice(0, 100),
+          role: 'ZONE_ADMIN',
+          active: false,
+          assignedRegionIds: [],
+          assignedZoneIds: [],
+          partnerId: null,
+          driverId: null,
+          canOverride: false,
+          lastLoginAt: null,
+          invitedBy: 'FIREBASE_AUTH_SELF_SIGNIN',
+          statusReason: 'PENDING_APPROVAL: Awaiting Super Admin approval and scope assignment.',
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        };
+        db.users.push(created);
+        throw new DomainError(
+          403,
+          'ACCOUNT_PENDING_APPROVAL',
+          'Your account has been registered and is pending Super Admin approval and role assignment.'
+        );
       });
 
-      if (isPostgresConfigured()) {
-        await createDurableSession(syncedUser.id, session.token);
-      }
-
+      const session = issueDemoSession(synced.user, {
+        allowMultipleSessionsPerUser: synced.security?.allowMultipleSessionsPerUser,
+      });
       res.json(session);
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/auth/signout', async (req, res) => {
-    const token = extractBearer(req);
-    if (token) {
-      revokeSession(token);
-      if (isPostgresConfigured()) {
-        try {
-          await revokeDurableSession(token);
-        } catch (err) {
-          console.error('Durable session revocation failed during sign-out:', err);
+  router.post('/auth/signout', async (req, res, next) => {
+    try {
+      const token = extractBearer(req);
+      if (token) {
+        if (usePg) {
+          await revokeDurableSession(token, 'SIGN_OUT');
+        } else {
+          revokeSession(token);
         }
       }
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
     }
-    res.json({ ok: true });
   });
 
   // ============================================================
@@ -282,36 +554,36 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
   // (Always HMAC-SHA256 verified; live integration disabled)
   // ============================================================
 
-  router.post('/integration/v1/deliveries', requireSignedService, (req: RequestWithRawBody, res, next) => {
+  router.post('/integration/v1/deliveries', requireSignedService, async (req: RequestWithContext, res, next) => {
     try {
-      const result = executeCreateCommand(store, req.body, 'VALID', req.rawBody ?? '');
+      const result = await runTx((s) => executeCreateCommand(s, req.body, 'VALID', req.rawBody ?? ''));
       res.status(result.idempotentReplay ? 200 : 202).json(result);
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/integration/v1/deliveries/cancel', requireSignedService, (req: RequestWithRawBody, res, next) => {
+  router.post('/integration/v1/deliveries/cancel', requireSignedService, async (req: RequestWithContext, res, next) => {
     try {
-      const result = executeCancelCommand(store, req.body, 'VALID', req.rawBody ?? '');
+      const result = await runTx((s) => executeCancelCommand(s, req.body, 'VALID', req.rawBody ?? ''));
       res.status(200).json(result);
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/integration/v1/handover-verifiers', requireSignedService, (req: RequestWithRawBody, res, next) => {
+  router.post('/integration/v1/handover-verifiers', requireSignedService, async (req: RequestWithContext, res, next) => {
     try {
-      const result = executeSetHandoverVerifierCommand(store, req.body, 'VALID', req.rawBody ?? '');
+      const result = await runTx((s) => executeSetHandoverVerifierCommand(s, req.body, 'VALID', req.rawBody ?? ''));
       res.status(200).json(result);
     } catch (err) {
       next(err);
     }
   });
 
-  router.get('/integration/v1/deliveries/:ref', requireSignedService, (req, res, next) => {
+  router.get('/integration/v1/deliveries/:ref', requireSignedService, async (req, res, next) => {
     try {
-      const result = executeReadCommand(store, String(req.params.ref));
+      const result = await runRead((s) => executeReadCommand(s, String(req.params.ref)));
       res.json(result);
     } catch (err) {
       next(err);
@@ -322,95 +594,113 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
   // Protected Operations Console & Rider PWA Endpoints
   // ============================================================
 
-  router.get('/workspace', requireAuth, (req: RequestWithRawBody, res) => {
-    const user = req.authUser!;
-    const db = store.read();
-    const allowedZones = filterZonesForUser(user, db);
-    const allowedZoneSet = getAllowedZoneIds(user, db);
-
-    const partners = db.partners
-      .filter((p) => canViewPartner(user, p, db))
-      .map((p) => sanitizePartnerForViewer(p, user));
-    const drivers = db.drivers.filter((d) => canViewDriver(user, d, db));
-    const presence = store.listPresence().filter((p) => drivers.some((d) => d.id === p.driverId));
-
-    const deliveries = db.deliveries
-      .filter((d) => canViewDelivery(user, d, db))
-      .map((d) => toScopedDeliveryDTO(d, user, db.verifiers));
-
-    const deliveryIdSet = new Set(deliveries.map((d) => d.id));
-
-    const offers = db.offers.filter((o) => {
-      if (user.role === 'RIDER') return o.driverId === user.driverId;
-      if (user.role === 'PARTNER_ADMIN') {
-        const d = db.drivers.find((drv) => drv.id === o.driverId);
-        return Boolean(d && d.partnerId === user.partnerId);
-      }
-      return allowedZoneSet.has(o.zoneId);
-    });
-
-    const attempts = db.attempts.filter((a) => deliveryIdSet.has(a.deliveryId));
-    const evidence = db.evidence.filter((e) => deliveryIdSet.has(e.deliveryId));
-    const assignments = db.assignments.filter((a) => deliveryIdSet.has(a.deliveryId));
-    const trackingSamples = db.trackingSamples.filter((t) => deliveryIdSet.has(t.deliveryId));
-
-    // Ops-only views (never exposed to Partner Admin or Riders)
-    const isPlatformAdmin = user.role === 'SUPER_ADMIN' || user.role === 'REGIONAL_ADMIN' || user.role === 'ZONE_ADMIN';
-    const commandInbox = isPlatformAdmin ? db.commandInbox : [];
-    const outbox = isPlatformAdmin ? db.outbox : [];
-    const quarantine = isPlatformAdmin ? db.quarantine : [];
-    const reconciliationRuns = isPlatformAdmin ? db.reconciliationRuns : [];
-    const audit =
-      user.role === 'SUPER_ADMIN'
-        ? db.audit
-        : isPlatformAdmin
-          ? db.audit.filter((a) => a.targetType === 'DELIVERY' ? deliveryIdSet.has(a.targetId) : true).slice(0, 60)
-          : user.role === 'PARTNER_ADMIN'
-            ? db.audit.filter((a) => a.targetId === user.partnerId || deliveryIdSet.has(a.targetId))
-            : [];
-
-    // Isolated fake Saa9vi Shipping simulator records (visible only to Super Admin & Demo Rider testing helper note)
-    const fakeShippingInbox = user.role === 'SUPER_ADMIN' ? db.fakeShippingInbox : [];
-
-    res.json({
-      user,
-      regions: db.regions,
-      zones: allowedZones,
-      partners,
-      drivers,
-      presence,
-      deliveries,
-      offers,
-      attempts,
-      evidence,
-      assignments,
-      trackingSamples,
-      commandInbox,
-      outbox,
-      quarantine,
-      reconciliationRuns,
-      audit,
-      fakeShippingInbox,
-      platformUsers:
-        user.role === 'SUPER_ADMIN'
-          ? db.users.map((u) => ({ ...u, activeSessionCount: countActiveSessionsForUser(u.id) }))
-          : [],
-    });
-  });
-
-  // Control Centre summary & truthful infrastructure status
-  router.get('/control-centre/summary', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.get('/workspace', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      res.json(buildCommandCentreSummary(store, req.authUser!));
+      const user = req.authUser!;
+      const sessionCounts = usePg && user.role === 'SUPER_ADMIN' ? await getActiveSessionCountsMap() : null;
+
+      const payload = await runRead((s) => {
+        const db = s.read();
+        const allowedZones = filterZonesForUser(user, db);
+        const allowedZoneSet = getAllowedZoneIds(user, db);
+
+        const partners = db.partners
+          .filter((p) => canViewPartner(user, p, db))
+          .map((p) => sanitizePartnerForViewer(p, user));
+        const drivers = db.drivers.filter((d) => canViewDriver(user, d, db));
+        const presence = s.listPresence().filter((p) => drivers.some((d) => d.id === p.driverId));
+
+        const deliveries = db.deliveries
+          .filter((d) => canViewDelivery(user, d, db))
+          .map((d) => toScopedDeliveryDTO(d, user, db.verifiers));
+
+        const deliveryIdSet = new Set(deliveries.map((d) => d.id));
+
+        const offers = db.offers.filter((o) => {
+          if (user.role === 'RIDER') return o.driverId === user.driverId;
+          if (user.role === 'PARTNER_ADMIN') {
+            const d = db.drivers.find((drv) => drv.id === o.driverId);
+            return Boolean(d && d.partnerId === user.partnerId);
+          }
+          return allowedZoneSet.has(o.zoneId);
+        });
+
+        const attempts = db.attempts.filter((a) => deliveryIdSet.has(a.deliveryId));
+        const evidence = db.evidence.filter((e) => deliveryIdSet.has(e.deliveryId));
+        const assignments = db.assignments.filter((a) => deliveryIdSet.has(a.deliveryId));
+        const trackingSamples = db.trackingSamples.filter((t) => deliveryIdSet.has(t.deliveryId));
+
+        const isPlatformAdmin =
+          user.role === 'SUPER_ADMIN' || user.role === 'REGIONAL_ADMIN' || user.role === 'ZONE_ADMIN';
+        const commandInbox = isPlatformAdmin ? db.commandInbox : [];
+        const outbox = isPlatformAdmin ? db.outbox : [];
+        const quarantine = isPlatformAdmin ? db.quarantine : [];
+        const reconciliationRuns = isPlatformAdmin ? db.reconciliationRuns : [];
+        const audit =
+          user.role === 'SUPER_ADMIN'
+            ? db.audit
+            : isPlatformAdmin
+              ? db.audit
+                  .filter((a) => (a.targetType === 'DELIVERY' ? deliveryIdSet.has(a.targetId) : true))
+                  .slice(0, 60)
+              : user.role === 'PARTNER_ADMIN'
+                ? db.audit.filter((a) => a.targetId === user.partnerId || deliveryIdSet.has(a.targetId))
+                : [];
+
+        const fakeShippingInbox = user.role === 'SUPER_ADMIN' ? db.fakeShippingInbox : [];
+
+        return {
+          user,
+          regions: db.regions,
+          zones: allowedZones,
+          partners,
+          drivers,
+          presence,
+          deliveries,
+          offers,
+          attempts,
+          evidence,
+          assignments,
+          trackingSamples,
+          commandInbox,
+          outbox,
+          quarantine,
+          reconciliationRuns,
+          audit,
+          fakeShippingInbox,
+          platformUsers:
+            user.role === 'SUPER_ADMIN'
+              ? db.users.map((u) => ({
+                  ...u,
+                  activeSessionCount: sessionCounts
+                    ? (sessionCounts.get(u.id) ?? 0)
+                    : countActiveSessionsForUser(u.id),
+                }))
+              : [],
+        };
+      });
+
+      res.json(payload);
     } catch (err) {
       next(err);
     }
   });
 
-  router.get('/control-centre/infrastructure', requireAuth, (req: RequestWithRawBody, res, next) => {
+  // Control Centre summary & truthful infrastructure status
+  router.get('/control-centre/summary', requireAuth, async (req: RequestWithContext, res, next) => {
+    try {
+      const summary = await runRead((s) => buildCommandCentreSummary(s, req.authUser!));
+      res.json(summary);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/control-centre/infrastructure', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
       assertIsSuperAdmin(req.authUser!);
-      res.json(getInfrastructureStatus());
+      const status = usePg ? await getInfrastructureStatusAsync() : getInfrastructureStatus();
+      res.json(status);
     } catch (err) {
       next(err);
     }
@@ -426,64 +716,75 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
     'features',
   ]);
 
-  router.get('/settings', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.get('/settings', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
       res.setHeader('Cache-Control', 'no-store');
-      res.json({
-        settings: getPlatformSettings(store, req.authUser!),
-        history: getSettingsHistory(store, req.authUser!),
-      });
+      const data = await runRead((s) => ({
+        settings: getPlatformSettings(s, req.authUser!),
+        history: getSettingsHistory(s, req.authUser!),
+      }));
+      res.json(data);
     } catch (err) {
       next(err);
     }
   });
 
-  router.patch('/settings/:section', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.patch('/settings/:section', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
       const section = String(req.params.section) as SettingsSectionKey;
       if (!ALLOWED_SETTINGS_SECTIONS.has(section)) {
         throw new DomainError(400, 'INVALID_SETTINGS_SECTION', `Unknown settings section: ${section}`);
       }
-      const result = updateSettingsSection(store, section, req.authUser!, req.body);
+      const result = await runTx((s) => updateSettingsSection(s, section, req.authUser!, req.body));
       res.json(result);
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/settings/rollback', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.post('/settings/rollback', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      const result = rollbackSettingsToVersion(store, req.authUser!, req.body);
+      const result = await runTx((s) => rollbackSettingsToVersion(s, req.authUser!, req.body));
       res.json(result);
     } catch (err) {
       next(err);
     }
   });
 
-  // Demo Snapshot Export/Import (local JSON only; not production backup/DR; Super Admin only)
-  router.get('/backups', requireAuth, (req: RequestWithRawBody, res, next) => {
+  // Snapshot Export/Import (Super Admin only)
+  router.get('/backups', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
       res.setHeader('Cache-Control', 'no-store');
-      res.json({ backups: listBackupHistory(store, req.authUser!) });
+      const backups = await runRead((s) => listBackupHistory(s, req.authUser!));
+      res.json({ backups });
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/backups/export', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.post('/backups/export', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
       res.setHeader('Cache-Control', 'no-store');
-      const result = createBackupExport(store, req.authUser!, req.body);
+      const result = await runTx((s) => createBackupExport(s, req.authUser!, req.body));
       res.status(201).json(result);
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/backups/restore', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.post('/backups/restore', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
       res.setHeader('Cache-Control', 'no-store');
-      const result = restoreFromBackupSnapshot(store, req.authUser!, req.body);
+      const userIdsBefore = usePg ? await runRead((s) => s.read().users.map((u) => u.id)) : [];
+      const result = await runTx((s) => restoreFromBackupSnapshot(s, req.authUser!, req.body));
+      if (usePg) {
+        let revokedPg = 0;
+        for (const uid of userIdsBefore) {
+          revokedPg += await revokeAllDurableSessionsForUser(uid, 'BACKUP_RESTORE');
+        }
+        res.json({ ...result, revokedSessions: revokedPg });
+        return;
+      }
       res.json(result);
     } catch (err) {
       next(err);
@@ -491,45 +792,68 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
   });
 
   // User & Access Management (Super Admin only)
-  router.get('/admin/users', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.get('/admin/users', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      res.json({ users: listUsersWithSessions(store, req.authUser!) });
+      const counts = usePg ? await getActiveSessionCountsMap() : null;
+      const users = await runRead((s) =>
+        listUsersWithSessions(s, req.authUser!).map((u) => ({
+          ...u,
+          activeSessionCount: counts ? (counts.get(u.id) ?? 0) : u.activeSessionCount,
+        }))
+      );
+      res.json({ users });
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/admin/users', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.post('/admin/users', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      const user = createOrInviteUser(store, req.authUser!, req.body);
+      const user = await runTx((s) => createOrInviteUser(s, req.authUser!, req.body));
       res.status(201).json(user);
     } catch (err) {
       next(err);
     }
   });
 
-  router.patch('/admin/users/:userId', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.patch('/admin/users/:userId', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      const user = updateUserProfileAndAccess(store, String(req.params.userId), req.authUser!, req.body);
+      const userId = String(req.params.userId);
+      const user = await runTx((s) => updateUserProfileAndAccess(s, userId, req.authUser!, req.body));
+      if (usePg && req.body?.role !== undefined) {
+        await revokeAllDurableSessionsForUser(userId, 'ROLE_UPDATED');
+      }
       res.json(user);
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/admin/users/:userId/status', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.post('/admin/users/:userId/status', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
+      const userId = String(req.params.userId);
       const active = Boolean(req.body?.active);
-      const result = setUserActiveState(store, String(req.params.userId), active, req.authUser!, req.body);
+      const result = await runTx((s) => setUserActiveState(s, userId, active, req.authUser!, req.body));
+      if (usePg && !active) {
+        const revoked = await revokeAllDurableSessionsForUser(userId, 'ACCOUNT_SUSPENDED');
+        res.json({ ...result, revokedSessions: revoked });
+        return;
+      }
       res.json(result);
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/admin/users/:userId/revoke-sessions', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.post('/admin/users/:userId/revoke-sessions', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      const result = revokeUserSessionsAction(store, String(req.params.userId), req.authUser!, req.body);
+      const userId = String(req.params.userId);
+      const result = await runTx((s) => revokeUserSessionsAction(s, userId, req.authUser!, req.body));
+      if (usePg) {
+        const revoked = await revokeAllDurableSessionsForUser(userId, 'ADMIN_REVOKE_ALL');
+        res.json({ ...result, revokedSessions: revoked });
+        return;
+      }
       res.json(result);
     } catch (err) {
       next(err);
@@ -537,18 +861,18 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
   });
 
   // Regions (Super Admin only)
-  router.post('/regions', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.post('/regions', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      const region = createRegion(store, req.authUser!, req.body);
+      const region = await runTx((s) => createRegion(s, req.authUser!, req.body));
       res.status(201).json(region);
     } catch (err) {
       next(err);
     }
   });
 
-  router.patch('/regions/:regionId', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.patch('/regions/:regionId', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      const region = updateRegion(store, String(req.params.regionId), req.authUser!, req.body);
+      const region = await runTx((s) => updateRegion(s, String(req.params.regionId), req.authUser!, req.body));
       res.json(region);
     } catch (err) {
       next(err);
@@ -556,18 +880,18 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
   });
 
   // Zones
-  router.post('/zones', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.post('/zones', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      const zone = createOperationalZone(store, req.authUser!, req.body);
+      const zone = await runTx((s) => createOperationalZone(s, req.authUser!, req.body));
       res.status(201).json(zone);
     } catch (err) {
       next(err);
     }
   });
 
-  router.patch('/zones/:zoneId', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.patch('/zones/:zoneId', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      const zone = updateZoneFullConfig(store, String(req.params.zoneId), req.authUser!, req.body);
+      const zone = await runTx((s) => updateZoneFullConfig(s, String(req.params.zoneId), req.authUser!, req.body));
       res.json(zone);
     } catch (err) {
       next(err);
@@ -575,63 +899,55 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
   });
 
   // Partners
-  router.post('/partners/applications', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.post('/partners/applications', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      const partner = createPartnerApplication(store, req.authUser!, req.body);
+      const partner = await runTx((s) => createPartnerApplication(s, req.authUser!, req.body));
       res.status(201).json(partner);
     } catch (err) {
       next(err);
     }
   });
 
-  router.get('/partners/:partnerId', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.get('/partners/:partnerId', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      const db = store.read();
-      const partner = db.partners.find((p) => p.id === String(req.params.partnerId));
-      if (!partner) throw new DomainError(404, 'PARTNER_NOT_FOUND', 'Partner not found.');
-      assertCanViewPartner(req.authUser!, partner, db);
-      res.json(sanitizePartnerForViewer(partner, req.authUser!));
+      const partner = await runRead((s) => {
+        const db = s.read();
+        const found = db.partners.find((p) => p.id === String(req.params.partnerId));
+        if (!found) throw new DomainError(404, 'PARTNER_NOT_FOUND', 'Partner not found.');
+        assertCanViewPartner(req.authUser!, found, db);
+        return sanitizePartnerForViewer(found, req.authUser!);
+      });
+      res.json(partner);
     } catch (err) {
       next(err);
     }
   });
 
-  router.patch('/partners/:partnerId', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.patch('/partners/:partnerId', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      if (req.authUser!.role === 'PARTNER_ADMIN') {
-        const db = store.read();
-        if (db.settings?.features.partnerSelfProfileEditEnabled === false) {
-          throw new DomainError(
-            403,
-            'FEATURE_DISABLED',
-            'Partner self-service profile editing is currently disabled by Platform Settings.'
-          );
+      const partner = await runTx((s) => {
+        if (req.authUser!.role === 'PARTNER_ADMIN') {
+          const db = s.read();
+          if (db.settings?.features.partnerSelfProfileEditEnabled === false) {
+            throw new DomainError(
+              403,
+              'FEATURE_DISABLED',
+              'Partner self-service profile editing is currently disabled by Platform Settings.'
+            );
+          }
         }
-      }
-      const partner = updatePartnerProfile(store, String(req.params.partnerId), req.authUser!, req.body);
+        return updatePartnerProfile(s, String(req.params.partnerId), req.authUser!, req.body);
+      });
       res.json(partner);
     } catch (err) {
       next(err);
     }
   });
 
-  router.patch('/partners/:partnerId/internal-notes', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.patch('/partners/:partnerId/internal-notes', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      const partner = updatePartnerInternalNotes(store, String(req.params.partnerId), req.authUser!, req.body);
-      res.json(partner);
-    } catch (err) {
-      next(err);
-    }
-  });
-
-  router.post('/partners/:partnerId/documents/:docId/verify', requireAuth, (req: RequestWithRawBody, res, next) => {
-    try {
-      const partner = verifyPartnerDocument(
-        store,
-        String(req.params.partnerId),
-        String(req.params.docId),
-        req.authUser!,
-        req.body
+      const partner = await runTx((s) =>
+        updatePartnerInternalNotes(s, String(req.params.partnerId), req.authUser!, req.body)
       );
       res.json(partner);
     } catch (err) {
@@ -639,18 +955,33 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
     }
   });
 
-  router.post('/partners/:partnerId/approve', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.post('/partners/:partnerId/documents/:docId/verify', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      const partner = changePartnerStatus(store, String(req.params.partnerId), 'APPROVED', req.authUser!, req.body);
+      const partner = await runTx((s) =>
+        verifyPartnerDocument(s, String(req.params.partnerId), String(req.params.docId), req.authUser!, req.body)
+      );
+      res.json(partner);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/partners/:partnerId/approve', requireAuth, async (req: RequestWithContext, res, next) => {
+    try {
+      const partner = await runTx((s) =>
+        changePartnerStatus(s, String(req.params.partnerId), 'APPROVED', req.authUser!, req.body)
+      );
       res.json(sanitizePartnerForViewer(partner, req.authUser!));
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/partners/:partnerId/suspend', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.post('/partners/:partnerId/suspend', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      const partner = changePartnerStatus(store, String(req.params.partnerId), 'SUSPENDED', req.authUser!, req.body);
+      const partner = await runTx((s) =>
+        changePartnerStatus(s, String(req.params.partnerId), 'SUSPENDED', req.authUser!, req.body)
+      );
       res.json(sanitizePartnerForViewer(partner, req.authUser!));
     } catch (err) {
       next(err);
@@ -658,38 +989,45 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
   });
 
   // Drivers
-  router.get('/drivers/:driverId', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.get('/drivers/:driverId', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      const db = store.read();
-      const driver = db.drivers.find((d) => d.id === String(req.params.driverId));
-      if (!driver) throw new DomainError(404, 'DRIVER_NOT_FOUND', 'Driver not found.');
-      assertCanViewDriver(req.authUser!, driver, db);
+      const driver = await runRead((s) => {
+        const db = s.read();
+        const found = db.drivers.find((d) => d.id === String(req.params.driverId));
+        if (!found) throw new DomainError(404, 'DRIVER_NOT_FOUND', 'Driver not found.');
+        assertCanViewDriver(req.authUser!, found, db);
+        return found;
+      });
       res.json(driver);
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/drivers/:driverId/approve', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.post('/drivers/:driverId/approve', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      const driver = changeDriverStatus(store, String(req.params.driverId), 'APPROVED', req.authUser!, req.body);
+      const driver = await runTx((s) =>
+        changeDriverStatus(s, String(req.params.driverId), 'APPROVED', req.authUser!, req.body)
+      );
       res.json(driver);
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/drivers/:driverId/suspend', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.post('/drivers/:driverId/suspend', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      const driver = changeDriverStatus(store, String(req.params.driverId), 'SUSPENDED', req.authUser!, req.body);
+      const driver = await runTx((s) =>
+        changeDriverStatus(s, String(req.params.driverId), 'SUSPENDED', req.authUser!, req.body)
+      );
       res.json(driver);
     } catch (err) {
       next(err);
     }
   });
 
-  // Availability / presence (Redis boundary)
-  router.post('/presence', requireAuth, (req: RequestWithRawBody, res, next) => {
+  // Ephemeral availability / presence (future Redis boundary — never durable ledger)
+  router.post('/presence', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
       const user = req.authUser!;
       const targetDriverId = String(req.body?.driverId ?? user.driverId ?? '');
@@ -698,30 +1036,33 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
         throw new DomainError(400, 'INVALID_AVAILABILITY', 'Invalid availability status.');
       }
 
-      const db = store.read();
-      const driver = db.drivers.find((d) => d.id === targetDriverId);
-      if (!driver) throw new DomainError(404, 'DRIVER_NOT_FOUND', 'Driver not found.');
+      const updated = await runRead((s) => {
+        const db = s.read();
+        const driver = db.drivers.find((d) => d.id === targetDriverId);
+        if (!driver) throw new DomainError(404, 'DRIVER_NOT_FOUND', 'Driver not found.');
 
-      if (user.role === 'RIDER' && user.driverId !== driver.id) {
-        throw new DomainError(403, 'PRESENCE_DENIED', 'Riders can only update their own availability.');
-      }
-      if (user.role === 'PARTNER_ADMIN' && driver.partnerId !== user.partnerId) {
-        throw new DomainError(403, 'PRESENCE_DENIED', 'Partner admins can only update their own drivers.');
-      }
-      if (user.role === 'ZONE_ADMIN') {
-        assertCanViewDriver(user, driver, db);
-      }
+        if (user.role === 'RIDER' && user.driverId !== driver.id) {
+          throw new DomainError(403, 'PRESENCE_DENIED', 'Riders can only update their own availability.');
+        }
+        if (user.role === 'PARTNER_ADMIN' && driver.partnerId !== user.partnerId) {
+          throw new DomainError(403, 'PRESENCE_DENIED', 'Partner admins can only update their own drivers.');
+        }
+        if (user.role === 'ZONE_ADMIN') {
+          assertCanViewDriver(user, driver, db);
+        }
 
-      const prev = store.getPresence(driver.id);
-      const updated = {
-        driverId: driver.id,
-        availability: availability as 'OFFLINE' | 'AVAILABLE' | 'BUSY',
-        lastHeartbeatAt: new Date().toISOString(),
-        location: prev?.location ?? { lat: 12.9716, lng: 77.619, accuracyM: 18 },
-        locationUpdatedAt: prev?.locationUpdatedAt ?? new Date().toISOString(),
-        source: user.role === 'RIDER' ? ('RIDER_PWA' as const) : ('DEMO_SIMULATOR' as const),
-      };
-      store.setPresence(updated);
+        const prev = s.getPresence(driver.id);
+        const nextPresence = {
+          driverId: driver.id,
+          availability: availability as 'OFFLINE' | 'AVAILABLE' | 'BUSY',
+          lastHeartbeatAt: new Date().toISOString(),
+          location: prev?.location ?? { lat: 12.9716, lng: 77.619, accuracyM: 18 },
+          locationUpdatedAt: prev?.locationUpdatedAt ?? new Date().toISOString(),
+          source: user.role === 'RIDER' ? ('RIDER_PWA' as const) : ('DEMO_SIMULATOR' as const),
+        };
+        s.setPresence(nextPresence);
+        return nextPresence;
+      });
       res.json(updated);
     } catch (err) {
       next(err);
@@ -729,80 +1070,35 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
   });
 
   // Deliveries
-  router.get('/deliveries/:deliveryId', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.get('/deliveries/:deliveryId', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      const db = store.read();
-      const delivery = db.deliveries.find((d) => d.id === String(req.params.deliveryId));
-      if (!delivery) throw new DomainError(404, 'DELIVERY_NOT_FOUND', 'Delivery not found.');
-      assertCanViewDelivery(req.authUser!, delivery, db);
-      res.json(toScopedDeliveryDTO(delivery, req.authUser!, db.verifiers));
+      const dto = await runRead((s) => {
+        const db = s.read();
+        const delivery = db.deliveries.find((d) => d.id === String(req.params.deliveryId));
+        if (!delivery) throw new DomainError(404, 'DELIVERY_NOT_FOUND', 'Delivery not found.');
+        assertCanViewDelivery(req.authUser!, delivery, db);
+        return toScopedDeliveryDTO(delivery, req.authUser!, db.verifiers);
+      });
+      res.json(dto);
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/deliveries/:deliveryId/dispatch-offers', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.post('/deliveries/:deliveryId/dispatch-offers', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      const result = dispatchOffersForDelivery(store, String(req.params.deliveryId), req.authUser!);
+      const result = await runTx((s) => dispatchOffersForDelivery(s, String(req.params.deliveryId), req.authUser!));
       res.json(result);
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/offers/:offerId/respond', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.post('/offers/:offerId/respond', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
       const decision = req.body?.decision === 'ACCEPT' ? 'ACCEPT' : 'DECLINE';
-      const result = respondToOffer(store, String(req.params.offerId), decision, req.authUser!, req.body?.reason);
-      res.json(result);
-    } catch (err) {
-      next(err);
-    }
-  });
-
-  router.post('/deliveries/:deliveryId/pickup', requireAuth, (req: RequestWithRawBody, res, next) => {
-    try {
-      const result = confirmPickupAction(store, String(req.params.deliveryId), req.authUser!, req.body?.note);
-      res.json(result);
-    } catch (err) {
-      next(err);
-    }
-  });
-
-  router.post('/deliveries/:deliveryId/out-for-delivery', requireAuth, (req: RequestWithRawBody, res, next) => {
-    try {
-      const result = markOutForDeliveryAction(store, String(req.params.deliveryId), req.authUser!);
-      res.json(result);
-    } catch (err) {
-      next(err);
-    }
-  });
-
-  router.post('/deliveries/:deliveryId/attempt-failed', requireAuth, (req: RequestWithRawBody, res, next) => {
-    try {
-      const result = recordFailedAttemptAction(store, String(req.params.deliveryId), req.authUser!, req.body);
-      res.json(result);
-    } catch (err) {
-      next(err);
-    }
-  });
-
-  router.post('/deliveries/:deliveryId/verify-handover', requireAuth, (req: RequestWithRawBody, res, next) => {
-    try {
-      const result = verifyHandoverAction(store, String(req.params.deliveryId), req.authUser!, req.body);
-      res.json(result);
-    } catch (err) {
-      next(err);
-    }
-  });
-
-  router.post('/deliveries/:deliveryId/return-evidence', requireAuth, (req: RequestWithRawBody, res, next) => {
-    try {
-      const result = recordReturnEvidenceAction(
-        store,
-        String(req.params.deliveryId),
-        req.authUser!,
-        String(req.body?.reason ?? '')
+      const result = await runTx((s) =>
+        respondToOffer(s, String(req.params.offerId), decision, req.authUser!, req.body?.reason)
       );
       res.json(result);
     } catch (err) {
@@ -810,15 +1106,70 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
     }
   });
 
-  router.post('/deliveries/:deliveryId/cancel-decision', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.post('/deliveries/:deliveryId/pickup', requireAuth, async (req: RequestWithContext, res, next) => {
+    try {
+      const result = await runTx((s) =>
+        confirmPickupAction(s, String(req.params.deliveryId), req.authUser!, req.body?.note)
+      );
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/deliveries/:deliveryId/out-for-delivery', requireAuth, async (req: RequestWithContext, res, next) => {
+    try {
+      const result = await runTx((s) => markOutForDeliveryAction(s, String(req.params.deliveryId), req.authUser!));
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/deliveries/:deliveryId/attempt-failed', requireAuth, async (req: RequestWithContext, res, next) => {
+    try {
+      const result = await runTx((s) =>
+        recordFailedAttemptAction(s, String(req.params.deliveryId), req.authUser!, req.body)
+      );
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/deliveries/:deliveryId/verify-handover', requireAuth, async (req: RequestWithContext, res, next) => {
+    try {
+      const result = await runTx((s) =>
+        verifyHandoverAction(s, String(req.params.deliveryId), req.authUser!, req.body)
+      );
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/deliveries/:deliveryId/return-evidence', requireAuth, async (req: RequestWithContext, res, next) => {
+    try {
+      const result = await runTx((s) =>
+        recordReturnEvidenceAction(s, String(req.params.deliveryId), req.authUser!, String(req.body?.reason ?? ''))
+      );
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/deliveries/:deliveryId/cancel-decision', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
       const decision = req.body?.decision === 'ACKNOWLEDGE_CANCEL' ? 'ACKNOWLEDGE_CANCEL' : 'REFUSE_CANCEL';
-      const result = resolveCancelRequestAction(
-        store,
-        String(req.params.deliveryId),
-        decision,
-        req.authUser!,
-        String(req.body?.reason ?? 'Operational acknowledgement')
+      const result = await runTx((s) =>
+        resolveCancelRequestAction(
+          s,
+          String(req.params.deliveryId),
+          decision,
+          req.authUser!,
+          String(req.body?.reason ?? 'Operational acknowledgement')
+        )
       );
       res.json(result);
     } catch (err) {
@@ -826,48 +1177,54 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
     }
   });
 
-  router.post('/deliveries/:deliveryId/override', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.post('/deliveries/:deliveryId/override', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      const db = store.read();
-      if (db.settings?.features.adminOverrideEnabled === false) {
-        throw new DomainError(403, 'FEATURE_DISABLED', 'Admin override is disabled by Platform Settings.');
-      }
-      const minLen = db.settings?.security.requireOverrideReasonMinChars ?? 8;
-      if (String(req.body?.reason ?? '').trim().length < minLen) {
-        throw new DomainError(
-          400,
-          'OVERRIDE_REASON_TOO_SHORT',
-          `Override reason must be at least ${minLen} characters per current security policy.`
-        );
-      }
-      const result = applyAdminOverrideAction(store, String(req.params.deliveryId), req.authUser!, req.body);
+      const result = await runTx((s) => {
+        const db = s.read();
+        if (db.settings?.features.adminOverrideEnabled === false) {
+          throw new DomainError(403, 'FEATURE_DISABLED', 'Admin override is disabled by Platform Settings.');
+        }
+        const minLen = db.settings?.security.requireOverrideReasonMinChars ?? 8;
+        if (String(req.body?.reason ?? '').trim().length < minLen) {
+          throw new DomainError(
+            400,
+            'OVERRIDE_REASON_TOO_SHORT',
+            `Override reason must be at least ${minLen} characters per current security policy.`
+          );
+        }
+        return applyAdminOverrideAction(s, String(req.params.deliveryId), req.authUser!, req.body);
+      });
       res.json(result);
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/deliveries/:deliveryId/evidence', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.post('/deliveries/:deliveryId/evidence', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      const db = store.read();
-      const allowedMimes = db.settings?.evidencePrivacy.allowedMimeTypes;
-      if (allowedMimes && req.body?.mimeType && !allowedMimes.includes(req.body.mimeType)) {
-        throw new DomainError(
-          400,
-          'EVIDENCE_MIME_BLOCKED',
-          `Evidence MIME type ${String(req.body.mimeType)} is blocked by Evidence & Privacy settings.`
-        );
-      }
-      const evidence = submitEvidenceMetadata(store, String(req.params.deliveryId), req.authUser!, req.body);
+      const evidence = await runTx((s) => {
+        const db = s.read();
+        const allowedMimes = db.settings?.evidencePrivacy.allowedMimeTypes;
+        if (allowedMimes && req.body?.mimeType && !allowedMimes.includes(req.body.mimeType)) {
+          throw new DomainError(
+            400,
+            'EVIDENCE_MIME_BLOCKED',
+            `Evidence MIME type ${String(req.body.mimeType)} is blocked by Evidence & Privacy settings.`
+          );
+        }
+        return submitEvidenceMetadata(s, String(req.params.deliveryId), req.authUser!, req.body);
+      });
       res.status(201).json(evidence);
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/deliveries/:deliveryId/tracking', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.post('/deliveries/:deliveryId/tracking', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      const result = updateTrackingLocation(store, String(req.params.deliveryId), req.authUser!, req.body);
+      const result = await runTx((s) =>
+        updateTrackingLocation(s, String(req.params.deliveryId), req.authUser!, req.body)
+      );
       res.json(result);
     } catch (err) {
       next(err);
@@ -875,15 +1232,17 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
   });
 
   // Quarantine resolution
-  router.post('/quarantine/:id/resolve', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.post('/quarantine/:id/resolve', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
       const status = req.body?.status === 'RESOLVED' ? 'RESOLVED' : 'ACKNOWLEDGED';
-      const item = resolveQuarantinedEvent(
-        store,
-        String(req.params.id),
-        status,
-        req.authUser!,
-        String(req.body?.note ?? 'Reviewed in operations console')
+      const item = await runTx((s) =>
+        resolveQuarantinedEvent(
+          s,
+          String(req.params.id),
+          status,
+          req.authUser!,
+          String(req.body?.note ?? 'Reviewed in operations console')
+        )
       );
       res.json(item);
     } catch (err) {
@@ -891,109 +1250,177 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
     }
   });
 
-  // Worker cycle trigger & Demo Reset (Super Admin only)
-  router.post('/ops/run-worker-cycle', requireAuth, (req: RequestWithRawBody, res, next) => {
+  // Manual worker cycle trigger (Super Admin only)
+  router.post('/ops/run-worker-cycle', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      if (req.authUser!.role !== 'SUPER_ADMIN') {
-        throw new DomainError(403, 'OPS_DENIED', 'Only Super Admin can manually trigger a worker cycle.');
-      }
-      if (store.read().settings?.features.manualWorkerTriggerEnabled === false) {
+      assertIsSuperAdmin(req.authUser!);
+      const enabled = await runRead((s) => s.read().settings?.features.manualWorkerTriggerEnabled !== false);
+      if (!enabled) {
         throw new DomainError(403, 'FEATURE_DISABLED', 'Manual worker trigger is disabled by Platform Settings.');
       }
-      const summary = runWorkerCycle(store);
-      res.json(summary);
+      if (usePg) {
+        const summary = await runPgWorkerCycle(`api_trigger_${req.authUser!.id}`);
+        res.json(summary);
+        return;
+      }
+      res.json(runWorkerCycle(localStore));
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/demo/reset', requireAuth, (req: RequestWithRawBody, res, next) => {
+  // Demo-only reset & Fake Saa9vi Shipping simulator (hard-blocked when Demo Mode is disabled)
+  router.post('/demo/reset', requireDemoEnabled, requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      if (req.authUser!.role !== 'SUPER_ADMIN') {
-        throw new DomainError(403, 'RESET_DENIED', 'Only Super Admin can reset demo seed data.');
-      }
-      store.resetDemoData();
+      assertIsSuperAdmin(req.authUser!);
+      await runTx(
+        (s) => {
+          s.resetDemoData();
+        },
+        { allowReset: true }
+      );
       res.json({ ok: true });
     } catch (err) {
       next(err);
     }
   });
 
-  // Fake Saa9vi Shipping simulator routes (isolated Demo adapter; Super Admin only)
-  router.post('/demo/shipping/create', requireAuth, (req: RequestWithRawBody, res, next) => {
+  router.post('/demo/shipping/create', requireDemoEnabled, requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      if (req.authUser!.role !== 'SUPER_ADMIN') {
-        throw new DomainError(403, 'SIMULATOR_DENIED', 'Fake shipping simulator requires Super Admin demo role.');
-      }
-      if (store.read().settings?.features.fakeShippingSimulatorEnabled === false) {
-        throw new DomainError(403, 'FEATURE_DISABLED', 'Fake Saa9vi Shipping simulator is disabled by Feature Management.');
-      }
-      const result = simulateCreateDispatchFromFakeShipping(store, req.body);
+      assertIsSuperAdmin(req.authUser!);
+      const result = await runTx((s) => {
+        if (s.read().settings?.features.fakeShippingSimulatorEnabled === false) {
+          throw new DomainError(
+            403,
+            'FEATURE_DISABLED',
+            'Fake Saa9vi Shipping simulator is disabled by Feature Management.'
+          );
+        }
+        return simulateCreateDispatchFromFakeShipping(s, req.body);
+      });
       res.status(202).json(result);
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/demo/shipping/send-verifier/:deliveryId', requireAuth, (req: RequestWithRawBody, res, next) => {
-    try {
-      if (req.authUser!.role !== 'SUPER_ADMIN') {
-        throw new DomainError(403, 'SIMULATOR_DENIED', 'Fake shipping simulator requires Super Admin demo role.');
+  router.post(
+    '/demo/shipping/send-verifier/:deliveryId',
+    requireDemoEnabled,
+    requireAuth,
+    async (req: RequestWithContext, res, next) => {
+      try {
+        assertIsSuperAdmin(req.authUser!);
+        const result = await runTx((s) => {
+          if (s.read().settings?.features.fakeShippingSimulatorEnabled === false) {
+            throw new DomainError(
+              403,
+              'FEATURE_DISABLED',
+              'Fake Saa9vi Shipping simulator is disabled by Feature Management.'
+            );
+          }
+          return simulatePostShippedVerifierFromFakeShipping(s, String(req.params.deliveryId));
+        });
+        res.json(result);
+      } catch (err) {
+        next(err);
       }
-      if (store.read().settings?.features.fakeShippingSimulatorEnabled === false) {
-        throw new DomainError(403, 'FEATURE_DISABLED', 'Fake Saa9vi Shipping simulator is disabled by Feature Management.');
-      }
-      const result = simulatePostShippedVerifierFromFakeShipping(store, String(req.params.deliveryId));
-      res.json(result);
-    } catch (err) {
-      next(err);
     }
-  });
+  );
 
-  router.post('/demo/shipping/cancel/:dispatchRequestId', requireAuth, (req: RequestWithRawBody, res, next) => {
-    try {
-      if (req.authUser!.role !== 'SUPER_ADMIN') {
-        throw new DomainError(403, 'SIMULATOR_DENIED', 'Fake shipping simulator requires Super Admin demo role.');
+  router.post(
+    '/demo/shipping/cancel/:dispatchRequestId',
+    requireDemoEnabled,
+    requireAuth,
+    async (req: RequestWithContext, res, next) => {
+      try {
+        assertIsSuperAdmin(req.authUser!);
+        const payload = {
+          schemaVersion: 1 as const,
+          dispatchRequestId: String(req.params.dispatchRequestId),
+          reason: String(req.body?.reason ?? 'Simulated cancellation request from Saa9vi Shipping'),
+        };
+        const result = await runTx((s) => {
+          if (s.read().settings?.features.fakeShippingSimulatorEnabled === false) {
+            throw new DomainError(
+              403,
+              'FEATURE_DISABLED',
+              'Fake Saa9vi Shipping simulator is disabled by Feature Management.'
+            );
+          }
+          return executeCancelCommand(s, payload, 'VALID', JSON.stringify(payload));
+        });
+        res.json(result);
+      } catch (err) {
+        next(err);
       }
-      if (store.read().settings?.features.fakeShippingSimulatorEnabled === false) {
-        throw new DomainError(403, 'FEATURE_DISABLED', 'Fake Saa9vi Shipping simulator is disabled by Feature Management.');
+    }
+  );
+
+  router.get(
+    '/demo/shipping/simulated-code/:dispatchRequestId',
+    requireDemoEnabled,
+    requireAuth,
+    async (req: RequestWithContext, res, next) => {
+      try {
+        const rec = await runRead((s) =>
+          s.read().fakeShippingInbox.find((r) => r.dispatchRequestId === String(req.params.dispatchRequestId))
+        );
+        res.json({
+          dispatchRequestId: String(req.params.dispatchRequestId),
+          simulatedBuyerCode: rec?.simulatedPlaintextCode ?? null,
+          generation: rec?.simulatedVerifierGeneration ?? 0,
+          notice: 'Demo simulator readout only — represents the SMS/email code sent by Saa9vi to the buyer.',
+        });
+      } catch (err) {
+        next(err);
       }
-      const payload = {
-        schemaVersion: 1 as const,
-        dispatchRequestId: String(req.params.dispatchRequestId),
-        reason: String(req.body?.reason ?? 'Simulated cancellation request from Saa9vi Shipping'),
-      };
-      const result = executeCancelCommand(store, payload, 'VALID', JSON.stringify(payload));
-      res.json(result);
-    } catch (err) {
-      next(err);
     }
-  });
+  );
 
-  // Demo helper strictly for displaying the simulated buyer code inside the Rider PWA helper panel
-  router.get('/demo/shipping/simulated-code/:dispatchRequestId', requireAuth, (req: RequestWithRawBody, res, next) => {
-    try {
-      const db = store.read();
-      const rec = db.fakeShippingInbox.find((r) => r.dispatchRequestId === String(req.params.dispatchRequestId));
-      res.json({
-        dispatchRequestId: String(req.params.dispatchRequestId),
-        simulatedBuyerCode: rec?.simulatedPlaintextCode ?? null,
-        generation: rec?.simulatedVerifierGeneration ?? 0,
-        notice: 'Demo simulator readout only — represents the SMS/email code sent by Saa9vi to the buyer.',
-      });
-    } catch (err) {
-      next(err);
-    }
-  });
+  // Error handler with correlation ID & sanitized responses (never leaks SQL/credentials)
+  router.use((err: unknown, req: RequestWithContext, res: Response, _next: NextFunction) => {
+    const correlationId = req.correlationId ?? 'unknown';
+    logError(correlationId, err, req.path, req.method);
 
-  // Error handler
-  router.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof DomainError) {
-      res.status(err.statusCode).json({ error: { code: err.code, message: err.message } });
+      res.status(err.statusCode).json({
+        error: {
+          code: err.code,
+          message: err.message,
+          correlationId,
+        },
+      });
       return;
     }
-    const message = err instanceof Error ? err.message : 'Unexpected server error';
-    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message } });
+
+    const pgCode = (err as { code?: string; cause?: { code?: string } })?.code ??
+      (err as { cause?: { code?: string } })?.cause?.code;
+
+    if (pgCode === '23505') {
+      res.status(409).json({
+        error: { code: 'DUPLICATE_RECORD', message: 'A record with the same unique key already exists.', correlationId },
+      });
+      return;
+    }
+    if (pgCode === '23503') {
+      res.status(400).json({
+        error: {
+          code: 'FOREIGN_KEY_VIOLATION',
+          message: 'Referenced record does not exist or cannot be removed.',
+          correlationId,
+        },
+      });
+      return;
+    }
+
+    res.status(500).json({
+      error: {
+        code: 'INTERNAL_ERROR',
+        message: 'An unexpected server error occurred. Please try again later.',
+        correlationId,
+      },
+    });
   });
 
   return router;

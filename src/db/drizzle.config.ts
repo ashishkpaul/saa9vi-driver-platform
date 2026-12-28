@@ -11,7 +11,13 @@ const password = process.env['SQL_ADMIN_PASSWORD'];
 if (!sqlHost) throw new Error('SQL_HOST must be set in environment variables.');
 if (!sqlDbName) throw new Error('SQL_DB_NAME must be set in environment variables.');
 if (!user) throw new Error('SQL_ADMIN_USER must be set in environment variables.');
-if (!password) throw new Error('SQL_ADMIN_PASSWORD must be set in environment variables.');
+if (password === undefined) throw new Error('SQL_ADMIN_PASSWORD must be set in environment variables.');
+
+const sslMode = process.env['SQL_SSL']?.trim().toLowerCase();
+const ssl =
+  sslMode === 'true' || sslMode === 'require'
+    ? { rejectUnauthorized: process.env['SQL_SSL_REJECT_UNAUTHORIZED'] !== 'false' }
+    : false;
 
 export default defineConfig({
   schema: './src/db/schema.ts',
@@ -20,10 +26,11 @@ export default defineConfig({
   schemaFilter: ['public'],
   dbCredentials: {
     host: sqlHost,
+    port: process.env['SQL_PORT'] ? Number(process.env['SQL_PORT']) : 5432,
     user,
     password,
     database: sqlDbName,
-    ssl: false,
+    ssl,
   },
   verbose: true,
 });

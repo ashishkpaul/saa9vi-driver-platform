@@ -120,11 +120,17 @@ export const authSessions = pgTable(
     userId: text('user_id')
       .notNull()
       .references(() => platformUsers.id, { onDelete: 'cascade' }),
+    authProvider: text('auth_provider').notNull().default('FIREBASE'),
     issuedAt: timestamp('issued_at', { withTimezone: true }).notNull().defaultNow(),
     lastSeenAt: timestamp('last_seen_at', { withTimezone: true }).notNull().defaultNow(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull().defaultNow(),
     revokedAt: timestamp('revoked_at', { withTimezone: true }),
+    revokedReason: text('revoked_reason'),
   },
-  (table) => [index('idx_auth_sessions_user').on(table.userId)]
+  (table) => [
+    index('idx_auth_sessions_user').on(table.userId),
+    index('idx_auth_sessions_active').on(table.userId, table.revokedAt, table.expiresAt),
+  ]
 );
 
 export const deliveries = pgTable(
@@ -300,11 +306,13 @@ export const outboxEvents = pgTable(
     attempts: integer('attempts').notNull().default(0),
     maxAttempts: integer('max_attempts').notNull().default(5),
     nextRetryAt: timestamp('next_retry_at', { withTimezone: true }).notNull().defaultNow(),
+    lockedAt: timestamp('locked_at', { withTimezone: true }),
+    lockedBy: text('locked_by'),
     lastError: text('last_error'),
     publishedAt: timestamp('published_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
-  (table) => [index('idx_outbox_pending').on(table.status, table.nextRetryAt)]
+  (table) => [index('idx_outbox_pending').on(table.status, table.nextRetryAt, table.lockedAt)]
 );
 
 export const quarantinedEvents = pgTable('quarantined_events', {
@@ -411,3 +419,14 @@ export const backupRecords = pgTable('backup_records', {
     .notNull(),
   note: text('note').notNull(),
 });
+
+export const workerHeartbeats = pgTable('worker_heartbeats', {
+  workerId: text('worker_id').primaryKey(),
+  startedAt: timestamp('started_at', { withTimezone: true }).notNull().defaultNow(),
+  lastHeartbeatAt: timestamp('last_heartbeat_at', { withTimezone: true }).notNull().defaultNow(),
+  lastCycleAt: timestamp('last_cycle_at', { withTimezone: true }),
+  lastStatus: text('last_status').notNull().default('HEALTHY'),
+  lastSummaryJson: jsonb('last_summary_json').$type<Record<string, unknown>>(),
+  lastError: text('last_error'),
+});
+

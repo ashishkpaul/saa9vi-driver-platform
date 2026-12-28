@@ -83,6 +83,7 @@ export interface MetaResponse {
     settingsVersion: number;
   };
   environment: string;
+  demoModeAllowed?: boolean;
   integrationContract: {
     mode: string;
     liveIntegrationEnabled: boolean;
