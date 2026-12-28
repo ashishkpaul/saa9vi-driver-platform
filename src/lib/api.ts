@@ -138,18 +138,23 @@ export const api = {
   // Global Settings & Configuration Centre
   getSettings: () =>
     request<{ settings: PlatformSettings; history: SettingsRevision[] }>('/settings'),
-  updateSettingsSection: (section: SettingsSectionKey, data: Record<string, unknown>, reason: string) =>
-    request<{ settings: PlatformSettings; revision: SettingsRevision }>(`/settings/${section}`, {
+  updateSettingsSection: (
+    section: SettingsSectionKey,
+    data: Record<string, unknown>,
+    reason: string,
+    expectedVersion?: number
+  ) =>
+    request<{ settings: PlatformSettings; revision: SettingsRevision; warnings?: string[] }>(`/settings/${section}`, {
       method: 'PATCH',
-      body: JSON.stringify({ data, reason }),
+      body: JSON.stringify({ data, reason, expectedVersion }),
     }),
-  rollbackSettings: (targetVersion: number, reason: string) =>
-    request<{ settings: PlatformSettings; revision: SettingsRevision }>('/settings/rollback', {
+  rollbackSettings: (targetVersion: number, reason: string, expectedVersion?: number) =>
+    request<{ settings: PlatformSettings; revision: SettingsRevision; warnings?: string[] }>('/settings/rollback', {
       method: 'POST',
-      body: JSON.stringify({ targetVersion, reason }),
+      body: JSON.stringify({ targetVersion, reason, expectedVersion }),
     }),
 
-  // Backups & Recovery
+  // Demo Snapshot Export/Import (local JSON only; not production backup/DR)
   listBackups: () => request<{ backups: BackupSnapshotRecord[] }>('/backups'),
   exportBackup: (label: string, note?: string) =>
     request<{ record: BackupSnapshotRecord; database: Record<string, unknown> }>('/backups/export', {
@@ -159,15 +164,18 @@ export const api = {
   restoreBackup: (body: {
     database: Record<string, unknown>;
     expectedChecksumSha256?: string;
+    expectedSettingsVersion?: number;
     reason: string;
   }) =>
-    request<{ ok: true; checksumSha256: string; restoredCounts: BackupSnapshotRecord['recordCounts'] }>(
-      '/backups/restore',
-      {
-        method: 'POST',
-        body: JSON.stringify(body),
-      }
-    ),
+    request<{
+      ok: true;
+      checksumSha256: string;
+      restoredCounts: BackupSnapshotRecord['recordCounts'];
+      revokedSessions: number;
+    }>('/backups/restore', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
 
   // Users & Access
   listUsers: () => request<{ users: PlatformUserDTO[] }>('/admin/users'),

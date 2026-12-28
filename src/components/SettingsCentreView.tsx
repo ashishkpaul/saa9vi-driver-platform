@@ -1,5 +1,13 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { Download, RotateCcw, Upload, Lock } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  Download,
+  Lock,
+  RotateCcw,
+  Search,
+  Upload,
+  X,
+} from 'lucide-react';
 import type {
   BackupSnapshotRecord,
   PlatformSettings,
@@ -16,10 +24,15 @@ interface SettingsCentreViewProps {
   onError: (msg: string) => void;
 }
 
-type SettingsTab =
-  | SettingsSectionKey
-  | 'backups'
-  | 'history';
+type SettingsTab = SettingsSectionKey | 'backups' | 'history';
+
+type GovernanceStatus =
+  | 'ACTIVE_ENFORCED'
+  | 'DEMO_LOCAL_ONLY'
+  | 'PENDING_IDP'
+  | 'PENDING_LEGAL'
+  | 'PENDING_CONTRACT'
+  | 'NOT_CONFIGURED';
 
 const MIME_OPTIONS: Array<'image/jpeg' | 'image/png' | 'image/webp' | 'text/plain'> = [
   'image/jpeg',
@@ -28,16 +41,103 @@ const MIME_OPTIONS: Array<'image/jpeg' | 'image/png' | 'image/webp' | 'text/plai
   'text/plain',
 ];
 
-const TAB_LIST: Array<{ key: SettingsTab; label: string }> = [
-  { key: 'application', label: 'Application & Branding' },
-  { key: 'operationalPolicy', label: 'Operational Policies' },
-  { key: 'security', label: 'Security & Sessions' },
-  { key: 'notifications', label: 'Internal Notifications' },
-  { key: 'evidencePrivacy', label: 'Evidence & Privacy' },
-  { key: 'features', label: 'Feature Management' },
-  { key: 'backups', label: 'Backup & Recovery' },
-  { key: 'history', label: 'History & Rollback' },
+const TAB_LIST: Array<{ key: SettingsTab; label: string; status: GovernanceStatus }> = [
+  { key: 'application', label: 'Application & Branding', status: 'ACTIVE_ENFORCED' },
+  { key: 'operationalPolicy', label: 'Operational Policies', status: 'ACTIVE_ENFORCED' },
+  { key: 'security', label: 'Security & Sessions', status: 'PENDING_IDP' },
+  { key: 'notifications', label: 'Internal Notifications', status: 'ACTIVE_ENFORCED' },
+  { key: 'evidencePrivacy', label: 'Evidence & Privacy', status: 'PENDING_LEGAL' },
+  { key: 'features', label: 'Feature Management', status: 'ACTIVE_ENFORCED' },
+  { key: 'backups', label: 'Demo Snapshot Export/Import', status: 'NOT_CONFIGURED' },
+  { key: 'history', label: 'History & Rollback', status: 'ACTIVE_ENFORCED' },
 ];
+
+const STATUS_LABEL: Record<GovernanceStatus, string> = {
+  ACTIVE_ENFORCED: 'Active / enforced',
+  DEMO_LOCAL_ONLY: 'Demo local only',
+  PENDING_IDP: 'Partial — pending production IdP',
+  PENDING_LEGAL: 'Partial — pending Legal sign-off',
+  PENDING_CONTRACT: 'Locked — pending contract freeze',
+  NOT_CONFIGURED: 'DR not configured — local snapshot only',
+};
+
+const SETTINGS_INDEX: Array<{
+  label: string;
+  description: string;
+  tab: SettingsTab;
+  status: GovernanceStatus;
+  keywords: string;
+}> = [
+  { label: 'Platform name & control centre label', description: 'Shell header and metadata branding', tab: 'application', status: 'ACTIVE_ENFORCED', keywords: 'brand title logo name' },
+  { label: 'Primary accent color (hex)', description: 'Enterprise theme accent with live preview', tab: 'application', status: 'ACTIVE_ENFORCED', keywords: 'color hex theme accent' },
+  { label: 'Default locale & timezone', description: 'Formatting region and clock zone', tab: 'application', status: 'ACTIVE_ENFORCED', keywords: 'locale timezone en-in ist' },
+  { label: 'Demo Mode header notice', description: 'Toggle top live-integration-disabled banner', tab: 'application', status: 'DEMO_LOCAL_ONLY', keywords: 'banner demo notice' },
+  { label: 'Max local distance cap (<= 7 km)', description: 'Operational cap separate from commercial DispatchZoneConfig', tab: 'operationalPolicy', status: 'ACTIVE_ENFORCED', keywords: 'distance 7km cap radius' },
+  { label: 'Acceptance window & max attempts', description: 'Offer expiry and physical delivery retry policy', tab: 'operationalPolicy', status: 'ACTIVE_ENFORCED', keywords: 'offer acceptance attempts retries' },
+  { label: 'Handover wrong-code limit & lockout', description: 'Brute-force lock threshold and cooldown duration', tab: 'operationalPolicy', status: 'ACTIVE_ENFORCED', keywords: 'otp code lockout handover' },
+  { label: 'BUYER_PIN proximity radius', description: 'Geo-verification radius for buyer pin handovers', tab: 'operationalPolicy', status: 'ACTIVE_ENFORCED', keywords: 'proximity pin gps radius meters' },
+  { label: 'Auto-mask PII on terminal states', description: 'Mask recipient contact details once delivery finishes', tab: 'operationalPolicy', status: 'ACTIVE_ENFORCED', keywords: 'pii mask privacy terminal' },
+  { label: 'Authentication mode (locked)', description: 'DEMO_USER_SELECTION_ONLY until IdP integration', tab: 'security', status: 'PENDING_IDP', keywords: 'auth login idp sso locked' },
+  { label: 'Session max age & idle timeout', description: 'Actively enforced bearer token expiry windows', tab: 'security', status: 'ACTIVE_ENFORCED', keywords: 'session timeout max age idle expiry' },
+  { label: 'Allow multiple concurrent sessions', description: 'Revoke previous session on sign-in when disabled', tab: 'security', status: 'ACTIVE_ENFORCED', keywords: 'single session concurrent' },
+  { label: 'Override reason minimum length', description: 'Minimum characters enforced on /override endpoint', tab: 'security', status: 'ACTIVE_ENFORCED', keywords: 'override reason chars security' },
+  { label: 'Target MFA policy', description: 'Documented target policy — pending production IdP', tab: 'security', status: 'PENDING_IDP', keywords: 'mfa 2fa policy idp' },
+  { label: 'In-app ops alerts & outbox threshold', description: 'Command Centre critical, quarantine, and backlog alerts', tab: 'notifications', status: 'ACTIVE_ENFORCED', keywords: 'alerts notifications outbox backlog quarantine' },
+  { label: 'External email & webhook channels', description: 'Disabled until SMTP / webhook signing is configured', tab: 'notifications', status: 'NOT_CONFIGURED', keywords: 'email smtp webhook digest' },
+  { label: 'Allowed evidence MIME types', description: 'Enforced server-side on /evidence uploads', tab: 'evidencePrivacy', status: 'ACTIVE_ENFORCED', keywords: 'mime jpeg png webp evidence upload' },
+  { label: 'Drop PII mask delay & retention days', description: 'Cross-section validated — final policy pending Legal', tab: 'evidencePrivacy', status: 'PENDING_LEGAL', keywords: 'retention mask delay legal days' },
+  { label: 'Storage encryption & hash (locked)', description: 'SHA-256 metadata digest; S3 not active in Demo Mode', tab: 'evidencePrivacy', status: 'NOT_CONFIGURED', keywords: 'sha256 encryption s3 storage locked' },
+  { label: 'Audited Super Admin override flag', description: 'Security-sensitive switch gating /override endpoint', tab: 'features', status: 'ACTIVE_ENFORCED', keywords: 'feature override security flag' },
+  { label: 'Rider proximity enforcement flag', description: 'Security-sensitive BUYER_PIN check flag', tab: 'features', status: 'ACTIVE_ENFORCED', keywords: 'feature proximity gps security' },
+  { label: 'Live Saa9vi Shipping integration (locked)', description: 'Hard-locked false pending contract freeze & DB/auth', tab: 'features', status: 'PENDING_CONTRACT', keywords: 'live saa9vi integration locked flag' },
+  { label: 'Fake simulator, manual worker & partner edit', description: 'Operational and demo switches gating API routes', tab: 'features', status: 'ACTIVE_ENFORCED', keywords: 'simulator worker partner edit flag' },
+  { label: 'Demo Snapshot Export/Import (local JSON)', description: 'Checksummed local store export/import — not DR', tab: 'backups', status: 'DEMO_LOCAL_ONLY', keywords: 'snapshot export import json backup' },
+  { label: 'Production Backup & DR Status', description: 'NOT_CONFIGURED / PENDING_POSTGRESQL', tab: 'backups', status: 'NOT_CONFIGURED', keywords: 'backup dr pitr postgres recovery' },
+  { label: 'Configuration diff & forward rollback', description: 'Side-by-side version comparison and history export', tab: 'history', status: 'ACTIVE_ENFORCED', keywords: 'history diff compare rollback export' },
+];
+
+const DIFF_SECTIONS: SettingsSectionKey[] = [
+  'application',
+  'operationalPolicy',
+  'security',
+  'notifications',
+  'evidencePrivacy',
+  'features',
+];
+
+function computeSettingsDiff(
+  fromSnap: PlatformSettings,
+  toSnap: PlatformSettings
+): Array<{ path: string; before: unknown; after: unknown }> {
+  const rows: Array<{ path: string; before: unknown; after: unknown }> = [];
+  for (const section of DIFF_SECTIONS) {
+    const a = (fromSnap[section] ?? {}) as unknown as Record<string, unknown>;
+    const b = (toSnap[section] ?? {}) as unknown as Record<string, unknown>;
+    const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+    for (const key of Array.from(keys).sort()) {
+      if (JSON.stringify(a[key]) !== JSON.stringify(b[key])) {
+        rows.push({
+          path: `${section}.${key}`,
+          before: a[key],
+          after: b[key],
+        });
+      }
+    }
+  }
+  return rows;
+}
+
+function downloadJsonFile(filename: string, payload: unknown): void {
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
 
 export function SettingsCentreView({
   onBrandingChanged,
@@ -50,6 +150,8 @@ export function SettingsCentreView({
   const [backups, setBackups] = useState<BackupSnapshotRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [warnings, setWarnings] = useState<string[]>([]);
 
   // Editable draft copy per section
   const [appDraft, setAppDraft] = useState<PlatformSettings['application'] | null>(null);
@@ -60,13 +162,18 @@ export function SettingsCentreView({
   const [featDraft, setFeatDraft] = useState<PlatformSettings['features'] | null>(null);
   const [reason, setReason] = useState('');
 
-  // Backup export/restore state
+  // Demo snapshot export/import state
   const [backupLabel, setBackupLabel] = useState('');
   const [backupNote, setBackupNote] = useState('');
   const [restoreJson, setRestoreJson] = useState('');
+  const [restoreFileName, setRestoreFileName] = useState('');
   const [restoreChecksum, setRestoreChecksum] = useState('');
-  const [restoreReason, setRestoreReason] = useState('');
+  const [restoreConfirmOpen, setRestoreConfirmOpen] = useState(false);
   const [rollbackTarget, setRollbackTarget] = useState<SettingsRevision | null>(null);
+
+  // Version diff selection
+  const [diffFromVersion, setDiffFromVersion] = useState<number | ''>('');
+  const [diffToVersion, setDiffToVersion] = useState<number | ''>('');
 
   const hydrateDrafts = (s: PlatformSettings) => {
     setAppDraft({ ...s.application });
@@ -84,6 +191,13 @@ export function SettingsCentreView({
       setHistory(settingsRes.history);
       setBackups(backupRes.backups);
       hydrateDrafts(settingsRes.settings);
+      if (settingsRes.history.length >= 2) {
+        setDiffToVersion(settingsRes.history[0].version);
+        setDiffFromVersion(settingsRes.history[1].version);
+      } else if (settingsRes.history.length === 1) {
+        setDiffToVersion(settingsRes.history[0].version);
+        setDiffFromVersion(settingsRes.history[0].version);
+      }
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Unable to load Settings Centre.');
     } finally {
@@ -95,21 +209,48 @@ export function SettingsCentreView({
     loadAll();
   }, [loadAll]);
 
+  const searchMatches = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return [];
+    return SETTINGS_INDEX.filter(
+      (item) =>
+        item.label.toLowerCase().includes(q) ||
+        item.description.toLowerCase().includes(q) ||
+        item.keywords.toLowerCase().includes(q) ||
+        item.tab.toLowerCase().includes(q)
+    );
+  }, [searchQuery]);
+
+  const diffRows = useMemo(() => {
+    if (diffFromVersion === '' || diffToVersion === '') return [];
+    const fromRev = history.find((h) => h.version === diffFromVersion);
+    const toRev = history.find((h) => h.version === diffToVersion);
+    if (!fromRev || !toRev) return [];
+    return computeSettingsDiff(fromRev.snapshot, toRev.snapshot);
+  }, [history, diffFromVersion, diffToVersion]);
+
   const handleSaveSection = async (
     e: React.FormEvent,
     section: SettingsSectionKey,
     data: Record<string, unknown>
   ) => {
     e.preventDefault();
+    if (!settings) return;
     if (reason.trim().length < 5) {
       onError('Provide an audit reason (at least 5 characters) before saving.');
       return;
     }
     setSaving(true);
     try {
-      const res = await api.updateSettingsSection(section, data, reason.trim());
+      const res = await api.updateSettingsSection(section, data, reason.trim(), settings.version);
       setSettings(res.settings);
-      setHistory((prev) => [res.revision, ...prev]);
+      setHistory((prev) => {
+        const next = [res.revision, ...prev];
+        setDiffToVersion(res.revision.version);
+        if (prev[0]) setDiffFromVersion(prev[0].version);
+        return next;
+      });
+      setWarnings(res.warnings ?? []);
       hydrateDrafts(res.settings);
       setReason('');
       if (section === 'application') {
@@ -131,33 +272,15 @@ export function SettingsCentreView({
       setBackups((prev) => [res.record, ...prev]);
       setBackupLabel('');
       setBackupNote('');
-
-      // Trigger real browser file download of checksum-verified snapshot
-      const blob = new Blob(
-        [
-          JSON.stringify(
-            {
-              meta: res.record,
-              database: res.database,
-            },
-            null,
-            2
-          ),
-        ],
-        { type: 'application/json' }
+      downloadJsonFile(`${res.record.id}-${res.record.checksumSha256.slice(0, 8)}.json`, {
+        meta: res.record,
+        database: res.database,
+      });
+      await onRefresh(
+        `Exported demo snapshot ${res.record.label} (sha256:${res.record.checksumSha256.slice(0, 10)}).`
       );
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = `${res.record.id}-${res.record.checksumSha256.slice(0, 8)}.json`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      URL.revokeObjectURL(url);
-
-      await onRefresh(`Exported snapshot ${res.record.label} (sha256:${res.record.checksumSha256.slice(0, 10)}).`);
     } catch (err) {
-      onError(err instanceof Error ? err.message : 'Backup export failed.');
+      onError(err instanceof Error ? err.message : 'Demo snapshot export failed.');
     } finally {
       setSaving(false);
     }
@@ -173,6 +296,7 @@ export function SettingsCentreView({
           meta?: { checksumSha256?: string };
           database?: Record<string, unknown>;
         };
+        setRestoreFileName(file.name);
         if (parsed.database && parsed.meta?.checksumSha256) {
           setRestoreJson(JSON.stringify(parsed.database));
           setRestoreChecksum(parsed.meta.checksumSha256);
@@ -181,35 +305,50 @@ export function SettingsCentreView({
           setRestoreChecksum('');
         }
       } catch {
+        setRestoreFileName('');
+        setRestoreJson('');
+        setRestoreChecksum('');
         onError('Selected file is not valid JSON.');
       }
     };
     reader.readAsText(file);
   };
 
-  const handleRestoreSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleConfirmRestore = async (importReason: string) => {
+    if (!settings) return;
     setSaving(true);
     try {
       const database = JSON.parse(restoreJson) as Record<string, unknown>;
       const res = await api.restoreBackup({
         database,
         expectedChecksumSha256: restoreChecksum.trim() || undefined,
-        reason: restoreReason.trim(),
+        expectedSettingsVersion: settings.version,
+        reason: importReason,
       });
       setRestoreJson('');
+      setRestoreFileName('');
       setRestoreChecksum('');
-      setRestoreReason('');
+      setWarnings([]);
       await loadAll();
       await onBrandingChanged();
       await onRefresh(
-        `Restored backup snapshot (${res.restoredCounts.deliveries} deliveries, ${res.restoredCounts.zones} zones).`
+        `Imported demo snapshot (${res.restoredCounts.deliveries} deliveries, ${res.restoredCounts.zones} zones, ${res.revokedSessions} stale session(s) revoked).`
       );
     } catch (err) {
-      onError(err instanceof Error ? err.message : 'Snapshot restore failed.');
+      onError(err instanceof Error ? err.message : 'Demo snapshot import failed.');
     } finally {
       setSaving(false);
+      setRestoreConfirmOpen(false);
     }
+  };
+
+  const handleExportHistory = () => {
+    downloadJsonFile(`settings-history-v${settings?.version ?? 0}.json`, {
+      exportedAt: new Date().toISOString(),
+      environment: 'DEMO_LOCAL_ONLY',
+      currentVersion: settings?.version ?? 0,
+      revisions: history,
+    });
   };
 
   if (loading && !settings) {
@@ -219,6 +358,20 @@ export function SettingsCentreView({
   if (!settings || !appDraft || !policyDraft || !secDraft || !notifDraft || !evDraft || !featDraft) {
     return null;
   }
+
+  const activeTabMeta = TAB_LIST.find((t) => t.key === tab)!;
+
+  const renderSectionHeader = (title: string, desc: string, status: GovernanceStatus) => (
+    <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-200 px-5 py-4">
+      <div>
+        <h2 className="text-sm font-semibold text-slate-900">{title}</h2>
+        <p className="mt-0.5 text-xs text-slate-500">{desc}</p>
+      </div>
+      <span className="font-mono text-[11px] font-medium text-slate-600 whitespace-nowrap shrink-0">
+        {STATUS_LABEL[status]}
+      </span>
+    </div>
+  );
 
   const renderSaveFooter = (disabledLabel?: string) => (
     <div className="flex flex-wrap items-center gap-3 border-t border-slate-200 bg-slate-50 px-5 py-3.5">
@@ -240,6 +393,8 @@ export function SettingsCentreView({
     </div>
   );
 
+  const previewAccent = /^#[0-9a-fA-F]{6}$/.test(appDraft.accentHex) ? appDraft.accentHex : '#0F4C5C';
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-4">
@@ -248,14 +403,102 @@ export function SettingsCentreView({
             Global Settings Centre
           </h1>
           <p className="mt-1 text-xs text-slate-500">
-            Super Admin only · Version <span className="font-mono font-semibold text-slate-800">v{settings.version}</span>
+            Super Admin only · ENV: <span className="font-mono font-semibold text-slate-800">DEMO_LOCAL_ONLY</span>
+            <span aria-hidden="true"> · </span>
+            Version <span className="font-mono font-semibold text-slate-800 tabular-nums">v{settings.version}</span>
             <span aria-hidden="true"> · </span>
             Last updated {formatLocalTime(settings.updatedAt)}
             <span aria-hidden="true"> · </span>
-            Unsupported production controls remain read-only or honestly marked pending.
+            Optimistic concurrency enabled (409 on stale writes).
           </p>
         </div>
+
+        {/* Settings Search */}
+        <div className="relative w-full sm:w-80">
+          <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400" />
+          <input
+            type="search"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search settings (e.g. lockout, MIME, DR)..."
+            aria-label="Search settings"
+            className="w-full rounded-md border border-slate-300 bg-white py-2 pl-8 pr-8 text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#0F4C5C] focus:outline-none"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              aria-label="Clear search"
+              className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-700"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
       </div>
+
+      {/* Search Results Drawer */}
+      {searchQuery.trim().length > 0 && (
+        <div className="overflow-hidden rounded-lg border border-slate-200 bg-white">
+          <div className="border-b border-slate-200 bg-slate-50 px-4 py-2 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+            Matching settings ({searchMatches.length})
+          </div>
+          {searchMatches.length === 0 ? (
+            <p className="px-4 py-4 text-xs text-slate-500">No settings match "{searchQuery}".</p>
+          ) : (
+            <ul className="divide-y divide-slate-100">
+              {searchMatches.map((m) => (
+                <li key={m.label} className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs">
+                  <div>
+                    <p className="font-semibold text-slate-900">{m.label}</p>
+                    <p className="text-slate-500">
+                      {m.description} · <span className="font-mono text-[11px]">{STATUS_LABEL[m.status]}</span>
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTab(m.tab);
+                      setSearchQuery('');
+                    }}
+                    className="rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-[#0F4C5C] hover:bg-slate-50 whitespace-nowrap shrink-0"
+                  >
+                    Open {TAB_LIST.find((t) => t.key === m.tab)?.label}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
+      {/* Soft cross-section policy warnings banner */}
+      {warnings.length > 0 && (
+        <div
+          role="status"
+          className="flex items-start justify-between gap-3 rounded-md border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950"
+        >
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+            <div className="space-y-1">
+              <p className="font-semibold">Cross-section validation warning(s)</p>
+              <ul className="list-disc pl-4 space-y-0.5">
+                {warnings.map((w) => (
+                  <li key={w}>{w}</li>
+                ))}
+              </ul>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setWarnings([])}
+            aria-label="Dismiss warnings"
+            className="text-amber-800 hover:text-amber-950"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
 
       {/* Horizontal Tab Strip */}
       <div className="flex gap-5 overflow-x-auto border-b border-slate-200 text-xs font-medium">
@@ -284,10 +527,11 @@ export function SettingsCentreView({
           onSubmit={(e) => handleSaveSection(e, 'application', appDraft as unknown as Record<string, unknown>)}
           className="overflow-hidden rounded-lg border border-slate-200 bg-white"
         >
-          <div className="border-b border-slate-200 px-5 py-4">
-            <h2 className="text-sm font-semibold text-slate-900">Application &amp; branding</h2>
-            <p className="text-xs text-slate-500">Applied immediately across the Control Centre shell and public metadata.</p>
-          </div>
+          {renderSectionHeader(
+            'Application & branding',
+            'Applied immediately across the Control Centre shell and public metadata.',
+            activeTabMeta.status
+          )}
           <div className="grid grid-cols-1 gap-4 p-5 text-xs sm:grid-cols-2">
             <div>
               <label className="mb-1 block font-medium text-slate-700">Platform name</label>
@@ -321,7 +565,7 @@ export function SettingsCentreView({
               <div className="flex items-center gap-2">
                 <span
                   className="h-8 w-8 shrink-0 rounded border border-slate-200"
-                  style={{ backgroundColor: appDraft.accentHex }}
+                  style={{ backgroundColor: previewAccent }}
                 />
                 <input
                   required
@@ -336,7 +580,10 @@ export function SettingsCentreView({
               <select
                 value={appDraft.defaultLocale}
                 onChange={(e) =>
-                  setAppDraft({ ...appDraft, defaultLocale: e.target.value as PlatformSettings['application']['defaultLocale'] })
+                  setAppDraft({
+                    ...appDraft,
+                    defaultLocale: e.target.value as PlatformSettings['application']['defaultLocale'],
+                  })
                 }
                 className="w-full rounded-md border border-slate-300 px-3 py-2 text-slate-900"
               >
@@ -362,6 +609,41 @@ export function SettingsCentreView({
               />
               Show Demo Mode / live-integration-disabled notice in top header
             </label>
+
+            {/* Live Branding Preview */}
+            <div className="sm:col-span-2 mt-1 overflow-hidden rounded-md border border-slate-200">
+              <div className="flex items-center justify-between border-b border-slate-200 bg-slate-50 px-3 py-1.5 text-[11px] font-medium text-slate-500">
+                <span>Live header preview</span>
+                <span className="font-mono">{appDraft.defaultLocale} · {appDraft.defaultTimezone}</span>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 bg-white px-4 py-3">
+                <div className="flex items-center gap-2.5">
+                  <span
+                    className="inline-block h-6 w-1.5 rounded-sm"
+                    style={{ backgroundColor: previewAccent }}
+                  />
+                  <div>
+                    <p className="text-sm font-bold text-slate-900 leading-tight">
+                      {appDraft.platformName || 'Platform Name'}
+                    </p>
+                    <p className="text-[11px] text-slate-500">
+                      {appDraft.controlCentreLabel || 'Control Centre'}
+                    </p>
+                  </div>
+                </div>
+                <span
+                  className="rounded px-2.5 py-1 text-[11px] font-medium text-white"
+                  style={{ backgroundColor: previewAccent }}
+                >
+                  Primary action
+                </span>
+              </div>
+              {appDraft.showDemoBanner && (
+                <div className="border-t border-amber-200 bg-amber-50 px-4 py-1.5 text-[11px] text-amber-900">
+                  Demo / Mock Mode only — live Saa9vi Shipping integration disabled.
+                </div>
+              )}
+            </div>
           </div>
           {renderSaveFooter()}
         </form>
@@ -375,12 +657,11 @@ export function SettingsCentreView({
           }
           className="overflow-hidden rounded-lg border border-slate-200 bg-white"
         >
-          <div className="border-b border-slate-200 px-5 py-4">
-            <h2 className="text-sm font-semibold text-slate-900">Versioned operational policies</h2>
-            <p className="text-xs text-slate-500">
-              Platform-wide operational defaults independent of Saa9vi commercial <span className="font-mono">DispatchZoneConfig</span>.
-            </p>
-          </div>
+          {renderSectionHeader(
+            'Versioned operational policies',
+            'Platform-wide operational defaults independent of Saa9vi commercial DispatchZoneConfig.',
+            activeTabMeta.status
+          )}
           <div className="grid grid-cols-1 gap-4 p-5 text-xs sm:grid-cols-2 lg:grid-cols-3">
             <div>
               <label className="mb-1 block font-medium text-slate-700">Policy version label</label>
@@ -400,7 +681,7 @@ export function SettingsCentreView({
                 step={0.5}
                 value={policyDraft.maxLocalDistanceKm}
                 onChange={(e) => setPolicyDraft({ ...policyDraft, maxLocalDistanceKm: Number(e.target.value) })}
-                className="w-full rounded-md border border-slate-300 px-3 py-2 font-mono text-slate-900"
+                className="w-full rounded-md border border-slate-300 px-3 py-2 font-mono tabular-nums text-slate-900"
               />
             </div>
             <div>
@@ -413,7 +694,7 @@ export function SettingsCentreView({
                 onChange={(e) =>
                   setPolicyDraft({ ...policyDraft, defaultAcceptanceWindowMinutes: Number(e.target.value) })
                 }
-                className="w-full rounded-md border border-slate-300 px-3 py-2 font-mono text-slate-900"
+                className="w-full rounded-md border border-slate-300 px-3 py-2 font-mono tabular-nums text-slate-900"
               />
             </div>
             <div>
@@ -426,7 +707,7 @@ export function SettingsCentreView({
                 onChange={(e) =>
                   setPolicyDraft({ ...policyDraft, defaultMaxDeliveryAttempts: Number(e.target.value) })
                 }
-                className="w-full rounded-md border border-slate-300 px-3 py-2 font-mono text-slate-900"
+                className="w-full rounded-md border border-slate-300 px-3 py-2 font-mono tabular-nums text-slate-900"
               />
             </div>
             <div>
@@ -437,7 +718,7 @@ export function SettingsCentreView({
                 max={10}
                 value={policyDraft.handoverWrongCodeLimit}
                 onChange={(e) => setPolicyDraft({ ...policyDraft, handoverWrongCodeLimit: Number(e.target.value) })}
-                className="w-full rounded-md border border-slate-300 px-3 py-2 font-mono text-slate-900"
+                className="w-full rounded-md border border-slate-300 px-3 py-2 font-mono tabular-nums text-slate-900"
               />
             </div>
             <div>
@@ -448,7 +729,7 @@ export function SettingsCentreView({
                 max={120}
                 value={policyDraft.handoverLockoutMinutes}
                 onChange={(e) => setPolicyDraft({ ...policyDraft, handoverLockoutMinutes: Number(e.target.value) })}
-                className="w-full rounded-md border border-slate-300 px-3 py-2 font-mono text-slate-900"
+                className="w-full rounded-md border border-slate-300 px-3 py-2 font-mono tabular-nums text-slate-900"
               />
             </div>
             <div>
@@ -461,7 +742,7 @@ export function SettingsCentreView({
                 onChange={(e) =>
                   setPolicyDraft({ ...policyDraft, buyerPinProximityRadiusM: Number(e.target.value) })
                 }
-                className="w-full rounded-md border border-slate-300 px-3 py-2 font-mono text-slate-900"
+                className="w-full rounded-md border border-slate-300 px-3 py-2 font-mono tabular-nums text-slate-900"
               />
             </div>
             <label className="inline-flex items-center gap-2 text-slate-700 sm:col-span-2 self-end pb-2">
@@ -483,15 +764,19 @@ export function SettingsCentreView({
           onSubmit={(e) => handleSaveSection(e, 'security', secDraft as unknown as Record<string, unknown>)}
           className="overflow-hidden rounded-lg border border-slate-200 bg-white"
         >
-          <div className="border-b border-slate-200 px-5 py-4">
-            <h2 className="text-sm font-semibold text-slate-900">Security &amp; session policies</h2>
-            <p className="text-xs text-slate-500">
-              Session max age, idle timeout, single-session policy, and override reason length are actively enforced on the API server.
-            </p>
-          </div>
+          {renderSectionHeader(
+            'Security & session policies',
+            'Session max age, idle timeout, single-session policy, and override reason length are actively enforced on the API server.',
+            activeTabMeta.status
+          )}
           <div className="space-y-4 p-5 text-xs">
-            <div className="rounded-md border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-amber-900">
-              <strong>Demo authentication active:</strong> Current sign-in uses demo user selection only (<span className="font-mono">DEMO_USER_SELECTION_ONLY</span>). Password hashing, IdP/SSO, and MFA enforcement are <strong>not active</strong> until production authentication is implemented.
+            <div className="flex items-start gap-2.5 rounded-md border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-amber-900">
+              <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" />
+              <div>
+                <strong>Hard-locked authentication mode:</strong>{' '}
+                <span className="font-mono font-semibold">{secDraft.authMode}</span> — read-only in Demo Mode.
+                Password hashing, IdP/SSO, and MFA enforcement remain <strong>inactive</strong> until production identity is provisioned.
+              </div>
             </div>
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
@@ -502,7 +787,7 @@ export function SettingsCentreView({
                   max={1440}
                   value={secDraft.sessionMaxAgeMinutes}
                   onChange={(e) => setSecDraft({ ...secDraft, sessionMaxAgeMinutes: Number(e.target.value) })}
-                  className="w-full rounded-md border border-slate-300 px-3 py-2 font-mono text-slate-900"
+                  className="w-full rounded-md border border-slate-300 px-3 py-2 font-mono tabular-nums text-slate-900"
                 />
               </div>
               <div>
@@ -513,7 +798,7 @@ export function SettingsCentreView({
                   max={480}
                   value={secDraft.sessionIdleTimeoutMinutes}
                   onChange={(e) => setSecDraft({ ...secDraft, sessionIdleTimeoutMinutes: Number(e.target.value) })}
-                  className="w-full rounded-md border border-slate-300 px-3 py-2 font-mono text-slate-900"
+                  className="w-full rounded-md border border-slate-300 px-3 py-2 font-mono tabular-nums text-slate-900"
                 />
               </div>
               <div>
@@ -524,7 +809,7 @@ export function SettingsCentreView({
                   max={100}
                   value={secDraft.requireOverrideReasonMinChars}
                   onChange={(e) => setSecDraft({ ...secDraft, requireOverrideReasonMinChars: Number(e.target.value) })}
-                  className="w-full rounded-md border border-slate-300 px-3 py-2 font-mono text-slate-900"
+                  className="w-full rounded-md border border-slate-300 px-3 py-2 font-mono tabular-nums text-slate-900"
                 />
               </div>
               <div>
@@ -563,12 +848,11 @@ export function SettingsCentreView({
           }
           className="overflow-hidden rounded-lg border border-slate-200 bg-white"
         >
-          <div className="border-b border-slate-200 px-5 py-4">
-            <h2 className="text-sm font-semibold text-slate-900">Internal operations notifications</h2>
-            <p className="text-xs text-slate-500">
-              Internal ops Console alerts only — buyer and seller order notifications remain strictly owned by Vendure / Saa9vi Commerce.
-            </p>
-          </div>
+          {renderSectionHeader(
+            'Internal operations notifications',
+            'Internal ops console alerts only — buyer and seller order notifications remain strictly owned by Vendure / Saa9vi Commerce.',
+            activeTabMeta.status
+          )}
           <div className="space-y-4 p-5 text-xs">
             <div className="space-y-2.5">
               <label className="flex items-center gap-2 text-slate-800">
@@ -606,7 +890,7 @@ export function SettingsCentreView({
                 onChange={(e) =>
                   setNotifDraft({ ...notifDraft, inAppOutboxBacklogThreshold: Number(e.target.value) })
                 }
-                className="w-full rounded-md border border-slate-300 px-3 py-2 font-mono text-slate-900"
+                className="w-full rounded-md border border-slate-300 px-3 py-2 font-mono tabular-nums text-slate-900"
               />
             </div>
             <div className="border-t border-slate-200 pt-4 space-y-2 text-slate-500">
@@ -633,12 +917,11 @@ export function SettingsCentreView({
           }
           className="overflow-hidden rounded-lg border border-slate-200 bg-white"
         >
-          <div className="border-b border-slate-200 px-5 py-4">
-            <h2 className="text-sm font-semibold text-slate-900">Evidence &amp; privacy configuration</h2>
-            <p className="text-xs text-slate-500">
-              Allowed MIME types are actively enforced. Final masking delay and retention purge period remain pending Legal sign-off.
-            </p>
-          </div>
+          {renderSectionHeader(
+            'Evidence & privacy configuration',
+            'Allowed MIME types are actively enforced. Final masking delay and retention purge period remain pending Legal sign-off.',
+            activeTabMeta.status
+          )}
           <div className="grid grid-cols-1 gap-4 p-5 text-xs sm:grid-cols-2">
             <div>
               <label className="mb-1 block font-medium text-slate-700">Drop PII masking delay (minutes, pending Legal)</label>
@@ -648,7 +931,7 @@ export function SettingsCentreView({
                 max={120}
                 value={evDraft.dropMaskDelayMinutes}
                 onChange={(e) => setEvDraft({ ...evDraft, dropMaskDelayMinutes: Number(e.target.value) })}
-                className="w-full rounded-md border border-slate-300 px-3 py-2 font-mono text-slate-900"
+                className="w-full rounded-md border border-slate-300 px-3 py-2 font-mono tabular-nums text-slate-900"
               />
             </div>
             <div>
@@ -659,7 +942,7 @@ export function SettingsCentreView({
                 max={365}
                 value={evDraft.retentionDays}
                 onChange={(e) => setEvDraft({ ...evDraft, retentionDays: Number(e.target.value) })}
-                className="w-full rounded-md border border-slate-300 px-3 py-2 font-mono text-slate-900"
+                className="w-full rounded-md border border-slate-300 px-3 py-2 font-mono tabular-nums text-slate-900"
               />
             </div>
             <div>
@@ -670,11 +953,14 @@ export function SettingsCentreView({
                 max={20}
                 value={evDraft.maxEvidenceSizeMb}
                 onChange={(e) => setEvDraft({ ...evDraft, maxEvidenceSizeMb: Number(e.target.value) })}
-                className="w-full rounded-md border border-slate-300 px-3 py-2 font-mono text-slate-900"
+                className="w-full rounded-md border border-slate-300 px-3 py-2 font-mono tabular-nums text-slate-900"
               />
             </div>
             <div>
-              <p className="mb-1 font-medium text-slate-700">Storage &amp; integrity (read-only)</p>
+              <p className="mb-1 flex items-center gap-1 font-medium text-slate-700">
+                <Lock className="h-3 w-3 text-slate-500" />
+                Storage &amp; integrity (hard-locked read-only)
+              </p>
               <p className="rounded-md border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-slate-600">
                 {evDraft.hashAlgorithm} · {evDraft.storageEncryption}
               </p>
@@ -704,84 +990,155 @@ export function SettingsCentreView({
         </form>
       )}
 
-      {/* 6. Feature Management */}
+      {/* 6. Feature Management — split into Security-Sensitive vs Operational & Demo */}
       {tab === 'features' && (
         <form
           onSubmit={(e) => handleSaveSection(e, 'features', featDraft as unknown as Record<string, unknown>)}
           className="overflow-hidden rounded-lg border border-slate-200 bg-white"
         >
-          <div className="border-b border-slate-200 px-5 py-4">
-            <h2 className="text-sm font-semibold text-slate-900">Feature management</h2>
-            <p className="text-xs text-slate-500">All enabled switches directly gate server-side API endpoints.</p>
-          </div>
-          <div className="divide-y divide-slate-100 p-5 text-xs">
-            {[
-              {
-                key: 'fakeShippingSimulatorEnabled' as const,
-                title: 'Fake Saa9vi Shipping simulator',
-                desc: 'Controls /api/demo/shipping/* simulated dispatch, verifier, and cancel endpoints.',
-              },
-              {
-                key: 'manualWorkerTriggerEnabled' as const,
-                title: 'Manual worker cycle trigger',
-                desc: 'Allows Super Admin to invoke /api/ops/run-worker-cycle from Command Centre.',
-              },
-              {
-                key: 'riderProximityEnforcementEnabled' as const,
-                title: 'Rider proximity enforcement policy flag',
-                desc: 'Documents active BUYER_PIN 250 m check policy.',
-              },
-              {
-                key: 'partnerSelfProfileEditEnabled' as const,
-                title: 'Fleet partner self-profile editing',
-                desc: 'Controls whether PARTNER_ADMIN can update own contact reference and daily capacity.',
-              },
-              {
-                key: 'adminOverrideEnabled' as const,
-                title: 'Audited Super Admin delivery override',
-                desc: 'Controls /api/deliveries/:id/override endpoint.',
-              },
-            ].map((flag) => (
-              <div key={flag.key} className="flex items-start justify-between gap-4 py-3 first:pt-0">
-                <div>
-                  <p className="font-semibold text-slate-900">{flag.title}</p>
-                  <p className="text-slate-500">{flag.desc}</p>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={featDraft[flag.key]}
-                  onChange={(e) => setFeatDraft({ ...featDraft, [flag.key]: e.target.checked })}
-                  className="mt-1 h-4 w-4 accent-[#0F4C5C]"
-                />
-              </div>
-            ))}
+          {renderSectionHeader(
+            'Feature management',
+            'Enabled switches directly gate server-side API endpoints. Security-sensitive flags are separated from operational demo toggles.',
+            activeTabMeta.status
+          )}
+          <div className="space-y-6 p-5 text-xs">
+            {/* Security-Sensitive Controls */}
+            <div>
+              <h3 className="mb-2 border-b border-slate-200 pb-1.5 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                Security-sensitive controls
+              </h3>
+              <div className="divide-y divide-slate-100">
+                {[
+                  {
+                    key: 'adminOverrideEnabled' as const,
+                    title: 'Audited Super Admin delivery override',
+                    desc: 'Gates /api/deliveries/:id/override (requires reason >= configured min length).',
+                  },
+                  {
+                    key: 'riderProximityEnforcementEnabled' as const,
+                    title: 'Rider proximity enforcement policy flag',
+                    desc: 'Documents active BUYER_PIN 250 m handover check policy.',
+                  },
+                ].map((flag) => (
+                  <div key={flag.key} className="flex items-start justify-between gap-4 py-3">
+                    <div>
+                      <p className="font-semibold text-slate-900">{flag.title}</p>
+                      <p className="text-slate-500">{flag.desc}</p>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={featDraft[flag.key]}
+                      onChange={(e) => setFeatDraft({ ...featDraft, [flag.key]: e.target.checked })}
+                      className="mt-1 h-4 w-4 accent-[#0F4C5C]"
+                    />
+                  </div>
+                ))}
 
-            <div className="flex items-start justify-between gap-4 pt-3 text-slate-500">
-              <div className="flex items-start gap-2">
-                <Lock className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
-                <div>
-                  <p className="font-semibold text-slate-800">Live Saa9vi Shipping integration (locked off)</p>
-                  <p>Cannot be enabled in Demo Mode. Requires contract freeze, production auth, PostgreSQL, and owner sign-off.</p>
+                <div className="flex items-start justify-between gap-4 py-3 text-slate-500">
+                  <div className="flex items-start gap-2">
+                    <Lock className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                    <div>
+                      <p className="font-semibold text-slate-800">
+                        Live Saa9vi Shipping integration (hard-locked false)
+                      </p>
+                      <p>
+                        Cannot be enabled in Demo Mode. Requires contract freeze, production auth, PostgreSQL, and owner sign-off.
+                      </p>
+                    </div>
+                  </div>
+                  <input type="checkbox" disabled checked={false} className="mt-1 h-4 w-4" />
                 </div>
               </div>
-              <input type="checkbox" disabled checked={false} className="mt-1 h-4 w-4" />
+            </div>
+
+            {/* Operational & Demo Switches */}
+            <div>
+              <h3 className="mb-2 border-b border-slate-200 pb-1.5 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                Operational &amp; demo switches
+              </h3>
+              <div className="divide-y divide-slate-100">
+                {[
+                  {
+                    key: 'fakeShippingSimulatorEnabled' as const,
+                    title: 'Fake Saa9vi Shipping simulator',
+                    desc: 'Gates /api/demo/shipping/* simulated dispatch, verifier, and cancel endpoints.',
+                  },
+                  {
+                    key: 'manualWorkerTriggerEnabled' as const,
+                    title: 'Manual worker cycle trigger',
+                    desc: 'Gates /api/ops/run-worker-cycle from Command Centre.',
+                  },
+                  {
+                    key: 'partnerSelfProfileEditEnabled' as const,
+                    title: 'Fleet partner self-profile editing',
+                    desc: 'Gates whether PARTNER_ADMIN can update own contact reference and daily capacity.',
+                  },
+                ].map((flag) => (
+                  <div key={flag.key} className="flex items-start justify-between gap-4 py-3">
+                    <div>
+                      <p className="font-semibold text-slate-900">{flag.title}</p>
+                      <p className="text-slate-500">{flag.desc}</p>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={featDraft[flag.key]}
+                      onChange={(e) => setFeatDraft({ ...featDraft, [flag.key]: e.target.checked })}
+                      className="mt-1 h-4 w-4 accent-[#0F4C5C]"
+                    />
+                  </div>
+                ))}
+              </div>
             </div>
           </div>
           {renderSaveFooter()}
         </form>
       )}
 
-      {/* 7. Backup & Recovery */}
+      {/* 7. Demo Snapshot Export/Import (explicitly separated from Production Backup & DR) */}
       {tab === 'backups' && (
         <div className="space-y-5">
+          {/* Honest Read-Only Production Backup & DR Card */}
+          <div className="overflow-hidden rounded-lg border border-amber-200 bg-amber-50/60">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 px-5 py-3">
+              <div className="flex items-center gap-2">
+                <Lock className="h-4 w-4 text-amber-800" />
+                <h2 className="text-sm font-semibold text-amber-950">
+                  Production Backup &amp; Disaster Recovery (DR) Status
+                </h2>
+              </div>
+              <span className="font-mono text-[11px] font-semibold text-amber-900">
+                NOT_CONFIGURED / PENDING_POSTGRESQL
+              </span>
+            </div>
+            <div className="grid grid-cols-1 gap-3 px-5 py-4 text-xs text-amber-950 sm:grid-cols-3">
+              <div>
+                <p className="font-semibold">Automated off-site backups</p>
+                <p className="text-amber-900/80">Not configured. No encrypted object storage destination is connected.</p>
+              </div>
+              <div>
+                <p className="font-semibold">Point-in-time recovery (PITR)</p>
+                <p className="text-amber-900/80">Unavailable until PostgreSQL adapter and WAL archiving are provisioned.</p>
+              </div>
+              <div>
+                <p className="font-semibold">Last verified DR drill</p>
+                <p className="text-amber-900/80">None completed. Do not rely on local JSON snapshots for production recovery.</p>
+              </div>
+            </div>
+          </div>
+
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-            <form onSubmit={handleExportBackup} className="rounded-lg border border-slate-200 bg-white p-5 space-y-3 text-xs">
+            <form
+              onSubmit={handleExportBackup}
+              className="rounded-lg border border-slate-200 bg-white p-5 space-y-3 text-xs"
+            >
               <div className="flex items-center gap-2">
                 <Download className="h-4 w-4 text-[#0F4C5C]" />
-                <h2 className="text-sm font-semibold text-slate-900">Export local JSON snapshot</h2>
+                <h2 className="text-sm font-semibold text-slate-900">
+                  Demo Snapshot Export (local JSON only)
+                </h2>
               </div>
               <p className="text-slate-500">
-                Downloads the current local demo store with a SHA-256 integrity checksum. No external backup storage is active in Demo Mode.
+                Downloads the current local demo JSON file with a SHA-256 integrity checksum for development testing only.
               </p>
               <div>
                 <label className="mb-1 block font-medium text-slate-700">Snapshot label</label>
@@ -809,21 +1166,31 @@ export function SettingsCentreView({
                 className="inline-flex items-center gap-1.5 rounded-md bg-[#0F4C5C] px-4 py-2 font-medium text-white hover:bg-[#0B3A47] disabled:opacity-60"
               >
                 <Download className="h-3.5 w-3.5" />
-                {saving ? 'Exporting...' : 'Export & download snapshot'}
+                {saving ? 'Exporting...' : 'Export & download demo JSON'}
               </button>
             </form>
 
-            <form onSubmit={handleRestoreSubmit} className="rounded-lg border border-slate-200 bg-white p-5 space-y-3 text-xs">
+            <div className="rounded-lg border border-slate-200 bg-white p-5 space-y-3 text-xs">
               <div className="flex items-center gap-2">
-                <Upload className="h-4 w-4 text-amber-700" />
-                <h2 className="text-sm font-semibold text-slate-900">Restore from exported snapshot</h2>
+                <Upload className="h-4 w-4 text-red-700" />
+                <h2 className="text-sm font-semibold text-slate-900">
+                  Demo Snapshot Import (destructive overwrite)
+                </h2>
               </div>
               <p className="text-slate-500">
-                Validates schema, verifies SHA-256 checksum (if supplied), checks active Super Admin presence, and logs an audit entry.
+                Runs strict row schema validation, referential delivery→zone check, SHA-256 verification, settings version guard (v{settings.version}), and revokes stale sessions for removed/deactivated/role-changed users.
               </p>
               <div>
-                <label className="mb-1 block font-medium text-slate-700">Choose snapshot JSON file</label>
-                <input type="file" accept="application/json,.json" onChange={handleRestoreFileUpload} className="text-xs" />
+                <label className="mb-1 block font-medium text-slate-700">Choose demo snapshot JSON file</label>
+                <input
+                  type="file"
+                  accept="application/json,.json"
+                  onChange={handleRestoreFileUpload}
+                  className="text-xs"
+                />
+                {restoreFileName && (
+                  <p className="mt-1 font-mono text-[11px] text-slate-600">Loaded: {restoreFileName}</p>
+                )}
               </div>
               <div>
                 <label className="mb-1 block font-medium text-slate-700">Expected SHA-256 checksum (optional)</label>
@@ -834,33 +1201,25 @@ export function SettingsCentreView({
                   className="w-full rounded-md border border-slate-300 px-3 py-1.5 font-mono text-slate-900"
                 />
               </div>
-              <div>
-                <label className="mb-1 block font-medium text-slate-700">Mandatory restore reason (min 8 chars)</label>
-                <input
-                  required
-                  minLength={8}
-                  value={restoreReason}
-                  onChange={(e) => setRestoreReason(e.target.value)}
-                  placeholder="Recovering verified demo checkpoint"
-                  className="w-full rounded-md border border-slate-300 px-3 py-1.5 text-slate-900"
-                />
-              </div>
               <button
-                type="submit"
+                type="button"
                 disabled={saving || !restoreJson}
+                onClick={() => setRestoreConfirmOpen(true)}
                 className="rounded-md border border-red-300 bg-white px-4 py-2 font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
               >
-                {saving ? 'Restoring...' : 'Validate & restore snapshot'}
+                Review &amp; import snapshot...
               </button>
-            </form>
+            </div>
           </div>
 
           <div className="overflow-hidden rounded-lg border border-slate-200 bg-white">
             <div className="border-b border-slate-200 px-4 py-3">
-              <h3 className="text-sm font-semibold text-slate-900">Exported snapshot log ({backups.length})</h3>
+              <h3 className="text-sm font-semibold text-slate-900">
+                Demo snapshot export log ({backups.length})
+              </h3>
             </div>
             {backups.length === 0 ? (
-              <p className="px-4 py-8 text-center text-xs text-slate-500">No snapshots exported yet.</p>
+              <p className="px-4 py-8 text-center text-xs text-slate-500">No demo snapshots exported yet.</p>
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
@@ -889,7 +1248,9 @@ export function SettingsCentreView({
                         <td className="px-3 py-2.5 font-mono text-[11px] text-slate-600 tabular-nums">
                           {(b.sizeBytes / 1024).toFixed(1)} KB
                         </td>
-                        <td className="px-3 py-2.5 text-slate-500 whitespace-nowrap">{formatLocalTime(b.createdAt)}</td>
+                        <td className="px-3 py-2.5 text-slate-500 whitespace-nowrap">
+                          {formatLocalTime(b.createdAt)}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -900,49 +1261,124 @@ export function SettingsCentreView({
         </div>
       )}
 
-      {/* 8. Versioned History & Rollback */}
+      {/* 8. Versioned History, Side-by-Side Diff & Rollback */}
       {tab === 'history' && (
-        <div className="overflow-hidden rounded-lg border border-slate-200 bg-white">
-          <div className="border-b border-slate-200 px-4 py-3">
-            <h2 className="text-sm font-semibold text-slate-900">Configuration revision history ({history.length})</h2>
-            <p className="text-xs text-slate-500">
-              Rollbacks never erase history — restoring an earlier version creates a new forward version with a mandatory audit reason.
-            </p>
+        <div className="space-y-5">
+          {/* Side-by-Side Version Comparison */}
+          <div className="overflow-hidden rounded-lg border border-slate-200 bg-white">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900">Compare versions (side-by-side diff)</h2>
+                <p className="text-xs text-slate-500">Inspect exact changed settings keys between any two recorded versions.</p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <label className="text-slate-600">From</label>
+                <select
+                  value={diffFromVersion}
+                  onChange={(e) => setDiffFromVersion(Number(e.target.value))}
+                  className="rounded border border-slate-300 bg-white px-2 py-1 font-mono text-xs"
+                >
+                  {history.map((rev) => (
+                    <option key={`from-${rev.id}`} value={rev.version}>
+                      v{rev.version} ({rev.section})
+                    </option>
+                  ))}
+                </select>
+                <label className="text-slate-600">To</label>
+                <select
+                  value={diffToVersion}
+                  onChange={(e) => setDiffToVersion(Number(e.target.value))}
+                  className="rounded border border-slate-300 bg-white px-2 py-1 font-mono text-xs"
+                >
+                  {history.map((rev) => (
+                    <option key={`to-${rev.id}`} value={rev.version}>
+                      v{rev.version} ({rev.section})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+            {diffRows.length === 0 ? (
+              <p className="px-4 py-5 text-xs text-slate-500">No differences between the selected versions.</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                    <tr>
+                      <th className="px-4 py-2">Setting key</th>
+                      <th className="px-3 py-2">v{diffFromVersion} (before)</th>
+                      <th className="px-3 py-2">v{diffToVersion} (after)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 font-mono text-[11px]">
+                    {diffRows.map((row) => (
+                      <tr key={row.path}>
+                        <td className="px-4 py-2 font-semibold text-slate-800">{row.path}</td>
+                        <td className="px-3 py-2 text-red-700 break-all">{JSON.stringify(row.before)}</td>
+                        <td className="px-3 py-2 text-emerald-700 break-all">{JSON.stringify(row.after)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
-          <ul className="divide-y divide-slate-100">
-            {history.map((rev) => {
-              const isCurrent = rev.version === settings.version;
-              return (
-                <li key={rev.id} className="flex flex-wrap items-start justify-between gap-3 px-4 py-3 text-xs">
-                  <div className="space-y-1">
-                    <p className="font-semibold text-slate-900">
-                      <span className="font-mono text-[#0F4C5C]">v{rev.version}</span>
-                      <span aria-hidden="true"> · </span>
-                      <span>{rev.section}</span>
-                      {isCurrent && <span className="ml-2 font-medium text-emerald-700">(current)</span>}
-                    </p>
-                    <p className="text-slate-700">{rev.summary}</p>
-                    <p className="text-[11px] text-slate-500">
-                      Reason: {rev.reason} · Actor: {rev.actorId} · {formatLocalTime(rev.timestamp)}
-                    </p>
-                  </div>
-                  {!isCurrent && (
-                    <button
-                      type="button"
-                      onClick={() => setRollbackTarget(rev)}
-                      className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
-                    >
-                      <RotateCcw className="h-3 w-3" />
-                      Rollback to v{rev.version}
-                    </button>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
+
+          <div className="overflow-hidden rounded-lg border border-slate-200 bg-white">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900">
+                  Configuration revision history ({history.length})
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Rollbacks never erase history — restoring an earlier version creates a new forward version with a mandatory audit reason.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleExportHistory}
+                className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Export history JSON
+              </button>
+            </div>
+            <ul className="divide-y divide-slate-100">
+              {history.map((rev) => {
+                const isCurrent = rev.version === settings.version;
+                return (
+                  <li key={rev.id} className="flex flex-wrap items-start justify-between gap-3 px-4 py-3 text-xs">
+                    <div className="space-y-1">
+                      <p className="font-semibold text-slate-900">
+                        <span className="font-mono text-[#0F4C5C]">v{rev.version}</span>
+                        <span aria-hidden="true"> · </span>
+                        <span>{rev.section}</span>
+                        {isCurrent && <span className="ml-2 font-medium text-emerald-700">(current)</span>}
+                      </p>
+                      <p className="text-slate-700">{rev.summary}</p>
+                      <p className="text-[11px] text-slate-500">
+                        Reason: {rev.reason} · Actor: {rev.actorId} · {formatLocalTime(rev.timestamp)}
+                      </p>
+                    </div>
+                    {!isCurrent && (
+                      <button
+                        type="button"
+                        onClick={() => setRollbackTarget(rev)}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        Rollback to v{rev.version}
+                      </button>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
         </div>
       )}
 
+      {/* Rollback Confirmation */}
       <ConfirmDialog
         open={Boolean(rollbackTarget)}
         title={`Rollback settings to v${rollbackTarget?.version ?? ''}`}
@@ -952,15 +1388,18 @@ export function SettingsCentreView({
         busy={saving}
         onCancel={() => setRollbackTarget(null)}
         onConfirm={async (rbReason) => {
-          if (!rollbackTarget) return;
+          if (!rollbackTarget || !settings) return;
           setSaving(true);
           try {
-            const res = await api.rollbackSettings(rollbackTarget.version, rbReason);
+            const res = await api.rollbackSettings(rollbackTarget.version, rbReason, settings.version);
             setSettings(res.settings);
             setHistory((prev) => [res.revision, ...prev]);
+            setWarnings(res.warnings ?? []);
             hydrateDrafts(res.settings);
             await onBrandingChanged();
-            await onRefresh(`Rolled back settings to v${rollbackTarget.version} (saved as v${res.settings.version}).`);
+            await onRefresh(
+              `Rolled back settings to v${rollbackTarget.version} (saved as v${res.settings.version}).`
+            );
           } catch (err) {
             onError(err instanceof Error ? err.message : 'Rollback failed.');
           } finally {
@@ -968,6 +1407,21 @@ export function SettingsCentreView({
             setRollbackTarget(null);
           }
         }}
+      />
+
+      {/* Destructive Demo Snapshot Import Confirmation */}
+      <ConfirmDialog
+        open={restoreConfirmOpen}
+        title="Overwrite local demo store from snapshot"
+        description={`This will overwrite all local demo records (${restoreFileName || 'uploaded JSON'}) after schema, checksum, and referential validation. Active sessions for users removed, deactivated, or role-changed in the snapshot will be immediately revoked.`}
+        confirmLabel="Import & overwrite demo store"
+        requireReason
+        minReasonLength={8}
+        reasonPlaceholder="Mandatory import reason (min 8 chars, recorded in audit log)"
+        destructive
+        busy={saving}
+        onCancel={() => setRestoreConfirmOpen(false)}
+        onConfirm={handleConfirmRestore}
       />
     </div>
   );

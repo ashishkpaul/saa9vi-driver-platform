@@ -294,11 +294,13 @@ export const SettingsFeaturesSchema = z.object({
 export const UpdateSettingsSectionRequestSchema = z.object({
   data: z.record(z.string(), z.unknown()),
   reason: z.string().trim().min(5).max(300),
+  expectedVersion: z.number().int().positive().optional(),
 });
 
 export const RollbackSettingsRequestSchema = z.object({
   targetVersion: z.number().int().positive(),
   reason: z.string().trim().min(5).max(300),
+  expectedVersion: z.number().int().positive().optional(),
 });
 
 export const CreateBackupRequestSchema = z.object({
@@ -306,16 +308,80 @@ export const CreateBackupRequestSchema = z.object({
   note: z.string().trim().max(240).optional(),
 });
 
+// Strict element-level checks for Demo Snapshot Import (never treated as production DR)
+const SnapshotRegionSchema = z.object({
+  id: z.string().min(1),
+  code: z.string().min(1),
+  name: z.string().min(1),
+  active: z.boolean(),
+}).passthrough();
+
+const SnapshotZoneSchema = z.object({
+  id: z.string().min(1),
+  code: z.string().min(1),
+  regionId: z.string().min(1),
+  name: z.string().min(1),
+  pincodes: z.array(z.string().regex(/^\d{5,8}$/)).min(1),
+  enabled: z.boolean(),
+  localDistanceCapKm: z.number().min(1).max(7),
+  activeCapacityLimit: z.number().int().min(1).max(1000),
+}).passthrough();
+
+const SnapshotPartnerSchema = z.object({
+  id: z.string().min(1),
+  code: z.string().min(1),
+  displayName: z.string().min(1),
+  verificationState: z.enum(['PENDING_REVIEW', 'APPROVED', 'SUSPENDED', 'REJECTED']),
+  zoneIds: z.array(z.string()),
+}).passthrough();
+
+const SnapshotDriverSchema = z.object({
+  id: z.string().min(1),
+  code: z.string().min(1),
+  name: z.string().min(1),
+  verificationState: z.enum(['PENDING_REVIEW', 'APPROVED', 'SUSPENDED', 'DOCUMENTS_EXPIRED']),
+  zoneIds: z.array(z.string()),
+}).passthrough();
+
+const SnapshotUserSchema = z.object({
+  id: z.string().min(1),
+  email: z.string().email(),
+  name: z.string().min(1),
+  role: PlatformRoleSchema,
+  active: z.boolean(),
+}).passthrough();
+
+const SnapshotDeliverySchema = z.object({
+  id: z.string().min(1),
+  dispatchRequestId: z.string().min(1),
+  operationalZoneId: z.string().min(1),
+  state: z.enum([
+    'QUEUED',
+    'ASSIGNING',
+    'ACCEPTED',
+    'CANCEL_REQUESTED',
+    'PICKED_UP',
+    'OUT_FOR_DELIVERY',
+    'ATTEMPT_FAILED',
+    'DELIVERED',
+    'RETURNED',
+    'FAILED',
+    'CANCELLED',
+  ]),
+  distanceKm: z.number().positive(),
+}).passthrough();
+
 export const RestoreBackupRequestSchema = z.object({
   expectedChecksumSha256: z.string().trim().regex(/^[0-9a-fA-F]{64}$/).optional(),
+  expectedSettingsVersion: z.number().int().positive().optional(),
   reason: z.string().trim().min(8).max(300),
   database: z.object({
-    regions: z.array(z.record(z.string(), z.unknown())),
-    zones: z.array(z.record(z.string(), z.unknown())),
-    partners: z.array(z.record(z.string(), z.unknown())),
-    drivers: z.array(z.record(z.string(), z.unknown())),
-    users: z.array(z.record(z.string(), z.unknown())).min(1),
-    deliveries: z.array(z.record(z.string(), z.unknown())),
+    regions: z.array(SnapshotRegionSchema),
+    zones: z.array(SnapshotZoneSchema),
+    partners: z.array(SnapshotPartnerSchema),
+    drivers: z.array(SnapshotDriverSchema),
+    users: z.array(SnapshotUserSchema).min(1),
+    deliveries: z.array(SnapshotDeliverySchema),
     offers: z.array(z.record(z.string(), z.unknown())),
     assignments: z.array(z.record(z.string(), z.unknown())),
     attempts: z.array(z.record(z.string(), z.unknown())),

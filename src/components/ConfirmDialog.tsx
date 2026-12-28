@@ -7,6 +7,7 @@ interface ConfirmDialogProps {
   description: string;
   confirmLabel: string;
   requireReason?: boolean;
+  minReasonLength?: number;
   reasonPlaceholder?: string;
   destructive?: boolean;
   onCancel: () => void;
@@ -20,6 +21,7 @@ export function ConfirmDialog({
   description,
   confirmLabel,
   requireReason = false,
+  minReasonLength = 5,
   reasonPlaceholder = 'Enter operational reason (recorded in immutable audit log)',
   destructive = false,
   onCancel,
@@ -40,8 +42,8 @@ export function ConfirmDialog({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (requireReason && reason.trim().length < 5) {
-      setError('Provide a clear reason (at least 5 characters) for the audit trail.');
+    if (requireReason && reason.trim().length < minReasonLength) {
+      setError(`Provide a clear reason (at least ${minReasonLength} characters) for the audit trail.`);
       return;
     }
     onConfirm(reason.trim());
