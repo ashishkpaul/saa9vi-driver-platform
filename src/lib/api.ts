@@ -2,6 +2,7 @@ import type {
   Assignment,
   AuditRecord,
   AuthSession,
+  CommandCentreSummary,
   CommandInboxEntry,
   DeliveryAttempt,
   DeliveryEvidence,
@@ -14,12 +15,14 @@ import type {
   OperationalZone,
   OutboxEventRecord,
   PlatformUser,
+  PlatformUserDTO,
   QuarantinedEvent,
   ReconciliationRun,
   Region,
   ScopedDeliveryDTO,
   TrackingSample,
 } from '../../shared/types.ts';
+import type { InfrastructureStatusReport } from '../../server/infra/ports.ts';
 import type { EventMappingInfo } from '../../shared/stateMachine.ts';
 
 let memoryBearerToken: string | null = null;
@@ -103,7 +106,7 @@ export interface WorkspacePayload {
   reconciliationRuns: ReconciliationRun[];
   audit: AuditRecord[];
   fakeShippingInbox: FakeShippingRecord[];
-  platformUsers: PlatformUser[];
+  platformUsers: PlatformUserDTO[];
 }
 
 export const api = {
@@ -117,13 +120,52 @@ export const api = {
   signOut: () => request<{ ok: boolean }>('/auth/signout', { method: 'POST' }),
   getWorkspace: () => request<WorkspacePayload>('/workspace'),
 
-  // Zones
+  // Control Centre
+  getCommandCentreSummary: () => request<CommandCentreSummary>('/control-centre/summary'),
+  getInfrastructureStatus: () => request<InfrastructureStatusReport>('/control-centre/infrastructure'),
+
+  // Users & Access
+  listUsers: () => request<{ users: PlatformUserDTO[] }>('/admin/users'),
+  inviteUser: (body: Record<string, unknown>) =>
+    request<PlatformUserDTO>('/admin/users', { method: 'POST', body: JSON.stringify(body) }),
+  updateUser: (userId: string, body: Record<string, unknown>) =>
+    request<PlatformUserDTO>(`/admin/users/${userId}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  setUserStatus: (userId: string, active: boolean, reason: string) =>
+    request<{ user: PlatformUserDTO; revokedSessions: number }>(`/admin/users/${userId}/status`, {
+      method: 'POST',
+      body: JSON.stringify({ active, reason }),
+    }),
+  revokeUserSessions: (userId: string, reason: string) =>
+    request<{ userId: string; revokedSessions: number }>(`/admin/users/${userId}/revoke-sessions`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+
+  // Regions & Zones
+  createRegion: (body: Record<string, unknown>) =>
+    request<Region>('/regions', { method: 'POST', body: JSON.stringify(body) }),
+  updateRegion: (regionId: string, body: Record<string, unknown>) =>
+    request<Region>(`/regions/${regionId}`, { method: 'PATCH', body: JSON.stringify(body) }),
   createZone: (body: Record<string, unknown>) =>
     request<OperationalZone>('/zones', { method: 'POST', body: JSON.stringify(body) }),
   updateZone: (zoneId: string, body: Record<string, unknown>) =>
     request<OperationalZone>(`/zones/${zoneId}`, { method: 'PATCH', body: JSON.stringify(body) }),
 
   // Partners & Drivers
+  createPartnerApplication: (body: Record<string, unknown>) =>
+    request<FleetPartner>('/partners/applications', { method: 'POST', body: JSON.stringify(body) }),
+  updatePartnerProfile: (partnerId: string, body: Record<string, unknown>) =>
+    request<FleetPartner>(`/partners/${partnerId}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  updatePartnerInternalNotes: (partnerId: string, internalNotes: string, reason: string) =>
+    request<FleetPartner>(`/partners/${partnerId}/internal-notes`, {
+      method: 'PATCH',
+      body: JSON.stringify({ internalNotes, reason }),
+    }),
+  verifyPartnerDocument: (partnerId: string, docId: string, verified: boolean, reason: string) =>
+    request<FleetPartner>(`/partners/${partnerId}/documents/${docId}/verify`, {
+      method: 'POST',
+      body: JSON.stringify({ verified, reason }),
+    }),
   approvePartner: (partnerId: string, reason: string) =>
     request(`/partners/${partnerId}/approve`, { method: 'POST', body: JSON.stringify({ reason }) }),
   suspendPartner: (partnerId: string, reason: string) =>

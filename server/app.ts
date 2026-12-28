@@ -46,6 +46,24 @@ import {
   simulatePostShippedVerifierFromFakeShipping,
 } from './adapters/fakeSaa9viShipping.ts';
 import { runWorkerCycle } from './modules/worker/processor.ts';
+import {
+  buildCommandCentreSummary,
+  createOrInviteUser,
+  createPartnerApplication,
+  createRegion,
+  listUsersWithSessions,
+  revokeUserSessionsAction,
+  sanitizePartnerForViewer,
+  setUserActiveState,
+  updatePartnerInternalNotes,
+  updatePartnerProfile,
+  updateRegion,
+  updateUserProfileAndAccess,
+  updateZoneFullConfig,
+  verifyPartnerDocument,
+} from './modules/admin/service.ts';
+import { getInfrastructureStatus } from './infra/status.ts';
+import { assertIsSuperAdmin, countActiveSessionsForUser } from './modules/auth/rbac.ts';
 import type { PlatformUser } from '../shared/types.ts';
 
 interface RequestWithRawBody extends Request {
@@ -141,10 +159,17 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
   router.post('/auth/demo-signin', (req, res, next) => {
     try {
       const userId = String(req.body?.userId ?? '');
-      const db = store.read();
-      const user = db.users.find((u) => u.id === userId);
-      if (!user) throw new DomainError(404, 'USER_NOT_FOUND', 'Demo user not found.');
-      const session = issueDemoSession(user);
+      const signedInUser = store.runTransaction((db) => {
+        const user = db.users.find((u) => u.id === userId);
+        if (!user) return null;
+        if (!user.active) {
+          throw new DomainError(403, 'ACCOUNT_SUSPENDED', 'Account is suspended and cannot sign in.');
+        }
+        user.lastLoginAt = new Date().toISOString();
+        return { ...user };
+      });
+      if (!signedInUser) throw new DomainError(404, 'USER_NOT_FOUND', 'Demo user not found.');
+      const session = issueDemoSession(signedInUser);
       res.json(session);
     } catch (err) {
       next(err);
@@ -208,7 +233,9 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
     const allowedZones = filterZonesForUser(user, db);
     const allowedZoneSet = getAllowedZoneIds(user, db);
 
-    const partners = db.partners.filter((p) => canViewPartner(user, p, db));
+    const partners = db.partners
+      .filter((p) => canViewPartner(user, p, db))
+      .map((p) => sanitizePartnerForViewer(p, user));
     const drivers = db.drivers.filter((d) => canViewDriver(user, d, db));
     const presence = store.listPresence().filter((p) => drivers.some((d) => d.id === p.driverId));
 
@@ -269,8 +296,94 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
       reconciliationRuns,
       audit,
       fakeShippingInbox,
-      platformUsers: user.role === 'SUPER_ADMIN' ? db.users : [],
+      platformUsers:
+        user.role === 'SUPER_ADMIN'
+          ? db.users.map((u) => ({ ...u, activeSessionCount: countActiveSessionsForUser(u.id) }))
+          : [],
     });
+  });
+
+  // Control Centre summary & truthful infrastructure status
+  router.get('/control-centre/summary', requireAuth, (req: RequestWithRawBody, res, next) => {
+    try {
+      res.json(buildCommandCentreSummary(store, req.authUser!));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/control-centre/infrastructure', requireAuth, (req: RequestWithRawBody, res, next) => {
+    try {
+      assertIsSuperAdmin(req.authUser!);
+      res.json(getInfrastructureStatus());
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // User & Access Management (Super Admin only)
+  router.get('/admin/users', requireAuth, (req: RequestWithRawBody, res, next) => {
+    try {
+      res.json({ users: listUsersWithSessions(store, req.authUser!) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/admin/users', requireAuth, (req: RequestWithRawBody, res, next) => {
+    try {
+      const user = createOrInviteUser(store, req.authUser!, req.body);
+      res.status(201).json(user);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.patch('/admin/users/:userId', requireAuth, (req: RequestWithRawBody, res, next) => {
+    try {
+      const user = updateUserProfileAndAccess(store, String(req.params.userId), req.authUser!, req.body);
+      res.json(user);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/admin/users/:userId/status', requireAuth, (req: RequestWithRawBody, res, next) => {
+    try {
+      const active = Boolean(req.body?.active);
+      const result = setUserActiveState(store, String(req.params.userId), active, req.authUser!, req.body);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/admin/users/:userId/revoke-sessions', requireAuth, (req: RequestWithRawBody, res, next) => {
+    try {
+      const result = revokeUserSessionsAction(store, String(req.params.userId), req.authUser!, req.body);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Regions (Super Admin only)
+  router.post('/regions', requireAuth, (req: RequestWithRawBody, res, next) => {
+    try {
+      const region = createRegion(store, req.authUser!, req.body);
+      res.status(201).json(region);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.patch('/regions/:regionId', requireAuth, (req: RequestWithRawBody, res, next) => {
+    try {
+      const region = updateRegion(store, String(req.params.regionId), req.authUser!, req.body);
+      res.json(region);
+    } catch (err) {
+      next(err);
+    }
   });
 
   // Zones
@@ -285,7 +398,7 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
 
   router.patch('/zones/:zoneId', requireAuth, (req: RequestWithRawBody, res, next) => {
     try {
-      const zone = updateOperationalZone(store, String(req.params.zoneId), req.authUser!, req.body);
+      const zone = updateZoneFullConfig(store, String(req.params.zoneId), req.authUser!, req.body);
       res.json(zone);
     } catch (err) {
       next(err);
@@ -293,12 +406,54 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
   });
 
   // Partners
+  router.post('/partners/applications', requireAuth, (req: RequestWithRawBody, res, next) => {
+    try {
+      const partner = createPartnerApplication(store, req.authUser!, req.body);
+      res.status(201).json(partner);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   router.get('/partners/:partnerId', requireAuth, (req: RequestWithRawBody, res, next) => {
     try {
       const db = store.read();
       const partner = db.partners.find((p) => p.id === String(req.params.partnerId));
       if (!partner) throw new DomainError(404, 'PARTNER_NOT_FOUND', 'Partner not found.');
       assertCanViewPartner(req.authUser!, partner, db);
+      res.json(sanitizePartnerForViewer(partner, req.authUser!));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.patch('/partners/:partnerId', requireAuth, (req: RequestWithRawBody, res, next) => {
+    try {
+      const partner = updatePartnerProfile(store, String(req.params.partnerId), req.authUser!, req.body);
+      res.json(partner);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.patch('/partners/:partnerId/internal-notes', requireAuth, (req: RequestWithRawBody, res, next) => {
+    try {
+      const partner = updatePartnerInternalNotes(store, String(req.params.partnerId), req.authUser!, req.body);
+      res.json(partner);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/partners/:partnerId/documents/:docId/verify', requireAuth, (req: RequestWithRawBody, res, next) => {
+    try {
+      const partner = verifyPartnerDocument(
+        store,
+        String(req.params.partnerId),
+        String(req.params.docId),
+        req.authUser!,
+        req.body
+      );
       res.json(partner);
     } catch (err) {
       next(err);
@@ -308,7 +463,7 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
   router.post('/partners/:partnerId/approve', requireAuth, (req: RequestWithRawBody, res, next) => {
     try {
       const partner = changePartnerStatus(store, String(req.params.partnerId), 'APPROVED', req.authUser!, req.body);
-      res.json(partner);
+      res.json(sanitizePartnerForViewer(partner, req.authUser!));
     } catch (err) {
       next(err);
     }
@@ -317,7 +472,7 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
   router.post('/partners/:partnerId/suspend', requireAuth, (req: RequestWithRawBody, res, next) => {
     try {
       const partner = changePartnerStatus(store, String(req.params.partnerId), 'SUSPENDED', req.authUser!, req.body);
-      res.json(partner);
+      res.json(sanitizePartnerForViewer(partner, req.authUser!));
     } catch (err) {
       next(err);
     }

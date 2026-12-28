@@ -5,6 +5,8 @@ import {
   Map,
   Building2,
   Users,
+  ShieldCheck,
+  Server,
   AlertTriangle,
   Cable,
   History,
@@ -19,6 +21,11 @@ import type { PlatformRole } from '../shared/types.ts';
 import { SignInView } from './components/SignInView.tsx';
 import { RiderPwaView } from './components/RiderPwaView.tsx';
 import { DeliveryDetailDrawer } from './components/DeliveryDetailDrawer.tsx';
+import { CommandCentreView } from './components/CommandCentreView.tsx';
+import { UserAccessView } from './components/UserAccessView.tsx';
+import { ZonesControlView } from './components/ZonesControlView.tsx';
+import { PartnerControlView } from './components/PartnerControlView.tsx';
+import { InfrastructureView } from './components/InfrastructureView.tsx';
 import {
   AuditPage,
   DeliveriesPage,
@@ -26,21 +33,20 @@ import {
   ExceptionsPage,
   GovernancePage,
   IntegrationPage,
-  OverviewPage,
-  PartnersPage,
-  ZonesPage,
 } from './components/ConsoleViews.tsx';
 import { formatRoleLabel } from './components/format.ts';
 import { ConfirmDialog } from './components/ConfirmDialog.tsx';
 
 type NavKey =
   | 'overview'
-  | 'deliveries'
+  | 'users'
   | 'zones'
   | 'partners'
   | 'drivers'
+  | 'deliveries'
   | 'exceptions'
   | 'integration'
+  | 'infrastructure'
   | 'audit'
   | 'governance';
 
@@ -177,19 +183,21 @@ export default function App() {
   const isSuper = workspace.user.role === 'SUPER_ADMIN';
 
   const navItems: Array<{ key: NavKey; label: string; icon: React.ComponentType<{ className?: string }>; visible: boolean }> = [
-    { key: 'overview', label: 'Overview', icon: LayoutDashboard, visible: true },
-    { key: 'deliveries', label: 'Deliveries', icon: Package, visible: true },
-    { key: 'zones', label: 'Zones', icon: Map, visible: true },
+    { key: 'overview', label: isSuper ? 'Command Centre' : 'Overview', icon: LayoutDashboard, visible: true },
+    { key: 'users', label: 'Users & Access', icon: ShieldCheck, visible: isSuper },
+    { key: 'zones', label: 'Regions & Zones', icon: Map, visible: true },
     { key: 'partners', label: 'Fleet Partners', icon: Building2, visible: true },
     { key: 'drivers', label: 'Drivers', icon: Users, visible: true },
+    { key: 'deliveries', label: 'Deliveries', icon: Package, visible: true },
     { key: 'exceptions', label: 'Exceptions & DLQ', icon: AlertTriangle, visible: !isPartner },
     { key: 'integration', label: 'Integration', icon: Cable, visible: !isPartner },
+    { key: 'infrastructure', label: 'Infrastructure', icon: Server, visible: isSuper },
     { key: 'audit', label: 'Audit Trail', icon: History, visible: true },
     { key: 'governance', label: 'Open Gates', icon: FileText, visible: true },
   ];
 
   const visibleNav = navItems.filter((n) => n.visible);
-  const activeNavLabel = visibleNav.find((n) => n.key === activeNav)?.label ?? 'Overview';
+  const activeNavLabel = visibleNav.find((n) => n.key === activeNav)?.label ?? (isSuper ? 'Command Centre' : 'Overview');
   const selectedDelivery = selectedDeliveryId
     ? workspace.deliveries.find((d) => d.id === selectedDeliveryId) ?? null
     : null;
@@ -206,10 +214,11 @@ export default function App() {
     <div className="flex min-h-screen bg-[#F6F7F9] text-slate-900">
       {/* Desktop Sidebar */}
       <aside className="hidden w-60 shrink-0 flex-col border-r border-slate-200 bg-white lg:flex">
-        <div className="flex h-16 items-center border-b border-slate-200 px-5">
-          <span className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap font-[var(--font-display)]">
-            Saa9vi Driver Platform
+        <div className="flex h-16 flex-col justify-center border-b border-slate-200 px-5">
+          <span className="text-sm font-bold tracking-tight text-slate-900 whitespace-nowrap font-[var(--font-display)]">
+            {isSuper ? 'Platform Control Centre' : 'Saa9vi Driver Platform'}
           </span>
+          {isSuper && <span className="text-[10px] text-slate-500">Saa9vi Driver Platform</span>}
         </div>
 
         <nav className="flex-1 space-y-0.5 px-3 py-4" aria-label="Operations navigation">
@@ -327,7 +336,9 @@ export default function App() {
               <Menu className="h-5 w-5" />
             </button>
             <div className="flex items-center gap-2 text-sm min-w-0 truncate">
-              <span className="text-slate-400 hidden sm:inline">Operations</span>
+              <span className="text-slate-400 hidden sm:inline">
+                {isSuper ? 'Platform Control Centre' : 'Operations'}
+              </span>
               <span className="text-slate-300 hidden sm:inline">/</span>
               <span className="font-semibold text-slate-900 truncate">{activeNavLabel}</span>
             </div>
@@ -349,13 +360,46 @@ export default function App() {
 
         <main className="flex-1 px-4 py-6 sm:px-6 lg:px-8">
           <div className="mx-auto max-w-6xl">
-            {activeNav === 'overview' && <OverviewPage {...sharedPageProps} />}
+            {activeNav === 'overview' && (
+              <CommandCentreView
+                data={workspace}
+                onNavigate={(nav) => {
+                  const target = nav as NavKey;
+                  if (visibleNav.some((n) => n.key === target)) setActiveNav(target);
+                }}
+                onRefresh={refreshWorkspace}
+                onError={(msg) => showToast('error', msg)}
+              />
+            )}
+            {activeNav === 'users' && isSuper && (
+              <UserAccessView
+                data={workspace}
+                onRefresh={refreshWorkspace}
+                onError={(msg) => showToast('error', msg)}
+              />
+            )}
             {activeNav === 'deliveries' && <DeliveriesPage {...sharedPageProps} />}
-            {activeNav === 'zones' && <ZonesPage {...sharedPageProps} />}
-            {activeNav === 'partners' && <PartnersPage {...sharedPageProps} />}
+            {activeNav === 'zones' && (
+              <ZonesControlView
+                data={workspace}
+                onSelectDelivery={setSelectedDeliveryId}
+                onRefresh={refreshWorkspace}
+                onError={(msg) => showToast('error', msg)}
+              />
+            )}
+            {activeNav === 'partners' && (
+              <PartnerControlView
+                data={workspace}
+                onRefresh={refreshWorkspace}
+                onError={(msg) => showToast('error', msg)}
+              />
+            )}
             {activeNav === 'drivers' && <DriversPage {...sharedPageProps} />}
             {activeNav === 'exceptions' && !isPartner && <ExceptionsPage {...sharedPageProps} />}
             {activeNav === 'integration' && !isPartner && <IntegrationPage {...sharedPageProps} />}
+            {activeNav === 'infrastructure' && isSuper && (
+              <InfrastructureView onError={(msg) => showToast('error', msg)} />
+            )}
             {activeNav === 'audit' && <AuditPage {...sharedPageProps} />}
             {activeNav === 'governance' && <GovernancePage {...sharedPageProps} />}
           </div>

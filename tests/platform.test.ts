@@ -29,6 +29,19 @@ import { computeDemoVerifierDigest } from '../server/modules/handover/verifier.t
 import { signPayloadHmacSha256, verifySignedRequest } from '../server/modules/signing/hmac.ts';
 import { deliverEventToFakeSaa9viShipping } from '../server/adapters/fakeSaa9viShipping.ts';
 import { runWorkerCycle } from '../server/modules/worker/processor.ts';
+import {
+  buildCommandCentreSummary,
+  createOrInviteUser,
+  createRegion,
+  listUsersWithSessions,
+  sanitizePartnerForViewer,
+  setUserActiveState,
+  updatePartnerInternalNotes,
+  updateZoneFullConfig,
+  verifyPartnerDocument,
+} from '../server/modules/admin/service.ts';
+import { issueDemoSession, resolveSessionUser } from '../server/modules/auth/rbac.ts';
+import { getInfrastructureStatus } from '../server/infra/status.ts';
 import { canTransition } from '../shared/stateMachine.ts';
 
 function withTempStore(fn: (store: LocalDurableStore) => void) {
@@ -406,5 +419,133 @@ test('Cancel semantics, physical attempt separation, admin override, event dedup
     const published = latestDb.outbox.find((o) => o.status === 'PUBLISHED')!;
     const dupCheck = deliverEventToFakeSaa9viShipping(latestDb, published.envelope);
     assert.equal(dupCheck.duplicate, true);
+  });
+});
+
+test('Control Centre denies non-Super-Admin user management, region edits, and revokes sessions on deactivate', () => {
+  withTempStore((store) => {
+    const db = store.read();
+    const superAdmin = db.users.find((u) => u.id === 'usr_super')!;
+    const zoneAdmin = db.users.find((u) => u.id === 'usr_zone_blr')!;
+    const partnerAdmin = db.users.find((u) => u.id === 'usr_partner_veloce')!;
+
+    // Zone Admin & Partner Admin cannot list/create users or regions
+    assert.throws(
+      () => listUsersWithSessions(store, zoneAdmin),
+      (err: unknown) => err instanceof DomainError && err.code === 'SUPER_ADMIN_REQUIRED'
+    );
+    assert.throws(
+      () =>
+        createRegion(store, partnerAdmin, {
+          code: 'IN-DL-DEL',
+          name: 'Delhi NCR',
+          reason: 'Unauthorized region attempt',
+        }),
+      (err: unknown) => err instanceof DomainError && err.code === 'SUPER_ADMIN_REQUIRED'
+    );
+
+    // Super Admin invites a new user, issues a session, then deactivates -> session immediately revoked
+    const invited = createOrInviteUser(store, superAdmin, {
+      name: 'Nisha Rao (Test)',
+      email: 'nisha.test@saa9vi-ops.example',
+      role: 'ZONE_ADMIN',
+      assignedRegionIds: [],
+      assignedZoneIds: ['zone_blr_est'],
+      canOverride: false,
+      reason: 'Adding backup Bengaluru East coordinator',
+    });
+    const session = issueDemoSession(invited);
+    assert.ok(resolveSessionUser(session.token, store.read()));
+
+    const deactivated = setUserActiveState(store, invited.id, false, superAdmin, {
+      reason: 'Temporary offboarding test check',
+    });
+    assert.equal(deactivated.user.active, false);
+    assert.equal(deactivated.revokedSessions, 1);
+    assert.equal(resolveSessionUser(session.token, store.read()), null);
+  });
+});
+
+test('Fleet Partner Control hides internalNotes from PARTNER_ADMIN and blocks self-verification', () => {
+  withTempStore((store) => {
+    const db = store.read();
+    const superAdmin = db.users.find((u) => u.id === 'usr_super')!;
+    const partnerAdmin = db.users.find((u) => u.id === 'usr_partner_veloce')!;
+    const veloce = db.partners.find((p) => p.id === 'prt_veloce')!;
+
+    assert.ok(veloce.internalNotes && veloce.internalNotes.length > 0);
+    const sanitized = sanitizePartnerForViewer(veloce, partnerAdmin);
+    assert.equal('internalNotes' in sanitized, false);
+
+    const visibleToSuper = sanitizePartnerForViewer(veloce, superAdmin);
+    assert.equal(visibleToSuper.internalNotes, veloce.internalNotes);
+
+    assert.throws(
+      () =>
+        updatePartnerInternalNotes(store, 'prt_veloce', partnerAdmin, {
+          internalNotes: 'Attempted overwrite',
+          reason: 'Unauthorized edit',
+        }),
+      (err: unknown) => err instanceof DomainError && err.code === 'INTERNAL_NOTES_DENIED'
+    );
+
+    const docId = veloce.documents![0].id;
+    assert.throws(
+      () =>
+        verifyPartnerDocument(store, 'prt_veloce', docId, partnerAdmin, {
+          verified: true,
+          reason: 'Self verification attempt',
+        }),
+      (err: unknown) => err instanceof DomainError && err.code === 'PARTNER_DOC_VERIFY_DENIED'
+    );
+  });
+});
+
+test('Zone full config enforces 7 km operational cap and persists schedule/blackout updates', () => {
+  withTempStore((store) => {
+    const db = store.read();
+    const superAdmin = db.users.find((u) => u.id === 'usr_super')!;
+
+    assert.throws(
+      () =>
+        updateZoneFullConfig(store, 'zone_blr_ctr', superAdmin, {
+          localDistanceCapKm: 12,
+          reason: 'Trying to exceed 7 km boundary',
+        }),
+      (err: unknown) => err instanceof DomainError && err.code === 'INVALID_ZONE_UPDATE'
+    );
+
+    const updated = updateZoneFullConfig(store, 'zone_blr_ctr', superAdmin, {
+      workingHoursStart: '06:30',
+      workingHoursEnd: '22:30',
+      blackoutDates: ['2027-01-26', '2027-08-15'],
+      activeCapacityLimit: 55,
+      reason: 'Extended weekend festival coverage hours',
+    });
+    assert.equal(updated.workingHoursStart, '06:30');
+    assert.equal(updated.activeCapacityLimit, 55);
+    assert.deepEqual(updated.blackoutDates, ['2027-01-26', '2027-08-15']);
+  });
+});
+
+test('Command Centre summary computes actual store KPIs and infra status reports liveActive false', () => {
+  withTempStore((store) => {
+    const db = store.read();
+    const superAdmin = db.users.find((u) => u.id === 'usr_super')!;
+    const summary = buildCommandCentreSummary(store, superAdmin);
+
+    assert.equal(summary.dataSourceLabel, 'DEMO_DATA');
+    assert.equal(summary.kpis.activeOperationalZones, db.zones.filter((z) => z.enabled).length);
+    assert.equal(
+      summary.kpis.approvedFleetPartners,
+      db.partners.filter((p) => p.verificationState === 'APPROVED').length
+    );
+    assert.equal(summary.kpis.quarantinedEventsOpen, db.quarantine.filter((q) => q.reviewStatus !== 'RESOLVED').length);
+    assert.equal(summary.trends.points.length, 7);
+
+    const infra = getInfrastructureStatus();
+    assert.equal(infra.environment, 'DEMO_LOCAL_ONLY');
+    assert.ok(infra.components.every((c) => c.liveActive === false));
+    assert.ok(infra.proposedDependencies.length >= 3);
   });
 });

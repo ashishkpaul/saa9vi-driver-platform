@@ -29,20 +29,59 @@ export class DomainError extends Error {
  * In-memory session store for Demo Mode bearer tokens.
  * Tokens are never persisted in browser localStorage.
  */
-const activeSessions = new Map<string, { userId: string; issuedAt: string }>();
+interface ActiveSessionEntry {
+  sessionId: string;
+  userId: string;
+  issuedAt: string;
+  lastSeenAt: string;
+}
+
+const activeSessions = new Map<string, ActiveSessionEntry>();
 
 export function issueDemoSession(user: PlatformUser): AuthSession {
   if (!user.active) {
     throw new DomainError(403, 'ACCOUNT_SUSPENDED', 'Account is suspended and cannot sign in.');
   }
   const token = crypto.randomBytes(24).toString('hex');
-  const issuedAt = new Date().toISOString();
-  activeSessions.set(token, { userId: user.id, issuedAt });
-  return { token, user, issuedAt };
+  const now = new Date().toISOString();
+  activeSessions.set(token, {
+    sessionId: `ses_${crypto.randomBytes(6).toString('hex')}`,
+    userId: user.id,
+    issuedAt: now,
+    lastSeenAt: now,
+  });
+  return { token, user, issuedAt: now };
 }
 
 export function revokeSession(token: string): void {
   activeSessions.delete(token);
+}
+
+export function revokeAllSessionsForUser(userId: string): number {
+  let removed = 0;
+  for (const [token, entry] of activeSessions.entries()) {
+    if (entry.userId === userId) {
+      activeSessions.delete(token);
+      removed += 1;
+    }
+  }
+  return removed;
+}
+
+export function countActiveSessionsForUser(userId: string): number {
+  let count = 0;
+  for (const entry of activeSessions.values()) {
+    if (entry.userId === userId) count += 1;
+  }
+  return count;
+}
+
+export function touchSession(token: string | undefined): void {
+  if (!token) return;
+  const entry = activeSessions.get(token);
+  if (entry) {
+    entry.lastSeenAt = new Date().toISOString();
+  }
 }
 
 export function resolveSessionUser(token: string | undefined, db: DemoDatabase): PlatformUser | null {
@@ -51,7 +90,14 @@ export function resolveSessionUser(token: string | undefined, db: DemoDatabase):
   if (!session) return null;
   const user = db.users.find((u) => u.id === session.userId);
   if (!user || !user.active) return null;
+  session.lastSeenAt = new Date().toISOString();
   return user;
+}
+
+export function assertIsSuperAdmin(user: PlatformUser): void {
+  if (user.role !== 'SUPER_ADMIN') {
+    throw new DomainError(403, 'SUPER_ADMIN_REQUIRED', 'This control-centre action requires Super Admin access.');
+  }
 }
 
 export function getAllowedZoneIds(user: PlatformUser, db: DemoDatabase): Set<string> {

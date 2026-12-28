@@ -101,18 +101,35 @@ export const CreateZoneInputSchema = z.object({
   code: z.string().trim().min(3).max(40),
   regionId: z.string().trim().min(2),
   name: z.string().trim().min(2).max(100),
+  description: z.string().trim().max(300).optional(),
   pincodes: z.array(z.string().trim().regex(/^\d{5,8}$/)).min(1),
   localDistanceCapKm: z.number().min(1).max(7).default(7),
+  radiusKm: z.number().min(1).max(7).optional(),
   maxDeliveryAttempts: z.number().int().min(1).max(5).default(2),
   activeCapacityLimit: z.number().int().min(1).max(500).default(40),
+  workingDays: z.array(z.number().int().min(0).max(6)).min(1).max(7).optional(),
+  workingHoursStart: z.string().trim().regex(/^\d{2}:\d{2}$/).optional(),
+  workingHoursEnd: z.string().trim().regex(/^\d{2}:\d{2}$/).optional(),
+  blackoutDates: z.array(z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/)).max(60).optional(),
+  assignedManagerIds: z.array(z.string().trim().min(1)).max(30).optional(),
   saa9viDispatchZoneRef: z.string().trim().min(2).max(80),
 });
 
 export const UpdateZoneInputSchema = z.object({
+  name: z.string().trim().min(2).max(100).optional(),
+  description: z.string().trim().max(300).optional(),
   enabled: z.boolean().optional(),
+  localDistanceCapKm: z.number().min(1).max(7).optional(),
+  radiusKm: z.number().min(1).max(7).optional(),
   activeCapacityLimit: z.number().int().min(1).max(500).optional(),
   pincodes: z.array(z.string().trim().regex(/^\d{5,8}$/)).min(1).optional(),
   maxDeliveryAttempts: z.number().int().min(1).max(5).optional(),
+  workingDays: z.array(z.number().int().min(0).max(6)).min(1).max(7).optional(),
+  workingHoursStart: z.string().trim().regex(/^\d{2}:\d{2}$/).optional(),
+  workingHoursEnd: z.string().trim().regex(/^\d{2}:\d{2}$/).optional(),
+  blackoutDates: z.array(z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/)).max(60).optional(),
+  assignedManagerIds: z.array(z.string().trim().min(1)).max(30).optional(),
+  saa9viDispatchZoneRef: z.string().trim().min(2).max(80).optional(),
   reason: z.string().trim().min(4).max(240),
 });
 
@@ -130,4 +147,85 @@ export const EvidenceSubmissionSchema = z.object({
 export const TrackingUpdateSchema = z.object({
   location: GeoPointSchema,
   recordedAt: z.string().datetime(),
+});
+
+// ---- Platform Control Centre schemas ----
+
+export const PlatformRoleSchema = z.enum([
+  'SUPER_ADMIN',
+  'REGIONAL_ADMIN',
+  'ZONE_ADMIN',
+  'PARTNER_ADMIN',
+  'RIDER',
+]);
+
+export const InviteUserSchema = z.object({
+  name: z.string().trim().min(2).max(100),
+  email: z.string().trim().email().max(160),
+  role: PlatformRoleSchema,
+  assignedRegionIds: z.array(z.string().trim().min(1)).default([]),
+  assignedZoneIds: z.array(z.string().trim().min(1)).default([]),
+  partnerId: z.string().trim().min(1).nullable().optional(),
+  driverId: z.string().trim().min(1).nullable().optional(),
+  canOverride: z.boolean().default(false),
+  reason: z.string().trim().min(4).max(240),
+});
+
+export const UpdateUserAccessSchema = z.object({
+  name: z.string().trim().min(2).max(100).optional(),
+  email: z.string().trim().email().max(160).optional(),
+  role: PlatformRoleSchema.optional(),
+  assignedRegionIds: z.array(z.string().trim().min(1)).optional(),
+  assignedZoneIds: z.array(z.string().trim().min(1)).optional(),
+  partnerId: z.string().trim().min(1).nullable().optional(),
+  driverId: z.string().trim().min(1).nullable().optional(),
+  canOverride: z.boolean().optional(),
+  reason: z.string().trim().min(4).max(240),
+});
+
+export const CreateRegionSchema = z.object({
+  code: z.string().trim().min(3).max(32),
+  name: z.string().trim().min(2).max(100),
+  description: z.string().trim().max(260).optional(),
+  reason: z.string().trim().min(4).max(240),
+});
+
+export const UpdateRegionSchema = z.object({
+  name: z.string().trim().min(2).max(100).optional(),
+  description: z.string().trim().max(260).optional(),
+  active: z.boolean().optional(),
+  reason: z.string().trim().min(4).max(240),
+});
+
+export const CreatePartnerApplicationSchema = z.object({
+  code: z.string().trim().min(3).max(32),
+  displayName: z.string().trim().min(2).max(120),
+  legalName: z.string().trim().min(2).max(160),
+  contactRef: z.string().trim().min(4).max(160),
+  complianceRef: z.string().trim().min(3).max(80),
+  zoneIds: z.array(z.string().trim().min(1)).min(1),
+  dailyCapacity: z.number().int().min(1).max(2000),
+  applicationNotes: z.string().trim().max(500).optional(),
+  reason: z.string().trim().min(4).max(240),
+});
+
+export const UpdatePartnerProfileSchema = z.object({
+  displayName: z.string().trim().min(2).max(120).optional(),
+  legalName: z.string().trim().min(2).max(160).optional(),
+  contactRef: z.string().trim().min(4).max(160).optional(),
+  complianceRef: z.string().trim().min(3).max(80).optional(),
+  zoneIds: z.array(z.string().trim().min(1)).min(1).optional(),
+  dailyCapacity: z.number().int().min(1).max(2000).optional(),
+  applicationNotes: z.string().trim().max(500).optional(),
+  reason: z.string().trim().min(4).max(240),
+});
+
+export const UpdatePartnerInternalNotesSchema = z.object({
+  internalNotes: z.string().trim().max(2000),
+  reason: z.string().trim().min(4).max(240),
+});
+
+export const VerifyPartnerDocumentSchema = z.object({
+  verified: z.boolean(),
+  reason: z.string().trim().min(4).max(240),
 });

@@ -73,14 +73,24 @@ export interface PlatformUser {
   partnerId: string | null;
   driverId: string | null;
   canOverride: boolean;
+  lastLoginAt?: string | null;
+  invitedBy?: string | null;
+  statusReason?: string;
+  updatedAt?: string;
   createdAt: string;
+}
+
+export interface PlatformUserDTO extends PlatformUser {
+  activeSessionCount: number;
 }
 
 export interface Region {
   id: string;
   code: string;
   name: string;
+  description?: string;
   active: boolean;
+  updatedAt?: string;
 }
 
 export interface OperationalZone {
@@ -88,6 +98,7 @@ export interface OperationalZone {
   code: string;
   regionId: string;
   name: string;
+  description?: string;
   pincodes: string[];
   enabled: boolean;
   localDistanceCapKm: number;
@@ -96,9 +107,25 @@ export interface OperationalZone {
   center: GeoPoint;
   radiusKm: number;
   activeCapacityLimit: number;
+  /** Operational schedule only (0 = Sunday .. 6 = Saturday). */
+  workingDays?: number[];
+  workingHoursStart?: string;
+  workingHoursEnd?: string;
+  blackoutDates?: string[];
+  assignedManagerIds?: string[];
   /** Operational reference only; never replaces Saa9vi commercial DispatchZoneConfig. */
   saa9viDispatchZoneRef: string;
   updatedAt: string;
+}
+
+export interface PartnerDocument {
+  id: string;
+  type: 'BUSINESS_REGISTRATION' | 'INSURANCE' | 'SAFETY_COMPLIANCE' | 'TAX_REFERENCE';
+  referenceCode: string;
+  verified: boolean;
+  verifiedBy?: string;
+  verifiedAt?: string;
+  expiresAt: string;
 }
 
 export interface FleetPartner {
@@ -111,6 +138,9 @@ export interface FleetPartner {
   dailyCapacity: number;
   contactRef: string;
   complianceRef: string;
+  applicationNotes?: string;
+  internalNotes?: string;
+  documents?: PartnerDocument[];
   statusReason?: string;
   approvedBy?: string;
   approvedAt?: string;
@@ -342,6 +372,7 @@ export interface AuditRecord {
   actorRole: string;
   action: string;
   targetType:
+    | 'REGION'
     | 'ZONE'
     | 'PARTNER'
     | 'DRIVER'
@@ -352,6 +383,8 @@ export interface AuditRecord {
     | 'COMMAND'
     | 'QUARANTINE'
     | 'USER'
+    | 'SESSION'
+    | 'INFRA'
     | 'RECONCILIATION';
   targetId: string;
   reason: string;
@@ -436,4 +469,80 @@ export interface AuthSession {
   token: string;
   user: PlatformUser;
   issuedAt: string;
+}
+
+export interface CommandCentreSummary {
+  generatedAt: string;
+  scopeLabel: string;
+  dataSourceLabel: 'DEMO_DATA';
+  kpis: {
+    totalDeliveriesToday: number;
+    activeDeliveries: number;
+    pendingAssignments: number;
+    unacceptedOffers: number;
+    availableDrivers: number;
+    busyDrivers: number;
+    offlineDrivers: number;
+    activeOperationalZones: number;
+    approvedFleetPartners: number;
+    failedDeliveries: number;
+    exceptionQueueCount: number;
+    quarantinedEventsOpen: number;
+    outboxPendingOrRetrying: number;
+    outboxQuarantined: number;
+    outboxPublished: number;
+  };
+  workerHealth: {
+    status: 'DEMO_HEALTHY' | 'ATTENTION_REQUIRED';
+    lastReconciliationAt: string | null;
+    reconciliationIssuesCount: number;
+    outboxPending: number;
+    outboxRetrying: number;
+    outboxQuarantined: number;
+    outboxPublished: number;
+    adapterMode: 'DEMO_LOCAL_ONLY';
+  };
+  stateDistribution: Array<{
+    state: DeliveryState;
+    count: number;
+  }>;
+  zoneActivity: Array<{
+    zoneId: string;
+    code: string;
+    name: string;
+    enabled: boolean;
+    activeCount: number;
+    capacityLimit: number;
+    deliveredCount: number;
+    failedCount: number;
+    availableRiders: number;
+    busyRiders: number;
+    approvedPartners: number;
+  }>;
+  riderAvailability: {
+    available: number;
+    busy: number;
+    offline: number;
+    pendingReview: number;
+    suspended: number;
+  };
+  /** Derived transparently from historical deliveries + explicit demo baseline label. */
+  trends: {
+    label: string;
+    points: Array<{
+      dateLabel: string;
+      deliveries: number;
+      completed: number;
+      failed: number;
+      acceptanceRatePct: number;
+    }>;
+  };
+  alerts: Array<{
+    id: string;
+    severity: 'CRITICAL' | 'WARNING' | 'INFO';
+    title: string;
+    detail: string;
+    targetNav: 'deliveries' | 'exceptions' | 'partners' | 'drivers' | 'zones' | 'infrastructure';
+  }>;
+  recentActivity: AuditRecord[];
 }

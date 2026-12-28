@@ -76,10 +76,40 @@ export class LocalDurableStore {
     fs.renameSync(tmpPath, this.filePath);
   }
 
+  private hydrateDefaults(db: DemoDatabase): DemoDatabase {
+    for (const region of db.regions ?? []) {
+      if (region.description === undefined) {
+        region.description = `${region.name} local delivery operating region.`;
+      }
+      if (!region.updatedAt) {
+        region.updatedAt = new Date().toISOString();
+      }
+    }
+    for (const zone of db.zones ?? []) {
+      if (zone.description === undefined) zone.description = `${zone.name} operational delivery polygon (7 km cap).`;
+      if (!Array.isArray(zone.workingDays) || zone.workingDays.length === 0) zone.workingDays = [1, 2, 3, 4, 5, 6];
+      if (!zone.workingHoursStart) zone.workingHoursStart = '07:00';
+      if (!zone.workingHoursEnd) zone.workingHoursEnd = '22:00';
+      if (!Array.isArray(zone.blackoutDates)) zone.blackoutDates = [];
+      if (!Array.isArray(zone.assignedManagerIds)) zone.assignedManagerIds = [];
+    }
+    for (const partner of db.partners ?? []) {
+      if (!Array.isArray(partner.documents)) partner.documents = [];
+      if (partner.applicationNotes === undefined) partner.applicationNotes = '';
+      if (partner.internalNotes === undefined) partner.internalNotes = '';
+    }
+    for (const user of db.users ?? []) {
+      if (user.lastLoginAt === undefined) user.lastLoginAt = null;
+      if (user.invitedBy === undefined) user.invitedBy = null;
+      if (!user.updatedAt) user.updatedAt = user.createdAt;
+    }
+    return db;
+  }
+
   read(): DemoDatabase {
     this.ensureInitialized();
     const raw = fs.readFileSync(this.filePath, 'utf8');
-    return JSON.parse(raw) as DemoDatabase;
+    return this.hydrateDefaults(JSON.parse(raw) as DemoDatabase);
   }
 
   /**
