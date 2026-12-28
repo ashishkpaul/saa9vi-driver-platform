@@ -1,0 +1,143 @@
+import React from 'react';
+import { ArrowRight, ShieldCheck } from 'lucide-react';
+import type { PlatformRole } from '../../shared/types.ts';
+import { formatRoleLabel } from './format.ts';
+
+interface DemoUserOption {
+  id: string;
+  name: string;
+  email: string;
+  role: PlatformRole;
+  active: boolean;
+  assignedZoneIds: string[];
+  partnerId: string | null;
+  driverId: string | null;
+  canOverride: boolean;
+}
+
+interface SignInViewProps {
+  users: DemoUserOption[];
+  loading: boolean;
+  signingInId: string | null;
+  error: string | null;
+  onSelectUser: (userId: string) => void;
+}
+
+function scopeSummary(u: DemoUserOption): string {
+  if (u.role === 'SUPER_ADMIN') return 'All regions & operational zones · Override permitted';
+  if (u.role === 'ZONE_ADMIN') return 'Assigned zone: Bengaluru Central (OPZ-BLR-CTR) only';
+  if (u.role === 'PARTNER_ADMIN') return 'Own organisation: Veloce Local Logistics (Demo) only';
+  if (u.driverId === 'drv_arjun') return 'Direct Saa9vi Local Hub · Own offers & assigned deliveries';
+  return 'Veloce fleet rider · Own offers & assigned deliveries';
+}
+
+export function SignInView({ users, loading, signingInId, error, onSelectUser }: SignInViewProps) {
+  return (
+    <div className="min-h-screen bg-[#F6F7F9] text-slate-900">
+      <header className="border-b border-slate-200 bg-white">
+        <div className="mx-auto flex max-w-6xl items-center justify-between gap-8 px-6 py-4">
+          <span className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 font-[var(--font-display)]">
+            Saa9vi Driver Platform
+          </span>
+          <span className="text-xs font-medium text-slate-500 whitespace-nowrap shrink-0">
+            Demo / Mock Mode · Live Integration Disabled
+          </span>
+        </div>
+      </header>
+
+      <main className="mx-auto max-w-6xl px-6 py-12 lg:py-16">
+        <div className="grid grid-cols-1 gap-10 lg:grid-cols-12 items-start">
+          {/* Left editorial introduction */}
+          <div className="lg:col-span-5 space-y-6">
+            <p className="text-xs font-semibold tracking-wide text-[#0F4C5C]">
+              Local-Delivery Operations Console
+            </p>
+            <h1 className="text-3xl font-bold leading-tight tracking-tight text-slate-900 sm:text-4xl">
+              Independent facts-only local delivery operations.
+            </h1>
+            <p className="text-sm leading-relaxed text-slate-600">
+              Select a fictional demo account to inspect role-scoped operations, zone isolation, fleet partner
+              access, and the mobile-first Rider PWA. All server-side API checks enforce role, zone, partner,
+              and delivery ownership independently of the interface.
+            </p>
+
+            <div className="border-t border-slate-200 pt-6 space-y-3 text-xs leading-relaxed text-slate-600">
+              <div className="flex items-start gap-2.5">
+                <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#0F4C5C]" />
+                <p>
+                  <strong className="font-semibold text-slate-800">Ownership boundary:</strong> No Vendure
+                  database, Admin API, buyer JWTs, payments, fees, payouts, or buyer notifications exist in this
+                  platform.
+                </p>
+              </div>
+              <p className="text-slate-500">
+                Session tokens are held strictly in browser memory. Pending Stage 0 contracts and governance
+                gates (ADR-017 cancellation amendment, ADR-011 returns, Legal retention rules) remain visibly
+                marked as pending.
+              </p>
+            </div>
+          </div>
+
+          {/* Right role selector */}
+          <div className="lg:col-span-7">
+            <div className="rounded-lg border border-slate-200 bg-white">
+              <div className="border-b border-slate-200 px-6 py-4">
+                <h2 className="text-base font-semibold text-slate-900">Sign in to a demo role</h2>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Fictional seed accounts · No real personal data or credentials required
+                </p>
+              </div>
+
+              {error && (
+                <div className="border-b border-red-200 bg-red-50 px-6 py-3 text-xs font-medium text-red-800">
+                  {error}
+                </div>
+              )}
+
+              {loading ? (
+                <div className="divide-y divide-slate-100">
+                  {[1, 2, 3, 4].map((i) => (
+                    <div key={i} className="px-6 py-4">
+                      <div className="h-4 w-40 animate-pulse rounded bg-slate-200" />
+                      <div className="mt-2 h-3 w-64 animate-pulse rounded bg-slate-100" />
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <ul className="divide-y divide-slate-200">
+                  {users.map((u) => {
+                    const isBusy = signingInId === u.id;
+                    return (
+                      <li key={u.id}>
+                        <button
+                          type="button"
+                          onClick={() => onSelectUser(u.id)}
+                          disabled={signingInId !== null}
+                          className="group flex w-full items-center justify-between gap-4 px-6 py-4 text-left transition-colors hover:bg-slate-50 focus-visible:bg-slate-50 focus-visible:outline-none disabled:opacity-60"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                              <span className="text-sm font-semibold text-slate-900">{u.name}</span>
+                              <span className="text-slate-300" aria-hidden="true">·</span>
+                              <span className="text-xs font-medium text-[#0F4C5C]">{formatRoleLabel(u.role)}</span>
+                            </div>
+                            <p className="mt-1 text-xs text-slate-600">{scopeSummary(u)}</p>
+                            <p className="mt-0.5 font-mono text-[11px] text-slate-400">{u.email}</p>
+                          </div>
+                          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 group-hover:text-[#0F4C5C] whitespace-nowrap shrink-0">
+                            {isBusy ? 'Signing in...' : 'Enter'}
+                            <ArrowRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
+                          </span>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
+          </div>
+        </div>
+      </main>
+    </div>
+  );
+}

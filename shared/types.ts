@@ -1,0 +1,439 @@
+export type PlatformRole =
+  | 'SUPER_ADMIN'
+  | 'REGIONAL_ADMIN'
+  | 'ZONE_ADMIN'
+  | 'PARTNER_ADMIN'
+  | 'RIDER';
+
+export type DeliveryState =
+  | 'QUEUED'
+  | 'ASSIGNING'
+  | 'ACCEPTED'
+  | 'CANCEL_REQUESTED'
+  | 'PICKED_UP'
+  | 'OUT_FOR_DELIVERY'
+  | 'ATTEMPT_FAILED'
+  | 'DELIVERED'
+  | 'RETURNED'
+  | 'FAILED'
+  | 'CANCELLED';
+
+export type CanonicalEventName =
+  | 'DELIVERY_ASSIGNED_V1'
+  | 'DELIVERY_PICKUP_CONFIRMED_V1'
+  | 'DELIVERY_OUT_FOR_DELIVERY_V1'
+  | 'DELIVERY_ATTEMPT_FAILED_V1'
+  | 'DELIVERY_DROPOFF_CONFIRMED_V1'
+  | 'DELIVERY_RETURNED_V1'
+  | 'DELIVERY_FAILED_V1'
+  | 'DELIVERY_CANCELLED_V1'
+  | 'DELIVERY_CANCEL_REFUSED_V1';
+
+export type ProviderLane = 'LOCAL_HUB' | 'LOCAL_FLEET_PARTNER';
+
+export type PartnerVerificationState = 'PENDING_REVIEW' | 'APPROVED' | 'SUSPENDED' | 'REJECTED';
+
+export type DriverVerificationState = 'PENDING_REVIEW' | 'APPROVED' | 'SUSPENDED' | 'DOCUMENTS_EXPIRED';
+
+export type AvailabilityState = 'OFFLINE' | 'AVAILABLE' | 'BUSY';
+
+export type OfferOutcome = 'PENDING' | 'ACCEPTED' | 'DECLINED' | 'EXPIRED' | 'SUPERSEDED';
+
+export type CoordSource = 'BUYER_PIN' | 'GEOCODED' | 'MISSING';
+
+export type EvidenceType =
+  | 'PICKUP_PHOTO'
+  | 'DROPOFF_PHOTO'
+  | 'VERIFIED_HANDOVER'
+  | 'FAILED_ATTEMPT_NOTE'
+  | 'RETURN_PROOF'
+  | 'ADMIN_OVERRIDE';
+
+export type ProximityOutcome =
+  | 'WITHIN_RADIUS'
+  | 'OUTSIDE_RADIUS_BLOCKED'
+  | 'OUTSIDE_RADIUS_WARNED'
+  | 'LOW_ACCURACY_UNVERIFIED'
+  | 'MISSING_COORDS_UNVERIFIED';
+
+export interface GeoPoint {
+  lat: number;
+  lng: number;
+  accuracyM?: number;
+}
+
+export interface PlatformUser {
+  id: string;
+  email: string;
+  name: string;
+  role: PlatformRole;
+  active: boolean;
+  assignedRegionIds: string[];
+  assignedZoneIds: string[];
+  partnerId: string | null;
+  driverId: string | null;
+  canOverride: boolean;
+  createdAt: string;
+}
+
+export interface Region {
+  id: string;
+  code: string;
+  name: string;
+  active: boolean;
+}
+
+export interface OperationalZone {
+  id: string;
+  code: string;
+  regionId: string;
+  name: string;
+  pincodes: string[];
+  enabled: boolean;
+  localDistanceCapKm: number;
+  maxDeliveryAttempts: number;
+  maxPinAccuracyM: number;
+  center: GeoPoint;
+  radiusKm: number;
+  activeCapacityLimit: number;
+  /** Operational reference only; never replaces Saa9vi commercial DispatchZoneConfig. */
+  saa9viDispatchZoneRef: string;
+  updatedAt: string;
+}
+
+export interface FleetPartner {
+  id: string;
+  code: string;
+  displayName: string;
+  legalName: string;
+  verificationState: PartnerVerificationState;
+  zoneIds: string[];
+  dailyCapacity: number;
+  contactRef: string;
+  complianceRef: string;
+  statusReason?: string;
+  approvedBy?: string;
+  approvedAt?: string;
+  suspendedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DriverDocument {
+  id: string;
+  type: 'ID_PROOF' | 'LICENSE' | 'VEHICLE_RC';
+  referenceCode: string;
+  verified: boolean;
+  expiresAt: string;
+}
+
+export interface Driver {
+  id: string;
+  code: string;
+  name: string;
+  phoneMasked: string;
+  vehicleLabel: string;
+  partnerId: string | null; // null = direct Saa9vi local hub rider
+  zoneIds: string[];
+  verificationState: DriverVerificationState;
+  documents: DriverDocument[];
+  statusReason?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DriverPresence {
+  driverId: string;
+  availability: AvailabilityState;
+  lastHeartbeatAt: string;
+  location: GeoPoint | null;
+  locationUpdatedAt: string | null;
+  source: 'RIDER_PWA' | 'DEMO_SIMULATOR';
+}
+
+export interface DeliveryContactRef {
+  label: string;
+  phone: string;
+  addressLine: string;
+  pincode: string;
+  location: GeoPoint | null;
+  coordSource: CoordSource;
+}
+
+export interface DeliveryStateHistoryEntry {
+  from: DeliveryState | null;
+  to: DeliveryState;
+  actorId: string;
+  actorRole: string;
+  reason?: string;
+  timestamp: string;
+}
+
+export interface Delivery {
+  id: string;
+  dispatchRequestId: string;
+  saa9viFulfillmentRef: string;
+  /** Opaque routing context only; never authorisation. */
+  channelId: string;
+  saa9viZoneId: string;
+  operationalZoneId: string;
+  providerLane: ProviderLane;
+  state: DeliveryState;
+  distanceKm: number;
+  pickup: DeliveryContactRef;
+  drop: DeliveryContactRef;
+  dropMaskedAt: string | null;
+  dropPurgeScheduledAt: string | null;
+  acceptanceWindowExpiresAt: string;
+  constraintsNote?: string;
+  assignedDriverId: string | null;
+  assignedPartnerId: string | null;
+  currentVerifierGeneration: number;
+  physicalAttemptCount: number;
+  maxDeliveryAttempts: number;
+  wrongCodeAttemptCount: number;
+  handoverLockedUntil: string | null;
+  handoverVerifiedAt: string | null;
+  lastProximityOutcome: ProximityOutcome | null;
+  failureReason?: string;
+  cancelReason?: string;
+  returnReason?: string;
+  overrideApplied: boolean;
+  lifecycleCursor: number;
+  stateHistory: DeliveryStateHistoryEntry[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DriverOffer {
+  id: string;
+  deliveryId: string;
+  driverId: string;
+  zoneId: string;
+  offeredAt: string;
+  expiresAt: string;
+  respondedAt: string | null;
+  outcome: OfferOutcome;
+  declineReason?: string;
+}
+
+export interface Assignment {
+  id: string;
+  deliveryId: string;
+  driverId: string;
+  partnerId: string | null;
+  assignedAt: string;
+  releasedAt: string | null;
+  releaseReason?: string;
+  active: boolean;
+}
+
+export interface DeliveryAttempt {
+  id: string;
+  deliveryId: string;
+  attemptNumber: number;
+  driverId: string;
+  outcome: 'FAILED' | 'SUCCEEDED';
+  reasonCode: string;
+  notes: string;
+  timestamp: string;
+  evidenceId?: string;
+}
+
+export interface DeliveryEvidence {
+  id: string;
+  deliveryId: string;
+  type: EvidenceType;
+  objectKey: string;
+  contentHashSha256: string;
+  mimeType: string;
+  sizeBytes: number;
+  actorId: string;
+  actorRole: string;
+  source: 'RIDER_PWA' | 'OPS_CONSOLE' | 'SYSTEM';
+  notes?: string;
+  proximityOutcome?: ProximityOutcome;
+  distanceFromDropM?: number | null;
+  reviewEligible: boolean;
+  capturedAt: string;
+  retentionExpiresAt: string;
+}
+
+export interface HandoverVerifierRecord {
+  id: string;
+  deliveryId: string;
+  generation: number;
+  /** Unique per-(deliveryId, generation) salt. Exact production KDF pending contract freeze. */
+  saltHex: string;
+  /** Derived verifier digest; plaintext 6-digit code is never stored on Driver Platform. */
+  verifierHex: string;
+  algorithmLabel: 'DEMO_ONLY_PENDING_APPROVED_KDF';
+  expiresAt: string;
+  consumedAt: string | null;
+  createdAt: string;
+}
+
+export interface TrackingSample {
+  id: string;
+  deliveryId: string;
+  driverId: string;
+  location: GeoPoint;
+  recordedAt: string;
+  source: 'RIDER_PWA' | 'DEMO_SIMULATOR';
+}
+
+export interface CanonicalEventEnvelope<TPayload = Record<string, unknown>> {
+  event: CanonicalEventName;
+  version: 1;
+  eventId: string;
+  timestamp: string;
+  dispatchRequestId: string;
+  deliveryId: string;
+  channelId: string;
+  payload: TPayload;
+}
+
+export interface CommandInboxEntry {
+  commandId: string;
+  operation: 'create' | 'cancel' | 'setHandoverVerifier' | 'read';
+  idempotencyKey: string;
+  requestHashSha256: string;
+  signatureStatus: 'VALID' | 'INVALID' | 'DEMO_UNSIGNED_INTERNAL';
+  receivedAt: string;
+  processedAt: string | null;
+  status: 'ACCEPTED' | 'PROCESSED' | 'CONFLICT' | 'FAILED' | 'QUARANTINED';
+  deliveryId?: string;
+  outcomeCode?: string;
+  errorMessage?: string;
+  attempts: number;
+}
+
+export interface OutboxEventRecord {
+  eventId: string;
+  deliveryId: string;
+  envelope: CanonicalEventEnvelope;
+  status: 'PENDING' | 'PUBLISHED' | 'RETRYING' | 'QUARANTINED';
+  attempts: number;
+  maxAttempts: number;
+  nextRetryAt: string;
+  lastError?: string;
+  publishedAt: string | null;
+  createdAt: string;
+}
+
+export interface QuarantinedEvent {
+  id: string;
+  eventId: string;
+  source: 'OUTBOX_DLQ' | 'INBOUND_EVENT' | 'LATE_EVENT' | 'SIGNATURE_FAILURE' | 'POLICY_HOLD';
+  deliveryId?: string;
+  reason: string;
+  payloadHashSha256: string;
+  signatureResult: 'VALID' | 'INVALID' | 'MISSING' | 'NOT_APPLICABLE';
+  reviewStatus: 'OPEN' | 'ACKNOWLEDGED' | 'RESOLVED';
+  receivedAt: string;
+  resolutionNote?: string;
+  resolvedBy?: string;
+  resolvedAt?: string;
+}
+
+export interface AuditRecord {
+  id: string;
+  actorId: string;
+  actorRole: string;
+  action: string;
+  targetType:
+    | 'ZONE'
+    | 'PARTNER'
+    | 'DRIVER'
+    | 'DELIVERY'
+    | 'OFFER'
+    | 'HANDOVER'
+    | 'EVIDENCE'
+    | 'COMMAND'
+    | 'QUARANTINE'
+    | 'USER'
+    | 'RECONCILIATION';
+  targetId: string;
+  reason: string;
+  correlationId: string;
+  summary: string;
+  isOverride: boolean;
+  timestamp: string;
+}
+
+export interface ReconciliationIssue {
+  id: string;
+  kind: 'UNPROCESSED_COMMAND' | 'UNPUBLISHED_OUTBOX' | 'STALE_ASSIGNMENT' | 'EXPIRED_OFFER' | 'SA9VI_STATE_DRIFT';
+  referenceId: string;
+  description: string;
+  severity: 'WARNING' | 'CRITICAL';
+}
+
+export interface ReconciliationRun {
+  id: string;
+  ranAt: string;
+  checkedCommands: number;
+  checkedDeliveries: number;
+  checkedOutbox: number;
+  issues: ReconciliationIssue[];
+}
+
+export interface FakeShippingRecord {
+  dispatchRequestId: string;
+  fulfillmentRef: string;
+  channelId: string;
+  deliveryId: string | null;
+  lastKnownDriverState: DeliveryState | null;
+  receivedEventIds: string[];
+  lastEvent?: string;
+  /** Demo-only mock handover code held strictly inside the fake Saa9vi Shipping simulator. */
+  simulatedPlaintextCode?: string;
+  simulatedVerifierGeneration: number;
+  note: string;
+  updatedAt: string;
+}
+
+export interface GovernanceGate {
+  id: string;
+  gate: string;
+  status: 'PENDING' | 'CONFLICT_AMENDMENT_REQUIRED' | 'PLAN_ONLY' | 'NOT_DECIDED';
+  owner: string;
+  requiredClosure: string;
+}
+
+export interface DemoDatabase {
+  regions: Region[];
+  zones: OperationalZone[];
+  partners: FleetPartner[];
+  drivers: Driver[];
+  users: PlatformUser[];
+  deliveries: Delivery[];
+  offers: DriverOffer[];
+  assignments: Assignment[];
+  attempts: DeliveryAttempt[];
+  evidence: DeliveryEvidence[];
+  verifiers: HandoverVerifierRecord[];
+  trackingSamples: TrackingSample[];
+  commandInbox: CommandInboxEntry[];
+  outbox: OutboxEventRecord[];
+  quarantine: QuarantinedEvent[];
+  audit: AuditRecord[];
+  reconciliationRuns: ReconciliationRun[];
+  fakeShippingInbox: FakeShippingRecord[];
+  seenSignatures: Record<string, string>;
+}
+
+/** Public-safe delivery DTO omitting sensitive verifier hashes and enforcing active-window masking. */
+export interface ScopedDeliveryDTO extends Omit<Delivery, 'pickup' | 'drop'> {
+  pickup: DeliveryContactRef;
+  drop: DeliveryContactRef;
+  piiMasked: boolean;
+  verifierStatus: 'NOT_RECEIVED' | 'PENDING_VERIFICATION' | 'VERIFIED' | 'EXPIRED' | 'LOCKED';
+  verifierExpiresAt: string | null;
+}
+
+export interface AuthSession {
+  token: string;
+  user: PlatformUser;
+  issuedAt: string;
+}

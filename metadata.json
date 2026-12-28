@@ -1,0 +1,6 @@
+{
+  "name": "Saa9vi Driver Platform",
+  "description": "Independent local-delivery operations platform prototype for Saa9vi direct delivery network and approved fleet partners.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
