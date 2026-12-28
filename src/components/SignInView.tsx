@@ -19,8 +19,10 @@ interface SignInViewProps {
   users: DemoUserOption[];
   loading: boolean;
   signingInId: string | null;
+  googleSigningIn?: boolean;
   error: string | null;
   onSelectUser: (userId: string) => void;
+  onGoogleSignIn?: () => void;
 }
 
 function scopeSummary(u: DemoUserOption): string {
@@ -31,7 +33,15 @@ function scopeSummary(u: DemoUserOption): string {
   return 'Veloce fleet rider · Own offers & assigned deliveries';
 }
 
-export function SignInView({ users, loading, signingInId, error, onSelectUser }: SignInViewProps) {
+export function SignInView({
+  users,
+  loading,
+  signingInId,
+  googleSigningIn = false,
+  error,
+  onSelectUser,
+  onGoogleSignIn,
+}: SignInViewProps) {
   return (
     <div className="min-h-screen bg-[#F6F7F9] text-slate-900">
       <header className="border-b border-slate-200 bg-white">
@@ -81,11 +91,23 @@ export function SignInView({ users, loading, signingInId, error, onSelectUser }:
           {/* Right role selector */}
           <div className="lg:col-span-7">
             <div className="rounded-lg border border-slate-200 bg-white">
-              <div className="border-b border-slate-200 px-6 py-4">
-                <h2 className="text-base font-semibold text-slate-900">Sign in to a demo role</h2>
-                <p className="mt-0.5 text-xs text-slate-500">
-                  Fictional seed accounts · No real personal data or credentials required
-                </p>
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-6 py-4">
+                <div>
+                  <h2 className="text-base font-semibold text-slate-900">Sign in to operations console</h2>
+                  <p className="mt-0.5 text-xs text-slate-500">
+                    Use verified Google sign-in or select a fictional demo role below
+                  </p>
+                </div>
+                {onGoogleSignIn && (
+                  <button
+                    type="button"
+                    onClick={onGoogleSignIn}
+                    disabled={googleSigningIn || signingInId !== null}
+                    className="inline-flex items-center gap-2 rounded-md border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap shrink-0"
+                  >
+                    {googleSigningIn ? 'Signing in...' : 'Sign in with Google'}
+                  </button>
+                )}
               </div>
 
               {error && (

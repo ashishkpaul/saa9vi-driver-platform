@@ -128,6 +128,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ userId }),
     }),
+  signInFirebase: (idToken: string) =>
+    request<AuthSession>('/auth/firebase-signin', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${idToken}` },
+    }),
   signOut: () => request<{ ok: boolean }>('/auth/signout', { method: 'POST' }),
   getWorkspace: () => request<WorkspacePayload>('/workspace'),
 

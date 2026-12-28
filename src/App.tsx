@@ -18,6 +18,7 @@ import {
   LogOut,
 } from 'lucide-react';
 import { api, setAuthToken, type MetaResponse, type WorkspacePayload } from './lib/api.ts';
+import { logOut as firebaseLogOut, signInWithGoogle } from './lib/firebase.ts';
 import type { PlatformRole } from '../shared/types.ts';
 import { SignInView } from './components/SignInView.tsx';
 import { RiderPwaView } from './components/RiderPwaView.tsx';
@@ -70,6 +71,7 @@ export default function App() {
   const [demoUsers, setDemoUsers] = useState<DemoUserOption[]>([]);
   const [loadingBoot, setLoadingBoot] = useState(true);
   const [signingInId, setSigningInId] = useState<string | null>(null);
+  const [googleSigningIn, setGoogleSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
   const [workspace, setWorkspace] = useState<WorkspacePayload | null>(null);
@@ -136,11 +138,30 @@ export default function App() {
     }
   };
 
+  const handleGoogleSignIn = async () => {
+    setGoogleSigningIn(true);
+    setAuthError(null);
+    try {
+      const cred = await signInWithGoogle();
+      const idToken = await cred.user.getIdToken();
+      const session = await api.signInFirebase(idToken);
+      setAuthToken(session.token);
+      setSelectedDeliveryId(null);
+      setActiveNav('overview');
+      await refreshWorkspace(`Signed in via Google as ${session.user.name}.`);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Google sign-in failed.');
+    } finally {
+      setGoogleSigningIn(false);
+    }
+  };
+
   const handleSignOut = async () => {
     try {
       await api.signOut();
+      await firebaseLogOut();
     } catch {
-      // Ignore network errors on local signout
+      // Ignore signout errors
     }
     setAuthToken(null);
     setWorkspace(null);
@@ -154,8 +175,10 @@ export default function App() {
         users={demoUsers}
         loading={loadingBoot}
         signingInId={signingInId}
+        googleSigningIn={googleSigningIn}
         error={authError}
         onSelectUser={handleSignIn}
+        onGoogleSignIn={handleGoogleSignIn}
       />
     );
   }

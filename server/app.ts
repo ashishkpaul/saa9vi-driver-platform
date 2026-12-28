@@ -75,6 +75,14 @@ import {
 } from './modules/settings/service.ts';
 import { assertIsSuperAdmin, countActiveSessionsForUser } from './modules/auth/rbac.ts';
 import type { PlatformUser, SettingsSectionKey } from '../shared/types.ts';
+import { requireFirebaseAuth, type FirebaseAuthRequest } from '../src/middleware/auth.ts';
+import { isPostgresConfigured } from '../src/db/index.ts';
+import {
+  createDurableSession,
+  revokeDurableSession,
+  seedPostgresIfEmpty,
+  upsertFirebaseUser,
+} from '../src/db/repository.ts';
 
 interface RequestWithRawBody extends Request {
   rawBody?: string;
@@ -194,9 +202,78 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
     }
   });
 
-  router.post('/auth/signout', (req, res) => {
+  router.post('/auth/firebase-signin', requireFirebaseAuth, async (req: FirebaseAuthRequest, res, next) => {
+    try {
+      const decoded = req.firebaseUser!;
+      const email = (decoded.email ?? '').trim().toLowerCase();
+      if (!email) {
+        throw new DomainError(400, 'EMAIL_REQUIRED', 'Verified Google/Firebase account must include an email address.');
+      }
+
+      let syncedUser: PlatformUser;
+      if (isPostgresConfigured()) {
+        await seedPostgresIfEmpty();
+        syncedUser = await upsertFirebaseUser(decoded.uid, email, decoded.name);
+      } else {
+        syncedUser = store.runTransaction((db) => {
+          const existing = db.users.find((u) => u.email.toLowerCase() === email);
+          if (existing) {
+            existing.lastLoginAt = new Date().toISOString();
+            return { ...existing };
+          }
+          const created: PlatformUser = {
+            id: `usr_fb_${decoded.uid.slice(0, 12)}`,
+            email,
+            name: (decoded.name ?? email.split('@')[0] ?? 'Operator').slice(0, 100),
+            role: 'ZONE_ADMIN',
+            active: true,
+            assignedRegionIds: [],
+            assignedZoneIds: [],
+            partnerId: null,
+            driverId: null,
+            canOverride: false,
+            lastLoginAt: new Date().toISOString(),
+            invitedBy: 'FIREBASE_AUTH',
+            statusReason: 'Authenticated via Google/Firebase; awaiting Super Admin role/zone assignment.',
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          };
+          db.users.push(created);
+          return created;
+        });
+      }
+
+      if (!syncedUser.active) {
+        throw new DomainError(403, 'ACCOUNT_SUSPENDED', 'Account is suspended and cannot sign in.');
+      }
+
+      const sec = store.read().settings?.security;
+      const session = issueDemoSession(syncedUser, {
+        allowMultipleSessionsPerUser: sec?.allowMultipleSessionsPerUser,
+      });
+
+      if (isPostgresConfigured()) {
+        await createDurableSession(syncedUser.id, session.token);
+      }
+
+      res.json(session);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/auth/signout', async (req, res) => {
     const token = extractBearer(req);
-    if (token) revokeSession(token);
+    if (token) {
+      revokeSession(token);
+      if (isPostgresConfigured()) {
+        try {
+          await revokeDurableSession(token);
+        } catch (err) {
+          console.error('Durable session revocation failed during sign-out:', err);
+        }
+      }
+    }
     res.json({ ok: true });
   });
 
