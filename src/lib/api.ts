@@ -163,7 +163,7 @@ export const api = {
     }),
   restoreBackup: (body: {
     database: Record<string, unknown>;
-    expectedChecksumSha256?: string;
+    expectedChecksumSha256: string;
     expectedSettingsVersion?: number;
     reason: string;
   }) =>

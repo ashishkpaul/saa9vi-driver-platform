@@ -316,12 +316,17 @@ export function SettingsCentreView({
 
   const handleConfirmRestore = async (importReason: string) => {
     if (!settings) return;
+    if (!/^[0-9a-fA-F]{64}$/.test(restoreChecksum.trim())) {
+      onError('A valid 64-character SHA-256 checksum is required for verified snapshot import.');
+      setRestoreConfirmOpen(false);
+      return;
+    }
     setSaving(true);
     try {
       const database = JSON.parse(restoreJson) as Record<string, unknown>;
       const res = await api.restoreBackup({
         database,
-        expectedChecksumSha256: restoreChecksum.trim() || undefined,
+        expectedChecksumSha256: restoreChecksum.trim(),
         expectedSettingsVersion: settings.version,
         reason: importReason,
       });
@@ -775,7 +780,7 @@ export function SettingsCentreView({
               <div>
                 <strong>Hard-locked authentication mode:</strong>{' '}
                 <span className="font-mono font-semibold">{secDraft.authMode}</span> — read-only in Demo Mode.
-                Password hashing, IdP/SSO, and MFA enforcement remain <strong>inactive</strong> until production identity is provisioned.
+                Sessions live in a <strong>process-local in-memory Map</strong> (lost on restart, not shared across instances). Password hashing, durable session storage, IdP/SSO, and MFA enforcement remain <strong>inactive</strong> until production identity is provisioned.
               </div>
             </div>
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -1138,7 +1143,7 @@ export function SettingsCentreView({
                 </h2>
               </div>
               <p className="text-slate-500">
-                Downloads the current local demo JSON file with a SHA-256 integrity checksum for development testing only.
+                Downloads the current local demo JSON file with a SHA-256 integrity checksum for development testing only. Export files are <strong>not stored server-side</strong> and contain demo user emails and unmasked delivery contact fields — do not commit exported files to Git or share publicly.
               </p>
               <div>
                 <label className="mb-1 block font-medium text-slate-700">Snapshot label</label>
@@ -1178,7 +1183,7 @@ export function SettingsCentreView({
                 </h2>
               </div>
               <p className="text-slate-500">
-                Runs strict row schema validation, referential delivery→zone check, SHA-256 verification, settings version guard (v{settings.version}), and revokes stale sessions for removed/deactivated/role-changed users.
+                Validates every entity schema, all foreign-key references, unique IDs, mandatory 64-char SHA-256 checksum, and settings version guard (v{settings.version}). Preserves pre-restore audit, settings history, and snapshot logs; revokes stale sessions for removed/deactivated/role-changed users.
               </p>
               <div>
                 <label className="mb-1 block font-medium text-slate-700">Choose demo snapshot JSON file</label>
@@ -1193,8 +1198,9 @@ export function SettingsCentreView({
                 )}
               </div>
               <div>
-                <label className="mb-1 block font-medium text-slate-700">Expected SHA-256 checksum (optional)</label>
+                <label className="mb-1 block font-medium text-slate-700">Expected SHA-256 checksum (required, 64 hex chars)</label>
                 <input
+                  required
                   value={restoreChecksum}
                   onChange={(e) => setRestoreChecksum(e.target.value)}
                   placeholder="Auto-filled from exported file"
@@ -1203,7 +1209,7 @@ export function SettingsCentreView({
               </div>
               <button
                 type="button"
-                disabled={saving || !restoreJson}
+                disabled={saving || !restoreJson || !/^[0-9a-fA-F]{64}$/.test(restoreChecksum.trim())}
                 onClick={() => setRestoreConfirmOpen(true)}
                 className="rounded-md border border-red-300 bg-white px-4 py-2 font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
               >
@@ -1236,7 +1242,12 @@ export function SettingsCentreView({
                     {backups.map((b) => (
                       <tr key={b.id}>
                         <td className="px-4 py-2.5">
-                          <p className="font-semibold text-slate-900">{b.label}</p>
+                          <p className="font-semibold text-slate-900">
+                            <span className="mr-1.5 font-mono text-[10px] font-semibold uppercase text-slate-500">
+                              [{b.operation ?? 'EXPORT'}]
+                            </span>
+                            {b.label}
+                          </p>
                           <p className="text-[11px] text-slate-500">{b.note}</p>
                         </td>
                         <td className="px-3 py-2.5 font-mono text-[11px] text-slate-700">

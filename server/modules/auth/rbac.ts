@@ -26,8 +26,10 @@ export class DomainError extends Error {
 }
 
 /**
- * In-memory session store for Demo Mode bearer tokens.
+ * DEMO_IN_MEMORY_SESSION_MAP — process-local in-memory session store for Demo Mode only.
+ * Limitations: lost on server restart, not shared across instances, not backed by Redis/PostgreSQL.
  * Tokens are never persisted in browser localStorage.
+ * Must be replaced with a durable session/IdP architecture before production use.
  */
 interface ActiveSessionEntry {
   sessionId: string;

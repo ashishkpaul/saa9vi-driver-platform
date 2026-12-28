@@ -55,6 +55,19 @@ import {
 } from '../server/modules/settings/service.ts';
 import { canTransition } from '../shared/stateMachine.ts';
 
+function canonicalTestChecksum(value: unknown): string {
+  const stringify = (v: unknown): string => {
+    if (v === null || typeof v !== 'object') return JSON.stringify(v);
+    if (Array.isArray(v)) return `[${v.map(stringify).join(',')}]`;
+    const obj = v as Record<string, unknown>;
+    const keys = Object.keys(obj)
+      .filter((k) => obj[k] !== undefined)
+      .sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${stringify(obj[k])}`).join(',')}}`;
+  };
+  return crypto.createHash('sha256').update(stringify(value)).digest('hex');
+}
+
 function withTempStore(fn: (store: LocalDurableStore) => void) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'saa9vi-dp-test-'));
   const filePath = path.join(tmpDir, 'db.json');
@@ -691,7 +704,17 @@ test('Backup export generates verifiable SHA-256 checksum and restore rejects ta
       (err: unknown) => err instanceof DomainError && err.code === 'BACKUP_CHECKSUM_MISMATCH'
     );
 
-    // Reject snapshot missing active Super Admin
+    // Reject snapshot missing expectedChecksumSha256
+    assert.throws(
+      () =>
+        restoreFromBackupSnapshot(store, superAdmin, {
+          database: exported.database,
+          reason: 'Should require explicit checksum',
+        }),
+      (err: unknown) => err instanceof DomainError && err.code === 'INVALID_BACKUP_SNAPSHOT'
+    );
+
+    // Reject snapshot missing active Super Admin (with matching checksum so invariant check runs)
     const noSuperDb = {
       ...exported.database,
       users: exported.database.users.filter((u) => u.role !== 'SUPER_ADMIN'),
@@ -700,6 +723,7 @@ test('Backup export generates verifiable SHA-256 checksum and restore rejects ta
       () =>
         restoreFromBackupSnapshot(store, superAdmin, {
           database: noSuperDb,
+          expectedChecksumSha256: canonicalTestChecksum(noSuperDb),
           reason: 'Should reject missing super admin',
         }),
       (err: unknown) => err instanceof DomainError && err.code === 'BACKUP_MISSING_SUPER_ADMIN'
@@ -777,15 +801,16 @@ test('Settings optimistic concurrency and cross-section invariants protect again
   });
 });
 
-test('Snapshot import enforces strict row schemas, referential integrity, version guard, and revokes stale sessions', () => {
+test('Snapshot import enforces strict full-entity schemas, FK integrity, uniqueness, deterministic history, and session revocation', () => {
   withTempStore((store) => {
     const db = store.read();
     const superAdmin = db.users.find((u) => u.id === 'usr_super')!;
 
-    // Create a clean baseline snapshot BEFORE adding an extra active user
+    // Create a clean baseline snapshot BEFORE adding an extra active user & settings revision
     const exported = createBackupExport(store, superAdmin, { label: 'clean-baseline' });
+    const dummyChecksum = 'a'.repeat(64);
 
-    // 1. Malformed user email rejected by element-level Zod validation
+    // 1. Malformed user email rejected by strict Zod schema
     const badEmailSnap = {
       ...exported.database,
       users: exported.database.users.map((u, idx) => (idx === 0 ? { ...u, email: 'not-an-email' } : u)),
@@ -794,6 +819,7 @@ test('Snapshot import enforces strict row schemas, referential integrity, versio
       () =>
         restoreFromBackupSnapshot(store, superAdmin, {
           database: badEmailSnap,
+          expectedChecksumSha256: dummyChecksum,
           reason: 'Should reject invalid email row',
         }),
       (err: unknown) => err instanceof DomainError && err.code === 'INVALID_BACKUP_SNAPSHOT'
@@ -808,12 +834,28 @@ test('Snapshot import enforces strict row schemas, referential integrity, versio
       () =>
         restoreFromBackupSnapshot(store, superAdmin, {
           database: badZoneSnap,
+          expectedChecksumSha256: dummyChecksum,
           reason: 'Should reject zone above 7km cap',
         }),
       (err: unknown) => err instanceof DomainError && err.code === 'INVALID_BACKUP_SNAPSHOT'
     );
 
-    // 3. Orphan delivery referencing missing zone rejected
+    // 3. Invalid enum inside nested operational array (offer.outcome) rejected
+    const badOfferSnap = {
+      ...exported.database,
+      offers: exported.database.offers.map((o, idx) => (idx === 0 ? { ...o, outcome: 'BOGUS_STATE' } : o)),
+    };
+    assert.throws(
+      () =>
+        restoreFromBackupSnapshot(store, superAdmin, {
+          database: badOfferSnap,
+          expectedChecksumSha256: dummyChecksum,
+          reason: 'Should reject invalid offer outcome enum',
+        }),
+      (err: unknown) => err instanceof DomainError && err.code === 'INVALID_BACKUP_SNAPSHOT'
+    );
+
+    // 4. Orphan delivery referencing missing zone rejected (with matching checksum)
     const orphanSnap = {
       ...exported.database,
       deliveries: exported.database.deliveries.map((d, idx) =>
@@ -824,12 +866,61 @@ test('Snapshot import enforces strict row schemas, referential integrity, versio
       () =>
         restoreFromBackupSnapshot(store, superAdmin, {
           database: orphanSnap,
+          expectedChecksumSha256: canonicalTestChecksum(orphanSnap),
           reason: 'Should reject orphan delivery reference',
         }),
       (err: unknown) => err instanceof DomainError && err.code === 'BACKUP_REFERENTIAL_ERROR'
     );
 
-    // 4. Stale expectedSettingsVersion rejected with 409
+    // 5. Broken zone -> region FK rejected
+    const badRegionFk = {
+      ...exported.database,
+      zones: exported.database.zones.map((z, idx) => (idx === 0 ? { ...z, regionId: 'reg_missing' } : z)),
+    };
+    assert.throws(
+      () =>
+        restoreFromBackupSnapshot(store, superAdmin, {
+          database: badRegionFk,
+          expectedChecksumSha256: canonicalTestChecksum(badRegionFk),
+          reason: 'Should reject zone referencing missing region',
+        }),
+      (err: unknown) => err instanceof DomainError && err.code === 'BACKUP_REFERENTIAL_ERROR'
+    );
+
+    // 6. Broken offer -> driver FK rejected
+    const badOfferDriverFk = {
+      ...exported.database,
+      offers: exported.database.offers.map((o, idx) => (idx === 0 ? { ...o, driverId: 'drv_missing' } : o)),
+    };
+    assert.throws(
+      () =>
+        restoreFromBackupSnapshot(store, superAdmin, {
+          database: badOfferDriverFk,
+          expectedChecksumSha256: canonicalTestChecksum(badOfferDriverFk),
+          reason: 'Should reject offer referencing missing driver',
+        }),
+      (err: unknown) => err instanceof DomainError && err.code === 'BACKUP_REFERENTIAL_ERROR'
+    );
+
+    // 7. Duplicate delivery ID rejected
+    const dupDeliverySnap = {
+      ...exported.database,
+      deliveries: [
+        ...exported.database.deliveries,
+        { ...exported.database.deliveries[0], dispatchRequestId: 'FUL-DUP:1' },
+      ],
+    };
+    assert.throws(
+      () =>
+        restoreFromBackupSnapshot(store, superAdmin, {
+          database: dupDeliverySnap,
+          expectedChecksumSha256: canonicalTestChecksum(dupDeliverySnap),
+          reason: 'Should reject duplicate delivery ID',
+        }),
+      (err: unknown) => err instanceof DomainError && err.code === 'BACKUP_DUPLICATE_ID'
+    );
+
+    // 8. Stale expectedSettingsVersion rejected with 409
     assert.throws(
       () =>
         restoreFromBackupSnapshot(store, superAdmin, {
@@ -841,7 +932,13 @@ test('Snapshot import enforces strict row schemas, referential integrity, versio
       (err: unknown) => err instanceof DomainError && err.statusCode === 409 && err.code === 'SETTINGS_VERSION_CONFLICT'
     );
 
-    // 5. Importing baseline after inviting a new user revokes that removed user's active session
+    // 9. Advance settings, invite a user, then restore -> deterministic preservation & session revocation
+    const v1 = getPlatformSettings(store, superAdmin);
+    updateSettingsSection(store, 'application', superAdmin, {
+      expectedVersion: v1.version,
+      reason: 'Pre-restore settings change that must stay in history',
+      data: { ...v1.application, controlCentreLabel: 'Pre-Restore Ops Label' },
+    });
     const tempUser = createOrInviteUser(store, superAdmin, {
       name: 'Temp Ops Reviewer',
       email: 'temp.reviewer@saa9vi-ops.example',
@@ -854,14 +951,30 @@ test('Snapshot import enforces strict row schemas, referential integrity, versio
     const tempSession = issueDemoSession(tempUser);
     assert.ok(resolveSessionUser(tempSession.token, store.read()));
 
+    const preAuditIds = new Set(store.read().audit.map((a) => a.id));
+    const preSettingsVersion = store.read().settings!.version;
+
     const restored = restoreFromBackupSnapshot(store, superAdmin, {
       database: exported.database,
       expectedChecksumSha256: exported.record.checksumSha256,
-      expectedSettingsVersion: store.read().settings!.version,
-      reason: 'Restore baseline and revoke removed user session',
+      expectedSettingsVersion: preSettingsVersion,
+      reason: 'Restore baseline and verify deterministic history',
     });
     assert.ok(restored.revokedSessions >= 1);
     assert.equal(resolveSessionUser(tempSession.token, store.read()), null);
+
+    const postDb = store.read();
+    // Settings version advances monotonically beyond pre-restore version
+    assert.equal(postDb.settings!.version, preSettingsVersion + 1);
+    // Pre-restore settings history & audit records are preserved deterministically
+    assert.ok(postDb.settingsHistory!.some((r) => r.version === preSettingsVersion));
+    assert.ok(postDb.settingsHistory![0].section === 'restore');
+    for (const id of preAuditIds) {
+      assert.ok(postDb.audit.some((a) => a.id === id), `Expected pre-restore audit ${id} to be preserved`);
+    }
+    assert.equal(postDb.audit[0].action, 'DEMO_SNAPSHOT_IMPORTED');
+    assert.equal(postDb.backupHistory![0].operation, 'RESTORE');
+    assert.ok(postDb.backupHistory!.some((b) => b.operation === 'EXPORT'));
   });
 });
 
@@ -916,6 +1029,18 @@ test('HTTP Express API enforces feature flags, override reason length, evidence 
     const partnerExport = await apiCall('POST', '/backups/export', partnerTok, { label: 'forbidden' });
     assert.equal(partnerExport.status, 403);
     assert.equal(partnerExport.json.error?.code, 'SUPER_ADMIN_REQUIRED');
+
+    // Verify Cache-Control: no-store on settings and backup export endpoints
+    const rawSettingsRes = await fetch(`${baseUrl}/settings`, {
+      headers: { Authorization: `Bearer ${superTok}` },
+    });
+    assert.equal(rawSettingsRes.headers.get('cache-control'), 'no-store');
+    const rawExportRes = await fetch(`${baseUrl}/backups/export`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${superTok}` },
+      body: JSON.stringify({ label: 'no-store-check' }),
+    });
+    assert.equal(rawExportRes.headers.get('cache-control'), 'no-store');
 
     // Disable all configurable feature flags via HTTP PATCH /api/settings/features
     const currentSettings = db.settings!;

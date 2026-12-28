@@ -351,6 +351,7 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
 
   router.get('/settings', requireAuth, (req: RequestWithRawBody, res, next) => {
     try {
+      res.setHeader('Cache-Control', 'no-store');
       res.json({
         settings: getPlatformSettings(store, req.authUser!),
         history: getSettingsHistory(store, req.authUser!),
@@ -382,9 +383,10 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
     }
   });
 
-  // Local Backup & Recovery snapshots (Super Admin only)
+  // Demo Snapshot Export/Import (local JSON only; not production backup/DR; Super Admin only)
   router.get('/backups', requireAuth, (req: RequestWithRawBody, res, next) => {
     try {
+      res.setHeader('Cache-Control', 'no-store');
       res.json({ backups: listBackupHistory(store, req.authUser!) });
     } catch (err) {
       next(err);
@@ -393,6 +395,7 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
 
   router.post('/backups/export', requireAuth, (req: RequestWithRawBody, res, next) => {
     try {
+      res.setHeader('Cache-Control', 'no-store');
       const result = createBackupExport(store, req.authUser!, req.body);
       res.status(201).json(result);
     } catch (err) {
@@ -402,6 +405,7 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
 
   router.post('/backups/restore', requireAuth, (req: RequestWithRawBody, res, next) => {
     try {
+      res.setHeader('Cache-Control', 'no-store');
       const result = restoreFromBackupSnapshot(store, req.authUser!, req.body);
       res.json(result);
     } catch (err) {

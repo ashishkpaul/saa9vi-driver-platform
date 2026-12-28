@@ -396,6 +396,7 @@ export function createBackupExport(
     const record: BackupSnapshotRecord = {
       id: `bkp_${crypto.randomBytes(5).toString('hex')}`,
       label: parsed.data.label,
+      operation: 'EXPORT',
       createdBy: actor.id,
       createdAt: now,
       sizeBytes,
@@ -410,7 +411,9 @@ export function createBackupExport(
         audit: db.audit.length,
         settingsVersion: s.version,
       },
-      note: parsed.data.note?.trim() || 'Local JSON snapshot exported (Demo Mode; no external object storage).',
+      note:
+        parsed.data.note?.trim() ||
+        'Local JSON snapshot exported (Demo Mode; no server object storage retention — handle as sensitive local test file).',
     };
 
     db.backupHistory = [record, ...(db.backupHistory ?? [])].slice(0, 50);
@@ -421,11 +424,149 @@ export function createBackupExport(
       'BACKUP',
       record.id,
       parsed.data.label,
-      `Exported local snapshot ${record.label} (${sizeBytes} bytes, sha256:${checksumSha256.slice(0, 12)}).`
+      `Exported local demo snapshot ${record.label} (${sizeBytes} bytes, sha256:${checksumSha256.slice(0, 12)}).`
     );
 
     return { record, database: exportPayload };
   });
+}
+
+function assertUniqueIds(items: Array<{ id: string }>, entityLabel: string): Set<string> {
+  const seen = new Set<string>();
+  for (const item of items) {
+    if (seen.has(item.id)) {
+      throw new DomainError(
+        400,
+        'BACKUP_DUPLICATE_ID',
+        `Snapshot contains duplicate ${entityLabel} ID: ${item.id}.`
+      );
+    }
+    seen.add(item.id);
+  }
+  return seen;
+}
+
+function assertUniqueField<T>(items: T[], selector: (item: T) => string, label: string): void {
+  const seen = new Set<string>();
+  for (const item of items) {
+    const key = selector(item);
+    if (seen.has(key)) {
+      throw new DomainError(400, 'BACKUP_DUPLICATE_KEY', `Snapshot contains duplicate ${label}: ${key}.`);
+    }
+    seen.add(key);
+  }
+}
+
+function validateSnapshotIntegrity(incoming: DemoDatabase): void {
+  // Active Super Admin invariant
+  if (!incoming.users.some((u) => u.role === 'SUPER_ADMIN' && u.active)) {
+    throw new DomainError(
+      400,
+      'BACKUP_MISSING_SUPER_ADMIN',
+      'Snapshot import rejected: must include at least one active Super Admin user.'
+    );
+  }
+
+  // Unique IDs across collections
+  const regionIds = assertUniqueIds(incoming.regions, 'region');
+  const zoneIds = assertUniqueIds(incoming.zones, 'zone');
+  const partnerIds = assertUniqueIds(incoming.partners, 'partner');
+  const driverIds = assertUniqueIds(incoming.drivers, 'driver');
+  assertUniqueIds(incoming.users, 'user');
+  const deliveryIds = assertUniqueIds(incoming.deliveries, 'delivery');
+  assertUniqueIds(incoming.offers, 'offer');
+  assertUniqueIds(incoming.assignments, 'assignment');
+  assertUniqueIds(incoming.attempts, 'attempt');
+  assertUniqueIds(incoming.evidence, 'evidence');
+  assertUniqueIds(incoming.verifiers, 'verifier');
+  assertUniqueIds(incoming.trackingSamples, 'tracking sample');
+  assertUniqueIds(incoming.quarantine, 'quarantine record');
+  assertUniqueIds(incoming.audit, 'audit record');
+  assertUniqueField(incoming.deliveries, (d) => d.dispatchRequestId, 'delivery dispatchRequestId');
+  assertUniqueField(incoming.commandInbox, (c) => c.commandId, 'commandInbox commandId');
+  assertUniqueField(incoming.outbox, (o) => o.eventId, 'outbox eventId');
+
+  // Referential checks across all entities
+  for (const zone of incoming.zones) {
+    if (!regionIds.has(zone.regionId)) {
+      throw new DomainError(400, 'BACKUP_REFERENTIAL_ERROR', `Zone ${zone.id} references unknown region ${zone.regionId}.`);
+    }
+  }
+  for (const partner of incoming.partners) {
+    for (const zId of partner.zoneIds) {
+      if (!zoneIds.has(zId)) {
+        throw new DomainError(400, 'BACKUP_REFERENTIAL_ERROR', `Partner ${partner.id} references unknown zone ${zId}.`);
+      }
+    }
+  }
+  for (const driver of incoming.drivers) {
+    if (driver.partnerId && !partnerIds.has(driver.partnerId)) {
+      throw new DomainError(400, 'BACKUP_REFERENTIAL_ERROR', `Driver ${driver.id} references unknown partner ${driver.partnerId}.`);
+    }
+    for (const zId of driver.zoneIds) {
+      if (!zoneIds.has(zId)) {
+        throw new DomainError(400, 'BACKUP_REFERENTIAL_ERROR', `Driver ${driver.id} references unknown zone ${zId}.`);
+      }
+    }
+  }
+  for (const user of incoming.users) {
+    if (user.partnerId && !partnerIds.has(user.partnerId)) {
+      throw new DomainError(400, 'BACKUP_REFERENTIAL_ERROR', `User ${user.id} references unknown partner ${user.partnerId}.`);
+    }
+    if (user.driverId && !driverIds.has(user.driverId)) {
+      throw new DomainError(400, 'BACKUP_REFERENTIAL_ERROR', `User ${user.id} references unknown driver ${user.driverId}.`);
+    }
+  }
+  for (const d of incoming.deliveries) {
+    if (!zoneIds.has(d.operationalZoneId)) {
+      throw new DomainError(400, 'BACKUP_REFERENTIAL_ERROR', `Delivery ${d.id} references unknown zone ${d.operationalZoneId}.`);
+    }
+    if (d.assignedDriverId && !driverIds.has(d.assignedDriverId)) {
+      throw new DomainError(400, 'BACKUP_REFERENTIAL_ERROR', `Delivery ${d.id} references unknown driver ${d.assignedDriverId}.`);
+    }
+    if (d.assignedPartnerId && !partnerIds.has(d.assignedPartnerId)) {
+      throw new DomainError(400, 'BACKUP_REFERENTIAL_ERROR', `Delivery ${d.id} references unknown partner ${d.assignedPartnerId}.`);
+    }
+  }
+  for (const o of incoming.offers) {
+    if (!deliveryIds.has(o.deliveryId)) {
+      throw new DomainError(400, 'BACKUP_REFERENTIAL_ERROR', `Offer ${o.id} references unknown delivery ${o.deliveryId}.`);
+    }
+    if (!driverIds.has(o.driverId)) {
+      throw new DomainError(400, 'BACKUP_REFERENTIAL_ERROR', `Offer ${o.id} references unknown driver ${o.driverId}.`);
+    }
+    if (!zoneIds.has(o.zoneId)) {
+      throw new DomainError(400, 'BACKUP_REFERENTIAL_ERROR', `Offer ${o.id} references unknown zone ${o.zoneId}.`);
+    }
+  }
+  for (const a of incoming.assignments) {
+    if (!deliveryIds.has(a.deliveryId) || !driverIds.has(a.driverId)) {
+      throw new DomainError(400, 'BACKUP_REFERENTIAL_ERROR', `Assignment ${a.id} references unknown delivery or driver.`);
+    }
+    if (a.partnerId && !partnerIds.has(a.partnerId)) {
+      throw new DomainError(400, 'BACKUP_REFERENTIAL_ERROR', `Assignment ${a.id} references unknown partner ${a.partnerId}.`);
+    }
+  }
+  for (const att of incoming.attempts) {
+    if (!deliveryIds.has(att.deliveryId) || !driverIds.has(att.driverId)) {
+      throw new DomainError(400, 'BACKUP_REFERENTIAL_ERROR', `Attempt ${att.id} references unknown delivery or driver.`);
+    }
+  }
+  for (const ev of incoming.evidence) {
+    if (!deliveryIds.has(ev.deliveryId)) {
+      throw new DomainError(400, 'BACKUP_REFERENTIAL_ERROR', `Evidence ${ev.id} references unknown delivery ${ev.deliveryId}.`);
+    }
+  }
+  for (const ver of incoming.verifiers) {
+    if (!deliveryIds.has(ver.deliveryId)) {
+      throw new DomainError(400, 'BACKUP_REFERENTIAL_ERROR', `Verifier ${ver.id} references unknown delivery ${ver.deliveryId}.`);
+    }
+  }
+  for (const sample of incoming.trackingSamples) {
+    if (!deliveryIds.has(sample.deliveryId) || !driverIds.has(sample.driverId)) {
+      throw new DomainError(400, 'BACKUP_REFERENTIAL_ERROR', `Tracking sample ${sample.id} references unknown delivery or driver.`);
+    }
+  }
 }
 
 export function restoreFromBackupSnapshot(
@@ -451,12 +592,10 @@ export function restoreFromBackupSnapshot(
   // Sort all keys recursively so checksum matches regardless of JSON or Zod key ordering
   const incoming = parsed.data.database as unknown as DemoDatabase;
   const canonicalPayload = buildCanonicalBackupPayload(incoming);
-  const actualChecksum = sha256Hex(canonicalStringify(canonicalPayload));
+  const canonicalJson = canonicalStringify(canonicalPayload);
+  const actualChecksum = sha256Hex(canonicalJson);
 
-  if (
-    parsed.data.expectedChecksumSha256 &&
-    parsed.data.expectedChecksumSha256.toLowerCase() !== actualChecksum.toLowerCase()
-  ) {
+  if (parsed.data.expectedChecksumSha256.toLowerCase() !== actualChecksum.toLowerCase()) {
     throw new DomainError(
       400,
       'BACKUP_CHECKSUM_MISMATCH',
@@ -464,26 +603,7 @@ export function restoreFromBackupSnapshot(
     );
   }
 
-  // Ensure restoring snapshot still contains at least one active Super Admin
-  const hasActiveSuper = incoming.users.some((u) => u.role === 'SUPER_ADMIN' && u.active);
-  if (!hasActiveSuper) {
-    throw new DomainError(
-      400,
-      'BACKUP_MISSING_SUPER_ADMIN',
-      'Snapshot import rejected: must include at least one active Super Admin user.'
-    );
-  }
-
-  // Referential sanity check: deliveries must reference zones present in the snapshot
-  const zoneIdSet = new Set(incoming.zones.map((z) => z.id));
-  const orphanDelivery = incoming.deliveries.find((d) => !zoneIdSet.has(d.operationalZoneId));
-  if (orphanDelivery) {
-    throw new DomainError(
-      400,
-      'BACKUP_REFERENTIAL_ERROR',
-      `Snapshot delivery ${orphanDelivery.id} references unknown zone ${orphanDelivery.operationalZoneId}.`
-    );
-  }
+  validateSnapshotIntegrity(incoming);
 
   return store.runTransaction((db) => {
     const prevSettingsVersion = db.settings?.version ?? 1;
@@ -498,16 +618,36 @@ export function restoreFromBackupSnapshot(
       );
     }
 
+    const preRestoreCounts = {
+      deliveries: db.deliveries.length,
+      zones: db.zones.length,
+      users: db.users.length,
+      audit: db.audit.length,
+      settingsVersion: prevSettingsVersion,
+    };
+
     const previousUsers = db.users;
+    const preRestoreSettingsHistory = db.settingsHistory ?? [];
+    const preRestoreBackupHistory = db.backupHistory ?? [];
+    const preRestoreAudit = db.audit ?? [];
+    const now = new Date().toISOString();
+
+    const incomingSettingsVersion = incoming.settings?.version ?? 0;
+    const nextSettingsVersion = Math.max(prevSettingsVersion, incomingSettingsVersion) + 1;
     const restoredSettings: PlatformSettings = incoming.settings
       ? {
           ...createDefaultPlatformSettings(),
           ...incoming.settings,
-          version: prevSettingsVersion + 1,
-          updatedAt: new Date().toISOString(),
+          version: nextSettingsVersion,
+          updatedAt: now,
           updatedBy: actor.id,
         }
-      : createDefaultPlatformSettings();
+      : {
+          ...createDefaultPlatformSettings(),
+          version: nextSettingsVersion,
+          updatedAt: now,
+          updatedBy: actor.id,
+        };
 
     // Enforce hard locks on restored settings
     restoredSettings.security.authMode = 'DEMO_USER_SELECTION_ONLY';
@@ -515,27 +655,52 @@ export function restoreFromBackupSnapshot(
     restoredSettings.evidencePrivacy.storageEncryption = 'LOCAL_DEMO_METADATA_ONLY';
     restoredSettings.features.liveSaa9viIntegrationEnabled = false;
 
-    Object.assign(db, {
-      ...incoming,
-      seenSignatures: {},
-      settings: restoredSettings,
-      settingsHistory: [
-        {
-          id: `setrev_v${restoredSettings.version}_restore`,
-          version: restoredSettings.version,
-          section: 'restore',
-          actorId: actor.id,
-          actorRole: actor.role,
-          reason: parsed.data.reason,
-          summary: `Settings imported from demo snapshot (sha256:${actualChecksum.slice(0, 12)}) as v${restoredSettings.version}.`,
-          changedKeys: ['demo_snapshot_import'],
-          snapshot: structuredClone(restoredSettings),
-          timestamp: new Date().toISOString(),
-        },
-        ...(db.settingsHistory ?? []),
-      ].slice(0, 100),
-      backupHistory: db.backupHistory ?? [],
-    });
+    // Cross-section invariant guard on restored settings
+    validateCrossSectionInvariants(restoredSettings, incoming);
+
+    // Deterministic merge of audit trail (preserve pre-restore entries + snapshot entries, deduped by id)
+    const auditMap = new Map<string, (typeof preRestoreAudit)[number]>();
+    for (const entry of incoming.audit) auditMap.set(entry.id, entry);
+    for (const entry of preRestoreAudit) auditMap.set(entry.id, entry);
+    const mergedAudit = Array.from(auditMap.values()).sort(
+      (a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp)
+    );
+
+    const restoreRevision: SettingsRevision = {
+      id: `setrev_v${restoredSettings.version}_restore_${crypto.randomBytes(3).toString('hex')}`,
+      version: restoredSettings.version,
+      section: 'restore',
+      actorId: actor.id,
+      actorRole: actor.role,
+      reason: parsed.data.reason,
+      summary: `Imported demo snapshot (sha256:${actualChecksum.slice(0, 12)}) from settings v${incomingSettingsVersion || 0} over v${prevSettingsVersion} as v${restoredSettings.version}.`,
+      changedKeys: ['demo_snapshot_import'],
+      snapshot: structuredClone(restoredSettings),
+      timestamp: now,
+    };
+
+    // Operational collections replaced from verified snapshot; governance logs preserved deterministically
+    db.regions = structuredClone(incoming.regions);
+    db.zones = structuredClone(incoming.zones);
+    db.partners = structuredClone(incoming.partners);
+    db.drivers = structuredClone(incoming.drivers);
+    db.users = structuredClone(incoming.users);
+    db.deliveries = structuredClone(incoming.deliveries);
+    db.offers = structuredClone(incoming.offers);
+    db.assignments = structuredClone(incoming.assignments);
+    db.attempts = structuredClone(incoming.attempts);
+    db.evidence = structuredClone(incoming.evidence);
+    db.verifiers = structuredClone(incoming.verifiers);
+    db.trackingSamples = structuredClone(incoming.trackingSamples);
+    db.commandInbox = structuredClone(incoming.commandInbox);
+    db.outbox = structuredClone(incoming.outbox);
+    db.quarantine = structuredClone(incoming.quarantine);
+    db.reconciliationRuns = structuredClone(incoming.reconciliationRuns);
+    db.fakeShippingInbox = structuredClone(incoming.fakeShippingInbox);
+    db.seenSignatures = {};
+    db.settings = restoredSettings;
+    db.settingsHistory = [restoreRevision, ...preRestoreSettingsHistory].slice(0, 100);
+    db.audit = mergedAudit;
 
     // Safe session coordination: revoke sessions for any user missing, deactivated, or role-changed
     const nextUserMap = new Map(db.users.map((u) => [u.id, u]));
@@ -547,21 +712,15 @@ export function restoreFromBackupSnapshot(
       }
     }
 
-    appendSettingsAudit(
-      db,
-      actor,
-      'DEMO_SNAPSHOT_IMPORTED',
-      'BACKUP',
-      `sha256:${actualChecksum.slice(0, 12)}`,
-      parsed.data.reason,
-      `Imported demo snapshot (${incoming.deliveries.length} deliveries, ${incoming.zones.length} zones, ${incoming.users.length} users, revoked ${revokedSessions} stale session(s)).`
-    );
-
-    return {
-      ok: true as const,
+    const restoreLogEntry: BackupSnapshotRecord = {
+      id: `rst_${crypto.randomBytes(5).toString('hex')}`,
+      label: `restore-${actualChecksum.slice(0, 8)}`,
+      operation: 'RESTORE',
+      createdBy: actor.id,
+      createdAt: now,
+      sizeBytes: Buffer.byteLength(canonicalJson, 'utf8'),
       checksumSha256: actualChecksum,
-      revokedSessions,
-      restoredCounts: {
+      recordCounts: {
         regions: db.regions.length,
         zones: db.zones.length,
         partners: db.partners.length,
@@ -571,6 +730,25 @@ export function restoreFromBackupSnapshot(
         audit: db.audit.length,
         settingsVersion: restoredSettings.version,
       },
+      note: `Restored over pre-restore (${preRestoreCounts.deliveries} del, v${preRestoreCounts.settingsVersion}); revoked ${revokedSessions} stale session(s).`,
+    };
+    db.backupHistory = [restoreLogEntry, ...preRestoreBackupHistory].slice(0, 50);
+
+    appendSettingsAudit(
+      db,
+      actor,
+      'DEMO_SNAPSHOT_IMPORTED',
+      'BACKUP',
+      `sha256:${actualChecksum.slice(0, 12)}`,
+      parsed.data.reason,
+      `Imported demo snapshot (pre: ${preRestoreCounts.deliveries} del/${preRestoreCounts.zones} zn/${preRestoreCounts.users} usr/v${preRestoreCounts.settingsVersion} -> post: ${db.deliveries.length} del/${db.zones.length} zn/${db.users.length} usr/v${restoredSettings.version}; revoked ${revokedSessions} stale session(s); preserved pre-restore audit & settings history).`
+    );
+
+    return {
+      ok: true as const,
+      checksumSha256: actualChecksum,
+      revokedSessions,
+      restoredCounts: restoreLogEntry.recordCounts,
     };
   });
 }

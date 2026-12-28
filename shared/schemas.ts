@@ -308,40 +308,125 @@ export const CreateBackupRequestSchema = z.object({
   note: z.string().trim().max(240).optional(),
 });
 
-// Strict element-level checks for Demo Snapshot Import (never treated as production DR)
+// Strict full-entity schemas for Demo Snapshot Import (never treated as production DR).
+const DeliveryStateEnum = z.enum([
+  'QUEUED',
+  'ASSIGNING',
+  'ACCEPTED',
+  'CANCEL_REQUESTED',
+  'PICKED_UP',
+  'OUT_FOR_DELIVERY',
+  'ATTEMPT_FAILED',
+  'DELIVERED',
+  'RETURNED',
+  'FAILED',
+  'CANCELLED',
+]);
+
+const ProximityOutcomeEnum = z.enum([
+  'WITHIN_RADIUS',
+  'OUTSIDE_RADIUS_BLOCKED',
+  'OUTSIDE_RADIUS_WARNED',
+  'LOW_ACCURACY_UNVERIFIED',
+  'MISSING_COORDS_UNVERIFIED',
+]);
+
+const EvidenceTypeEnum = z.enum([
+  'PICKUP_PHOTO',
+  'DROPOFF_PHOTO',
+  'VERIFIED_HANDOVER',
+  'FAILED_ATTEMPT_NOTE',
+  'RETURN_PROOF',
+  'ADMIN_OVERRIDE',
+]);
+
+const IsoDateStringSchema = z.string().min(10).refine((v) => !Number.isNaN(Date.parse(v)), 'Invalid ISO timestamp');
+
 const SnapshotRegionSchema = z.object({
   id: z.string().min(1),
   code: z.string().min(1),
   name: z.string().min(1),
+  description: z.string().optional(),
   active: z.boolean(),
-}).passthrough();
+  updatedAt: IsoDateStringSchema.optional(),
+}).strict();
 
 const SnapshotZoneSchema = z.object({
   id: z.string().min(1),
   code: z.string().min(1),
   regionId: z.string().min(1),
   name: z.string().min(1),
+  description: z.string().optional(),
   pincodes: z.array(z.string().regex(/^\d{5,8}$/)).min(1),
   enabled: z.boolean(),
   localDistanceCapKm: z.number().min(1).max(7),
+  maxDeliveryAttempts: z.number().int().min(1).max(5),
+  maxPinAccuracyM: z.number().positive(),
+  center: GeoPointSchema,
+  radiusKm: z.number().min(1).max(7),
   activeCapacityLimit: z.number().int().min(1).max(1000),
-}).passthrough();
+  workingDays: z.array(z.number().int().min(0).max(6)).optional(),
+  workingHoursStart: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+  workingHoursEnd: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+  blackoutDates: z.array(z.string().regex(/^\d{4}-\d{2}-\d{2}$/)).optional(),
+  assignedManagerIds: z.array(z.string().min(1)).optional(),
+  saa9viDispatchZoneRef: z.string().min(1),
+  updatedAt: IsoDateStringSchema,
+}).strict();
+
+const SnapshotPartnerDocumentSchema = z.object({
+  id: z.string().min(1),
+  type: z.enum(['BUSINESS_REGISTRATION', 'INSURANCE', 'SAFETY_COMPLIANCE', 'TAX_REFERENCE']),
+  referenceCode: z.string().min(1),
+  verified: z.boolean(),
+  verifiedBy: z.string().optional(),
+  verifiedAt: IsoDateStringSchema.optional(),
+  expiresAt: IsoDateStringSchema,
+}).strict();
 
 const SnapshotPartnerSchema = z.object({
   id: z.string().min(1),
   code: z.string().min(1),
   displayName: z.string().min(1),
+  legalName: z.string().min(1),
   verificationState: z.enum(['PENDING_REVIEW', 'APPROVED', 'SUSPENDED', 'REJECTED']),
-  zoneIds: z.array(z.string()),
-}).passthrough();
+  zoneIds: z.array(z.string().min(1)),
+  dailyCapacity: z.number().int().min(1),
+  contactRef: z.string().min(1),
+  complianceRef: z.string().min(1),
+  applicationNotes: z.string().optional(),
+  internalNotes: z.string().optional(),
+  documents: z.array(SnapshotPartnerDocumentSchema).optional(),
+  statusReason: z.string().optional(),
+  approvedBy: z.string().optional(),
+  approvedAt: IsoDateStringSchema.optional(),
+  suspendedAt: IsoDateStringSchema.optional(),
+  createdAt: IsoDateStringSchema,
+  updatedAt: IsoDateStringSchema,
+}).strict();
+
+const SnapshotDriverDocumentSchema = z.object({
+  id: z.string().min(1),
+  type: z.enum(['ID_PROOF', 'LICENSE', 'VEHICLE_RC']),
+  referenceCode: z.string().min(1),
+  verified: z.boolean(),
+  expiresAt: IsoDateStringSchema,
+}).strict();
 
 const SnapshotDriverSchema = z.object({
   id: z.string().min(1),
   code: z.string().min(1),
   name: z.string().min(1),
+  phoneMasked: z.string().min(1),
+  vehicleLabel: z.string().min(1),
+  partnerId: z.string().min(1).nullable(),
+  zoneIds: z.array(z.string().min(1)),
   verificationState: z.enum(['PENDING_REVIEW', 'APPROVED', 'SUSPENDED', 'DOCUMENTS_EXPIRED']),
-  zoneIds: z.array(z.string()),
-}).passthrough();
+  documents: z.array(SnapshotDriverDocumentSchema),
+  statusReason: z.string().optional(),
+  createdAt: IsoDateStringSchema,
+  updatedAt: IsoDateStringSchema,
+}).strict();
 
 const SnapshotUserSchema = z.object({
   id: z.string().min(1),
@@ -349,30 +434,308 @@ const SnapshotUserSchema = z.object({
   name: z.string().min(1),
   role: PlatformRoleSchema,
   active: z.boolean(),
-}).passthrough();
+  assignedRegionIds: z.array(z.string().min(1)),
+  assignedZoneIds: z.array(z.string().min(1)),
+  partnerId: z.string().min(1).nullable(),
+  driverId: z.string().min(1).nullable(),
+  canOverride: z.boolean(),
+  lastLoginAt: IsoDateStringSchema.nullable().optional(),
+  invitedBy: z.string().nullable().optional(),
+  statusReason: z.string().optional(),
+  updatedAt: IsoDateStringSchema.optional(),
+  createdAt: IsoDateStringSchema,
+}).strict();
+
+const SnapshotDeliveryStateHistorySchema = z.object({
+  from: DeliveryStateEnum.nullable(),
+  to: DeliveryStateEnum,
+  actorId: z.string().min(1),
+  actorRole: z.string().min(1),
+  reason: z.string().optional(),
+  timestamp: IsoDateStringSchema,
+}).strict();
 
 const SnapshotDeliverySchema = z.object({
   id: z.string().min(1),
   dispatchRequestId: z.string().min(1),
+  saa9viFulfillmentRef: z.string().min(1),
+  channelId: z.string().min(1),
+  saa9viZoneId: z.string().min(1),
   operationalZoneId: z.string().min(1),
-  state: z.enum([
-    'QUEUED',
-    'ASSIGNING',
-    'ACCEPTED',
-    'CANCEL_REQUESTED',
-    'PICKED_UP',
-    'OUT_FOR_DELIVERY',
-    'ATTEMPT_FAILED',
-    'DELIVERED',
-    'RETURNED',
-    'FAILED',
-    'CANCELLED',
+  providerLane: z.enum(['LOCAL_HUB', 'LOCAL_FLEET_PARTNER']),
+  state: DeliveryStateEnum,
+  distanceKm: z.number().positive().max(7, 'Local operational delivery distance cannot exceed 7 km'),
+  pickup: ContactRefSchema,
+  drop: ContactRefSchema,
+  dropMaskedAt: IsoDateStringSchema.nullable(),
+  dropPurgeScheduledAt: IsoDateStringSchema.nullable(),
+  acceptanceWindowExpiresAt: IsoDateStringSchema,
+  constraintsNote: z.string().optional(),
+  assignedDriverId: z.string().min(1).nullable(),
+  assignedPartnerId: z.string().min(1).nullable(),
+  currentVerifierGeneration: z.number().int().min(0),
+  physicalAttemptCount: z.number().int().min(0),
+  maxDeliveryAttempts: z.number().int().min(1).max(10),
+  wrongCodeAttemptCount: z.number().int().min(0),
+  handoverLockedUntil: IsoDateStringSchema.nullable(),
+  handoverVerifiedAt: IsoDateStringSchema.nullable(),
+  lastProximityOutcome: ProximityOutcomeEnum.nullable(),
+  failureReason: z.string().optional(),
+  cancelReason: z.string().optional(),
+  returnReason: z.string().optional(),
+  overrideApplied: z.boolean(),
+  lifecycleCursor: z.number().int().min(0),
+  stateHistory: z.array(SnapshotDeliveryStateHistorySchema),
+  createdAt: IsoDateStringSchema,
+  updatedAt: IsoDateStringSchema,
+}).strict();
+
+const SnapshotOfferSchema = z.object({
+  id: z.string().min(1),
+  deliveryId: z.string().min(1),
+  driverId: z.string().min(1),
+  zoneId: z.string().min(1),
+  offeredAt: IsoDateStringSchema,
+  expiresAt: IsoDateStringSchema,
+  respondedAt: IsoDateStringSchema.nullable(),
+  outcome: z.enum(['PENDING', 'ACCEPTED', 'DECLINED', 'EXPIRED', 'SUPERSEDED']),
+  declineReason: z.string().optional(),
+}).strict();
+
+const SnapshotAssignmentSchema = z.object({
+  id: z.string().min(1),
+  deliveryId: z.string().min(1),
+  driverId: z.string().min(1),
+  partnerId: z.string().min(1).nullable(),
+  assignedAt: IsoDateStringSchema,
+  releasedAt: IsoDateStringSchema.nullable(),
+  releaseReason: z.string().optional(),
+  active: z.boolean(),
+}).strict();
+
+const SnapshotAttemptSchema = z.object({
+  id: z.string().min(1),
+  deliveryId: z.string().min(1),
+  attemptNumber: z.number().int().positive(),
+  driverId: z.string().min(1),
+  outcome: z.enum(['FAILED', 'SUCCEEDED']),
+  reasonCode: z.string().min(1),
+  notes: z.string(),
+  timestamp: IsoDateStringSchema,
+  evidenceId: z.string().min(1).optional(),
+}).strict();
+
+const SnapshotEvidenceSchema = z.object({
+  id: z.string().min(1),
+  deliveryId: z.string().min(1),
+  type: EvidenceTypeEnum,
+  objectKey: z.string().min(1),
+  contentHashSha256: z.string().regex(/^[0-9a-fA-F]{64}$/),
+  mimeType: z.string().min(1),
+  sizeBytes: z.number().int().nonnegative(),
+  actorId: z.string().min(1),
+  actorRole: z.string().min(1),
+  source: z.enum(['RIDER_PWA', 'OPS_CONSOLE', 'SYSTEM']),
+  notes: z.string().optional(),
+  proximityOutcome: ProximityOutcomeEnum.optional(),
+  distanceFromDropM: z.number().nullable().optional(),
+  reviewEligible: z.boolean(),
+  capturedAt: IsoDateStringSchema,
+  retentionExpiresAt: IsoDateStringSchema,
+}).strict();
+
+const SnapshotVerifierSchema = z.object({
+  id: z.string().min(1),
+  deliveryId: z.string().min(1),
+  generation: z.number().int().positive(),
+  saltHex: z.string().regex(/^[0-9a-fA-F]{16,128}$/),
+  verifierHex: z.string().regex(/^[0-9a-fA-F]{64}$/),
+  algorithmLabel: z.literal('DEMO_ONLY_PENDING_APPROVED_KDF'),
+  expiresAt: IsoDateStringSchema,
+  consumedAt: IsoDateStringSchema.nullable(),
+  createdAt: IsoDateStringSchema,
+}).strict();
+
+const SnapshotTrackingSampleSchema = z.object({
+  id: z.string().min(1),
+  deliveryId: z.string().min(1),
+  driverId: z.string().min(1),
+  location: GeoPointSchema,
+  recordedAt: IsoDateStringSchema,
+  source: z.enum(['RIDER_PWA', 'DEMO_SIMULATOR']),
+}).strict();
+
+const SnapshotCommandInboxSchema = z.object({
+  commandId: z.string().min(1),
+  operation: z.enum(['create', 'cancel', 'setHandoverVerifier', 'read']),
+  idempotencyKey: z.string().min(1),
+  requestHashSha256: z.string().regex(/^[0-9a-fA-F]{64}$/),
+  signatureStatus: z.enum(['VALID', 'INVALID', 'DEMO_UNSIGNED_INTERNAL']),
+  receivedAt: IsoDateStringSchema,
+  processedAt: IsoDateStringSchema.nullable(),
+  status: z.enum(['ACCEPTED', 'PROCESSED', 'CONFLICT', 'FAILED', 'QUARANTINED']),
+  deliveryId: z.string().min(1).optional(),
+  outcomeCode: z.string().optional(),
+  errorMessage: z.string().optional(),
+  attempts: z.number().int().nonnegative(),
+}).strict();
+
+const SnapshotOutboxSchema = z.object({
+  eventId: z.string().min(1),
+  deliveryId: z.string().min(1),
+  envelope: CanonicalEventEnvelopeSchema,
+  status: z.enum(['PENDING', 'PUBLISHED', 'RETRYING', 'QUARANTINED']),
+  attempts: z.number().int().nonnegative(),
+  maxAttempts: z.number().int().positive(),
+  nextRetryAt: IsoDateStringSchema,
+  lastError: z.string().optional(),
+  publishedAt: IsoDateStringSchema.nullable(),
+  createdAt: IsoDateStringSchema,
+}).strict();
+
+const SnapshotQuarantineSchema = z.object({
+  id: z.string().min(1),
+  eventId: z.string().min(1),
+  source: z.enum(['OUTBOX_DLQ', 'INBOUND_EVENT', 'LATE_EVENT', 'SIGNATURE_FAILURE', 'POLICY_HOLD']),
+  deliveryId: z.string().min(1).optional(),
+  reason: z.string().min(1),
+  payloadHashSha256: z.string().regex(/^[0-9a-fA-F]{64}$/),
+  signatureResult: z.enum(['VALID', 'INVALID', 'MISSING', 'NOT_APPLICABLE']),
+  reviewStatus: z.enum(['OPEN', 'ACKNOWLEDGED', 'RESOLVED']),
+  receivedAt: IsoDateStringSchema,
+  resolutionNote: z.string().optional(),
+  resolvedBy: z.string().optional(),
+  resolvedAt: IsoDateStringSchema.optional(),
+}).strict();
+
+const SnapshotAuditSchema = z.object({
+  id: z.string().min(1),
+  actorId: z.string().min(1),
+  actorRole: z.string().min(1),
+  action: z.string().min(1),
+  targetType: z.enum([
+    'REGION',
+    'ZONE',
+    'PARTNER',
+    'DRIVER',
+    'DELIVERY',
+    'OFFER',
+    'HANDOVER',
+    'EVIDENCE',
+    'COMMAND',
+    'QUARANTINE',
+    'USER',
+    'SESSION',
+    'SETTINGS',
+    'BACKUP',
+    'INFRA',
+    'RECONCILIATION',
   ]),
-  distanceKm: z.number().positive(),
-}).passthrough();
+  targetId: z.string().min(1),
+  reason: z.string(),
+  correlationId: z.string().min(1),
+  summary: z.string(),
+  isOverride: z.boolean(),
+  timestamp: IsoDateStringSchema,
+}).strict();
+
+const SnapshotReconciliationIssueSchema = z.object({
+  id: z.string().min(1),
+  kind: z.enum([
+    'UNPROCESSED_COMMAND',
+    'UNPUBLISHED_OUTBOX',
+    'STALE_ASSIGNMENT',
+    'EXPIRED_OFFER',
+    'SA9VI_STATE_DRIFT',
+  ]),
+  referenceId: z.string().min(1),
+  description: z.string(),
+  severity: z.enum(['WARNING', 'CRITICAL']),
+}).strict();
+
+const SnapshotReconciliationRunSchema = z.object({
+  id: z.string().min(1),
+  ranAt: IsoDateStringSchema,
+  checkedCommands: z.number().int().nonnegative(),
+  checkedDeliveries: z.number().int().nonnegative(),
+  checkedOutbox: z.number().int().nonnegative(),
+  issues: z.array(SnapshotReconciliationIssueSchema),
+}).strict();
+
+const SnapshotFakeShippingSchema = z.object({
+  dispatchRequestId: z.string().min(1),
+  fulfillmentRef: z.string().min(1),
+  channelId: z.string().min(1),
+  deliveryId: z.string().min(1).nullable(),
+  lastKnownDriverState: DeliveryStateEnum.nullable(),
+  receivedEventIds: z.array(z.string()),
+  lastEvent: z.string().optional(),
+  simulatedPlaintextCode: z.string().optional(),
+  simulatedVerifierGeneration: z.number().int().nonnegative(),
+  note: z.string(),
+  updatedAt: IsoDateStringSchema,
+}).strict();
+
+export const PlatformSettingsSchema = z.object({
+  version: z.number().int().positive(),
+  updatedAt: IsoDateStringSchema,
+  updatedBy: z.string().min(1),
+  application: SettingsApplicationSchema,
+  operationalPolicy: SettingsOperationalPolicySchema,
+  security: SettingsSecuritySchema,
+  notifications: SettingsNotificationsSchema,
+  evidencePrivacy: SettingsEvidencePrivacySchema,
+  features: SettingsFeaturesSchema,
+}).strict();
+
+const SnapshotSettingsRevisionSchema = z.object({
+  id: z.string().min(1),
+  version: z.number().int().positive(),
+  section: z.enum([
+    'application',
+    'operationalPolicy',
+    'security',
+    'notifications',
+    'evidencePrivacy',
+    'features',
+    'rollback',
+    'restore',
+  ]),
+  actorId: z.string().min(1),
+  actorRole: z.string().min(1),
+  reason: z.string(),
+  summary: z.string(),
+  changedKeys: z.array(z.string()),
+  snapshot: PlatformSettingsSchema,
+  timestamp: IsoDateStringSchema,
+}).strict();
+
+const SnapshotBackupRecordSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  operation: z.enum(['EXPORT', 'RESTORE']).optional(),
+  createdBy: z.string().min(1),
+  createdAt: IsoDateStringSchema,
+  sizeBytes: z.number().int().nonnegative(),
+  checksumSha256: z.string().regex(/^[0-9a-fA-F]{64}$/),
+  recordCounts: z.object({
+    regions: z.number().int().nonnegative(),
+    zones: z.number().int().nonnegative(),
+    partners: z.number().int().nonnegative(),
+    drivers: z.number().int().nonnegative(),
+    users: z.number().int().nonnegative(),
+    deliveries: z.number().int().nonnegative(),
+    audit: z.number().int().nonnegative(),
+    settingsVersion: z.number().int().nonnegative(),
+  }).strict(),
+  note: z.string(),
+}).strict();
 
 export const RestoreBackupRequestSchema = z.object({
-  expectedChecksumSha256: z.string().trim().regex(/^[0-9a-fA-F]{64}$/).optional(),
+  expectedChecksumSha256: z
+    .string()
+    .trim()
+    .regex(/^[0-9a-fA-F]{64}$/, 'A valid 64-character SHA-256 checksum is required for verified snapshot import.'),
   expectedSettingsVersion: z.number().int().positive().optional(),
   reason: z.string().trim().min(8).max(300),
   database: z.object({
@@ -382,20 +745,21 @@ export const RestoreBackupRequestSchema = z.object({
     drivers: z.array(SnapshotDriverSchema),
     users: z.array(SnapshotUserSchema).min(1),
     deliveries: z.array(SnapshotDeliverySchema),
-    offers: z.array(z.record(z.string(), z.unknown())),
-    assignments: z.array(z.record(z.string(), z.unknown())),
-    attempts: z.array(z.record(z.string(), z.unknown())),
-    evidence: z.array(z.record(z.string(), z.unknown())),
-    verifiers: z.array(z.record(z.string(), z.unknown())),
-    trackingSamples: z.array(z.record(z.string(), z.unknown())),
-    commandInbox: z.array(z.record(z.string(), z.unknown())),
-    outbox: z.array(z.record(z.string(), z.unknown())),
-    quarantine: z.array(z.record(z.string(), z.unknown())),
-    audit: z.array(z.record(z.string(), z.unknown())),
-    reconciliationRuns: z.array(z.record(z.string(), z.unknown())),
-    fakeShippingInbox: z.array(z.record(z.string(), z.unknown())),
-    settings: z.record(z.string(), z.unknown()).optional(),
-    settingsHistory: z.array(z.record(z.string(), z.unknown())).optional(),
-    backupHistory: z.array(z.record(z.string(), z.unknown())).optional(),
-  }),
+    offers: z.array(SnapshotOfferSchema),
+    assignments: z.array(SnapshotAssignmentSchema),
+    attempts: z.array(SnapshotAttemptSchema),
+    evidence: z.array(SnapshotEvidenceSchema),
+    verifiers: z.array(SnapshotVerifierSchema),
+    trackingSamples: z.array(SnapshotTrackingSampleSchema),
+    commandInbox: z.array(SnapshotCommandInboxSchema),
+    outbox: z.array(SnapshotOutboxSchema),
+    quarantine: z.array(SnapshotQuarantineSchema),
+    audit: z.array(SnapshotAuditSchema),
+    reconciliationRuns: z.array(SnapshotReconciliationRunSchema),
+    fakeShippingInbox: z.array(SnapshotFakeShippingSchema),
+    settings: PlatformSettingsSchema.optional(),
+    settingsHistory: z.array(SnapshotSettingsRevisionSchema).optional(),
+    backupHistory: z.array(SnapshotBackupRecordSchema).optional(),
+    seenSignatures: z.record(z.string(), z.string()).optional(),
+  }).strict(),
 });

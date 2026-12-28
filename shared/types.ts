@@ -634,6 +634,7 @@ export interface SettingsRevision {
 export interface BackupSnapshotRecord {
   id: string;
   label: string;
+  operation?: 'EXPORT' | 'RESTORE';
   createdBy: string;
   createdAt: string;
   sizeBytes: number;
