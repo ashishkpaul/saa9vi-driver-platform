@@ -18,13 +18,15 @@ Independent local-delivery operations platform prototype built strictly as a **m
 ## Local Setup & Commands
 
 ```bash
-npm install
+npm ci           # Reproducible install from package-lock.json (also used in GitHub Actions CI)
 npm run dev      # Starts Express API + Vite frontend on http://localhost:3000
 npm run worker   # Starts standalone background worker process (outbox/offers/reconciliation)
-npm test         # Runs RBAC, isolation, idempotency, HMAC, concurrency, handover & worker tests
+npm test         # Runs RBAC, isolation, idempotency, HMAC, concurrency, handover, settings & HTTP tests
 npm run lint     # TypeScript check (tsc --noEmit)
 npm run build    # Builds production frontend bundle
 ```
+
+> **Prototype baseline notice:** Local JSON persistence (`LocalDurableStore`), in-memory presence, and process-local demo sessions are **not safe for multi-process or multi-instance production use**. Exported demo snapshot JSON files are local test artifacts only (`.demo-data/` is gitignored; do not commit exported snapshots). See `docs/settings-governance.md` for per-setting enforcement status.
 
 ## Demo Accounts
 
