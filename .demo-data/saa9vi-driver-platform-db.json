@@ -4,13 +4,17 @@
       "id": "reg_south",
       "code": "IN-KA-BLR",
       "name": "Bengaluru Metro",
-      "active": true
+      "active": true,
+      "description": "Bengaluru Metro local delivery operating region.",
+      "updatedAt": "2026-12-28T14:11:29.903Z"
     },
     {
       "id": "reg_west",
       "code": "IN-MH-PNQ",
       "name": "Pune Metro",
-      "active": true
+      "active": true,
+      "description": "Pune Metro local delivery operating region.",
+      "updatedAt": "2026-12-28T14:11:29.903Z"
     }
   ],
   "zones": [
@@ -35,7 +39,20 @@
       "radiusKm": 7,
       "activeCapacityLimit": 45,
       "saa9viDispatchZoneRef": "sa9-dz-blr-central",
-      "updatedAt": "2026-12-28T10:45:20.561Z"
+      "updatedAt": "2026-12-28T10:45:20.561Z",
+      "description": "Bengaluru Central operational delivery polygon (7 km cap).",
+      "workingDays": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "workingHoursStart": "07:00",
+      "workingHoursEnd": "22:00",
+      "blackoutDates": [],
+      "assignedManagerIds": []
     },
     {
       "id": "zone_blr_est",
@@ -58,7 +75,20 @@
       "radiusKm": 7,
       "activeCapacityLimit": 35,
       "saa9viDispatchZoneRef": "sa9-dz-blr-east",
-      "updatedAt": "2026-12-28T09:45:20.561Z"
+      "updatedAt": "2026-12-28T09:45:20.561Z",
+      "description": "Bengaluru East operational delivery polygon (7 km cap).",
+      "workingDays": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "workingHoursStart": "07:00",
+      "workingHoursEnd": "22:00",
+      "blackoutDates": [],
+      "assignedManagerIds": []
     },
     {
       "id": "zone_pnq_wst",
@@ -81,7 +111,20 @@
       "radiusKm": 7,
       "activeCapacityLimit": 25,
       "saa9viDispatchZoneRef": "sa9-dz-pnq-west",
-      "updatedAt": "2026-12-28T07:45:20.561Z"
+      "updatedAt": "2026-12-28T07:45:20.561Z",
+      "description": "Pune West operational delivery polygon (7 km cap).",
+      "workingDays": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "workingHoursStart": "07:00",
+      "workingHoursEnd": "22:00",
+      "blackoutDates": [],
+      "assignedManagerIds": []
     }
   ],
   "partners": [
@@ -102,7 +145,10 @@
       "approvedBy": "usr_super",
       "approvedAt": "2026-12-23T13:45:20.561Z",
       "createdAt": "2026-12-22T13:45:20.559Z",
-      "updatedAt": "2026-12-23T13:45:20.561Z"
+      "updatedAt": "2026-12-23T13:45:20.561Z",
+      "documents": [],
+      "applicationNotes": "",
+      "internalNotes": ""
     },
     {
       "id": "prt_deccan",
@@ -120,7 +166,10 @@
       "approvedBy": "usr_super",
       "approvedAt": "2026-12-24T13:45:20.561Z",
       "createdAt": "2026-12-22T13:45:20.559Z",
-      "updatedAt": "2026-12-24T13:45:20.561Z"
+      "updatedAt": "2026-12-24T13:45:20.561Z",
+      "documents": [],
+      "applicationNotes": "",
+      "internalNotes": ""
     },
     {
       "id": "prt_kaveri",
@@ -136,7 +185,10 @@
       "complianceRef": "CMP-2026-K03",
       "statusReason": "Awaiting fleet insurance verification",
       "createdAt": "2026-12-26T13:45:20.561Z",
-      "updatedAt": "2026-12-26T13:45:20.561Z"
+      "updatedAt": "2026-12-26T13:45:20.561Z",
+      "documents": [],
+      "applicationNotes": "",
+      "internalNotes": ""
     }
   ],
   "drivers": [
@@ -315,7 +367,10 @@
       "partnerId": null,
       "driverId": null,
       "canOverride": true,
-      "createdAt": "2026-12-22T13:45:20.559Z"
+      "createdAt": "2026-12-22T13:45:20.559Z",
+      "lastLoginAt": "2026-12-28T14:13:44.821Z",
+      "invitedBy": null,
+      "updatedAt": "2026-12-22T13:45:20.559Z"
     },
     {
       "id": "usr_zone_blr",
@@ -330,7 +385,10 @@
       "partnerId": null,
       "driverId": null,
       "canOverride": false,
-      "createdAt": "2026-12-22T13:45:20.559Z"
+      "createdAt": "2026-12-22T13:45:20.559Z",
+      "lastLoginAt": "2026-12-28T14:11:29.903Z",
+      "invitedBy": null,
+      "updatedAt": "2026-12-22T13:45:20.559Z"
     },
     {
       "id": "usr_partner_veloce",
@@ -346,7 +404,10 @@
       "partnerId": "prt_veloce",
       "driverId": null,
       "canOverride": false,
-      "createdAt": "2026-12-22T13:45:20.559Z"
+      "createdAt": "2026-12-22T13:45:20.559Z",
+      "lastLoginAt": "2026-12-28T14:12:09.993Z",
+      "invitedBy": null,
+      "updatedAt": "2026-12-22T13:45:20.559Z"
     },
     {
       "id": "usr_rider_arjun",
@@ -361,7 +422,10 @@
       "partnerId": null,
       "driverId": "drv_arjun",
       "canOverride": false,
-      "createdAt": "2026-12-22T13:45:20.559Z"
+      "createdAt": "2026-12-22T13:45:20.559Z",
+      "lastLoginAt": null,
+      "invitedBy": null,
+      "updatedAt": "2026-12-22T13:45:20.559Z"
     },
     {
       "id": "usr_rider_meera",
@@ -377,7 +441,10 @@
       "partnerId": "prt_veloce",
       "driverId": "drv_meera",
       "canOverride": false,
-      "createdAt": "2026-12-22T13:45:20.559Z"
+      "createdAt": "2026-12-22T13:45:20.559Z",
+      "lastLoginAt": null,
+      "invitedBy": null,
+      "updatedAt": "2026-12-22T13:45:20.559Z"
     }
   ],
   "deliveries": [

@@ -38,12 +38,22 @@ interface ActiveSessionEntry {
 
 const activeSessions = new Map<string, ActiveSessionEntry>();
 
-export function issueDemoSession(user: PlatformUser): AuthSession {
+export interface SessionPolicyOptions {
+  sessionMaxAgeMinutes?: number;
+  sessionIdleTimeoutMinutes?: number;
+  allowMultipleSessionsPerUser?: boolean;
+  nowMs?: number;
+}
+
+export function issueDemoSession(user: PlatformUser, policy?: SessionPolicyOptions): AuthSession {
   if (!user.active) {
     throw new DomainError(403, 'ACCOUNT_SUSPENDED', 'Account is suspended and cannot sign in.');
   }
+  if (policy?.allowMultipleSessionsPerUser === false) {
+    revokeAllSessionsForUser(user.id);
+  }
   const token = crypto.randomBytes(24).toString('hex');
-  const now = new Date().toISOString();
+  const now = new Date(policy?.nowMs ?? Date.now()).toISOString();
   activeSessions.set(token, {
     sessionId: `ses_${crypto.randomBytes(6).toString('hex')}`,
     userId: user.id,
@@ -84,13 +94,30 @@ export function touchSession(token: string | undefined): void {
   }
 }
 
-export function resolveSessionUser(token: string | undefined, db: DemoDatabase): PlatformUser | null {
+export function resolveSessionUser(
+  token: string | undefined,
+  db: DemoDatabase,
+  policy?: SessionPolicyOptions
+): PlatformUser | null {
   if (!token) return null;
   const session = activeSessions.get(token);
   if (!session) return null;
+  const nowMs = policy?.nowMs ?? Date.now();
+  const maxAgeMin = policy?.sessionMaxAgeMinutes ?? 480;
+  const idleTimeoutMin = policy?.sessionIdleTimeoutMinutes ?? 120;
+
+  if (nowMs - Date.parse(session.issuedAt) > maxAgeMin * 60_000) {
+    activeSessions.delete(token);
+    return null;
+  }
+  if (nowMs - Date.parse(session.lastSeenAt) > idleTimeoutMin * 60_000) {
+    activeSessions.delete(token);
+    return null;
+  }
+
   const user = db.users.find((u) => u.id === session.userId);
   if (!user || !user.active) return null;
-  session.lastSeenAt = new Date().toISOString();
+  session.lastSeenAt = new Date(nowMs).toISOString();
   return user;
 }
 

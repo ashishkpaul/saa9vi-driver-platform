@@ -63,8 +63,18 @@ import {
   verifyPartnerDocument,
 } from './modules/admin/service.ts';
 import { getInfrastructureStatus } from './infra/status.ts';
+import {
+  createBackupExport,
+  getPlatformSettings,
+  getPublicBrandingConfig,
+  getSettingsHistory,
+  listBackupHistory,
+  restoreFromBackupSnapshot,
+  rollbackSettingsToVersion,
+  updateSettingsSection,
+} from './modules/settings/service.ts';
 import { assertIsSuperAdmin, countActiveSessionsForUser } from './modules/auth/rbac.ts';
-import type { PlatformUser } from '../shared/types.ts';
+import type { PlatformUser, SettingsSectionKey } from '../shared/types.ts';
 
 interface RequestWithRawBody extends Request {
   rawBody?: string;
@@ -91,7 +101,11 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
 
   const requireAuth = (req: RequestWithRawBody, _res: Response, next: NextFunction) => {
     const db = store.read();
-    const user = resolveSessionUser(extractBearer(req), db);
+    const sec = db.settings?.security;
+    const user = resolveSessionUser(extractBearer(req), db, {
+      sessionMaxAgeMinutes: sec?.sessionMaxAgeMinutes,
+      sessionIdleTimeoutMinutes: sec?.sessionIdleTimeoutMinutes,
+    });
     if (!user) {
       return next(new DomainError(401, 'UNAUTHENTICATED', 'Sign in with a valid demo session token.'));
     }
@@ -128,8 +142,10 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
 
   // Public metadata & demo user directory (fictional non-sensitive profiles only)
   router.get('/meta', (_req, res) => {
+    const branding = getPublicBrandingConfig(store);
     res.json({
-      appName: 'Saa9vi Driver Platform',
+      appName: branding.platformName,
+      branding,
       environment: 'DEMO_LOCAL_ONLY',
       integrationContract: INTEGRATION_CONTRACT,
       governanceGates: OPEN_GOVERNANCE_GATES,
@@ -159,17 +175,19 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
   router.post('/auth/demo-signin', (req, res, next) => {
     try {
       const userId = String(req.body?.userId ?? '');
-      const signedInUser = store.runTransaction((db) => {
+      const result = store.runTransaction((db) => {
         const user = db.users.find((u) => u.id === userId);
         if (!user) return null;
         if (!user.active) {
           throw new DomainError(403, 'ACCOUNT_SUSPENDED', 'Account is suspended and cannot sign in.');
         }
         user.lastLoginAt = new Date().toISOString();
-        return { ...user };
+        return { user: { ...user }, security: db.settings?.security };
       });
-      if (!signedInUser) throw new DomainError(404, 'USER_NOT_FOUND', 'Demo user not found.');
-      const session = issueDemoSession(signedInUser);
+      if (!result) throw new DomainError(404, 'USER_NOT_FOUND', 'Demo user not found.');
+      const session = issueDemoSession(result.user, {
+        allowMultipleSessionsPerUser: result.security?.allowMultipleSessionsPerUser,
+      });
       res.json(session);
     } catch (err) {
       next(err);
@@ -321,6 +339,76 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
     }
   });
 
+  // Global Settings & Configuration Centre (Super Admin only)
+  const ALLOWED_SETTINGS_SECTIONS = new Set<SettingsSectionKey>([
+    'application',
+    'operationalPolicy',
+    'security',
+    'notifications',
+    'evidencePrivacy',
+    'features',
+  ]);
+
+  router.get('/settings', requireAuth, (req: RequestWithRawBody, res, next) => {
+    try {
+      res.json({
+        settings: getPlatformSettings(store, req.authUser!),
+        history: getSettingsHistory(store, req.authUser!),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.patch('/settings/:section', requireAuth, (req: RequestWithRawBody, res, next) => {
+    try {
+      const section = String(req.params.section) as SettingsSectionKey;
+      if (!ALLOWED_SETTINGS_SECTIONS.has(section)) {
+        throw new DomainError(400, 'INVALID_SETTINGS_SECTION', `Unknown settings section: ${section}`);
+      }
+      const result = updateSettingsSection(store, section, req.authUser!, req.body);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/settings/rollback', requireAuth, (req: RequestWithRawBody, res, next) => {
+    try {
+      const result = rollbackSettingsToVersion(store, req.authUser!, req.body);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Local Backup & Recovery snapshots (Super Admin only)
+  router.get('/backups', requireAuth, (req: RequestWithRawBody, res, next) => {
+    try {
+      res.json({ backups: listBackupHistory(store, req.authUser!) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/backups/export', requireAuth, (req: RequestWithRawBody, res, next) => {
+    try {
+      const result = createBackupExport(store, req.authUser!, req.body);
+      res.status(201).json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/backups/restore', requireAuth, (req: RequestWithRawBody, res, next) => {
+    try {
+      const result = restoreFromBackupSnapshot(store, req.authUser!, req.body);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // User & Access Management (Super Admin only)
   router.get('/admin/users', requireAuth, (req: RequestWithRawBody, res, next) => {
     try {
@@ -429,6 +517,16 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
 
   router.patch('/partners/:partnerId', requireAuth, (req: RequestWithRawBody, res, next) => {
     try {
+      if (req.authUser!.role === 'PARTNER_ADMIN') {
+        const db = store.read();
+        if (db.settings?.features.partnerSelfProfileEditEnabled === false) {
+          throw new DomainError(
+            403,
+            'FEATURE_DISABLED',
+            'Partner self-service profile editing is currently disabled by Platform Settings.'
+          );
+        }
+      }
       const partner = updatePartnerProfile(store, String(req.params.partnerId), req.authUser!, req.body);
       res.json(partner);
     } catch (err) {
@@ -649,6 +747,18 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
 
   router.post('/deliveries/:deliveryId/override', requireAuth, (req: RequestWithRawBody, res, next) => {
     try {
+      const db = store.read();
+      if (db.settings?.features.adminOverrideEnabled === false) {
+        throw new DomainError(403, 'FEATURE_DISABLED', 'Admin override is disabled by Platform Settings.');
+      }
+      const minLen = db.settings?.security.requireOverrideReasonMinChars ?? 8;
+      if (String(req.body?.reason ?? '').trim().length < minLen) {
+        throw new DomainError(
+          400,
+          'OVERRIDE_REASON_TOO_SHORT',
+          `Override reason must be at least ${minLen} characters per current security policy.`
+        );
+      }
       const result = applyAdminOverrideAction(store, String(req.params.deliveryId), req.authUser!, req.body);
       res.json(result);
     } catch (err) {
@@ -658,6 +768,15 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
 
   router.post('/deliveries/:deliveryId/evidence', requireAuth, (req: RequestWithRawBody, res, next) => {
     try {
+      const db = store.read();
+      const allowedMimes = db.settings?.evidencePrivacy.allowedMimeTypes;
+      if (allowedMimes && req.body?.mimeType && !allowedMimes.includes(req.body.mimeType)) {
+        throw new DomainError(
+          400,
+          'EVIDENCE_MIME_BLOCKED',
+          `Evidence MIME type ${String(req.body.mimeType)} is blocked by Evidence & Privacy settings.`
+        );
+      }
       const evidence = submitEvidenceMetadata(store, String(req.params.deliveryId), req.authUser!, req.body);
       res.status(201).json(evidence);
     } catch (err) {
@@ -697,6 +816,9 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
       if (req.authUser!.role !== 'SUPER_ADMIN') {
         throw new DomainError(403, 'OPS_DENIED', 'Only Super Admin can manually trigger a worker cycle.');
       }
+      if (store.read().settings?.features.manualWorkerTriggerEnabled === false) {
+        throw new DomainError(403, 'FEATURE_DISABLED', 'Manual worker trigger is disabled by Platform Settings.');
+      }
       const summary = runWorkerCycle(store);
       res.json(summary);
     } catch (err) {
@@ -722,6 +844,9 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
       if (req.authUser!.role !== 'SUPER_ADMIN') {
         throw new DomainError(403, 'SIMULATOR_DENIED', 'Fake shipping simulator requires Super Admin demo role.');
       }
+      if (store.read().settings?.features.fakeShippingSimulatorEnabled === false) {
+        throw new DomainError(403, 'FEATURE_DISABLED', 'Fake Saa9vi Shipping simulator is disabled by Feature Management.');
+      }
       const result = simulateCreateDispatchFromFakeShipping(store, req.body);
       res.status(202).json(result);
     } catch (err) {
@@ -734,6 +859,9 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
       if (req.authUser!.role !== 'SUPER_ADMIN') {
         throw new DomainError(403, 'SIMULATOR_DENIED', 'Fake shipping simulator requires Super Admin demo role.');
       }
+      if (store.read().settings?.features.fakeShippingSimulatorEnabled === false) {
+        throw new DomainError(403, 'FEATURE_DISABLED', 'Fake Saa9vi Shipping simulator is disabled by Feature Management.');
+      }
       const result = simulatePostShippedVerifierFromFakeShipping(store, String(req.params.deliveryId));
       res.json(result);
     } catch (err) {
@@ -745,6 +873,9 @@ export function createApiRouter(store: LocalDurableStore = defaultStore): expres
     try {
       if (req.authUser!.role !== 'SUPER_ADMIN') {
         throw new DomainError(403, 'SIMULATOR_DENIED', 'Fake shipping simulator requires Super Admin demo role.');
+      }
+      if (store.read().settings?.features.fakeShippingSimulatorEnabled === false) {
+        throw new DomainError(403, 'FEATURE_DISABLED', 'Fake Saa9vi Shipping simulator is disabled by Feature Management.');
       }
       const payload = {
         schemaVersion: 1 as const,

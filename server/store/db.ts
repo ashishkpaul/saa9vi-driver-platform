@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DemoDatabase, DriverPresence } from '../../shared/types.ts';
-import { createSeedDatabase } from './seed.ts';
+import { createDefaultPlatformSettings, createSeedDatabase } from './seed.ts';
 
 /**
  * Local durable store representing PostgreSQL in Demo Mode.
@@ -102,6 +102,49 @@ export class LocalDurableStore {
       if (user.lastLoginAt === undefined) user.lastLoginAt = null;
       if (user.invitedBy === undefined) user.invitedBy = null;
       if (!user.updatedAt) user.updatedAt = user.createdAt;
+    }
+    if (!db.settings) {
+      db.settings = createDefaultPlatformSettings();
+    } else {
+      const defaults = createDefaultPlatformSettings(db.settings.updatedAt ?? new Date().toISOString());
+      db.settings = {
+        ...defaults,
+        ...db.settings,
+        application: { ...defaults.application, ...(db.settings.application ?? {}) },
+        operationalPolicy: { ...defaults.operationalPolicy, ...(db.settings.operationalPolicy ?? {}) },
+        security: { ...defaults.security, ...(db.settings.security ?? {}), authMode: 'DEMO_USER_SELECTION_ONLY' },
+        notifications: { ...defaults.notifications, ...(db.settings.notifications ?? {}) },
+        evidencePrivacy: {
+          ...defaults.evidencePrivacy,
+          ...(db.settings.evidencePrivacy ?? {}),
+          hashAlgorithm: 'SHA-256',
+          storageEncryption: 'LOCAL_DEMO_METADATA_ONLY',
+        },
+        features: {
+          ...defaults.features,
+          ...(db.settings.features ?? {}),
+          liveSaa9viIntegrationEnabled: false,
+        },
+      };
+    }
+    if (!Array.isArray(db.settingsHistory) || db.settingsHistory.length === 0) {
+      db.settingsHistory = [
+        {
+          id: 'setrev_v1_hydrated',
+          version: db.settings.version,
+          section: 'operationalPolicy',
+          actorId: 'usr_super',
+          actorRole: 'SUPER_ADMIN',
+          reason: 'Baseline settings hydrated for existing local demo store.',
+          summary: `Hydrated global settings v${db.settings.version}.`,
+          changedKeys: ['hydrated_baseline'],
+          snapshot: structuredClone(db.settings),
+          timestamp: db.settings.updatedAt,
+        },
+      ];
+    }
+    if (!Array.isArray(db.backupHistory)) {
+      db.backupHistory = [];
     }
     return db;
   }

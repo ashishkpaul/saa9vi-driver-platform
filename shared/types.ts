@@ -384,6 +384,8 @@ export interface AuditRecord {
     | 'QUARANTINE'
     | 'USER'
     | 'SESSION'
+    | 'SETTINGS'
+    | 'BACKUP'
     | 'INFRA'
     | 'RECONCILIATION';
   targetId: string;
@@ -454,6 +456,9 @@ export interface DemoDatabase {
   reconciliationRuns: ReconciliationRun[];
   fakeShippingInbox: FakeShippingRecord[];
   seenSignatures: Record<string, string>;
+  settings?: PlatformSettings;
+  settingsHistory?: SettingsRevision[];
+  backupHistory?: BackupSnapshotRecord[];
 }
 
 /** Public-safe delivery DTO omitting sensitive verifier hashes and enforcing active-window masking. */
@@ -545,4 +550,103 @@ export interface CommandCentreSummary {
     targetNav: 'deliveries' | 'exceptions' | 'partners' | 'drivers' | 'zones' | 'infrastructure';
   }>;
   recentActivity: AuditRecord[];
+}
+
+export type SettingsSectionKey =
+  | 'application'
+  | 'operationalPolicy'
+  | 'security'
+  | 'notifications'
+  | 'evidencePrivacy'
+  | 'features';
+
+export interface PlatformSettings {
+  version: number;
+  updatedAt: string;
+  updatedBy: string;
+  application: {
+    platformName: string;
+    controlCentreLabel: string;
+    supportContactRef: string;
+    defaultLocale: 'en-IN' | 'en-GB' | 'en-US';
+    defaultTimezone: string;
+    accentHex: string;
+    showDemoBanner: boolean;
+  };
+  operationalPolicy: {
+    policyVersionLabel: string;
+    maxLocalDistanceKm: number;
+    defaultAcceptanceWindowMinutes: number;
+    defaultMaxDeliveryAttempts: number;
+    handoverWrongCodeLimit: number;
+    handoverLockoutMinutes: number;
+    buyerPinProximityRadiusM: number;
+    autoMaskPiiOnTerminal: boolean;
+  };
+  security: {
+    sessionMaxAgeMinutes: number;
+    sessionIdleTimeoutMinutes: number;
+    allowMultipleSessionsPerUser: boolean;
+    requireOverrideReasonMinChars: number;
+    mfaPolicy: 'NOT_ACTIVE_DEMO_ONLY' | 'ADMIN_REQUIRED_PENDING_IDP' | 'ALL_REQUIRED_PENDING_IDP';
+    authMode: 'DEMO_USER_SELECTION_ONLY';
+  };
+  notifications: {
+    inAppCriticalAlerts: boolean;
+    inAppQuarantineAlerts: boolean;
+    inAppPartnerOnboardingAlerts: boolean;
+    inAppOutboxBacklogThreshold: number;
+    emailDigestEnabled: boolean;
+    webhookEscalationEnabled: boolean;
+  };
+  evidencePrivacy: {
+    dropMaskDelayMinutes: number;
+    retentionDays: number;
+    allowedMimeTypes: Array<'image/jpeg' | 'image/png' | 'image/webp' | 'text/plain'>;
+    maxEvidenceSizeMb: number;
+    hashAlgorithm: 'SHA-256';
+    storageEncryption: 'LOCAL_DEMO_METADATA_ONLY';
+  };
+  features: {
+    fakeShippingSimulatorEnabled: boolean;
+    manualWorkerTriggerEnabled: boolean;
+    riderProximityEnforcementEnabled: boolean;
+    partnerSelfProfileEditEnabled: boolean;
+    adminOverrideEnabled: boolean;
+    /** Hard-locked false until contract freeze, auth, PostgreSQL, and owner sign-off. */
+    liveSaa9viIntegrationEnabled: false;
+  };
+}
+
+export interface SettingsRevision {
+  id: string;
+  version: number;
+  section: SettingsSectionKey | 'rollback' | 'restore';
+  actorId: string;
+  actorRole: string;
+  reason: string;
+  summary: string;
+  changedKeys: string[];
+  snapshot: PlatformSettings;
+  timestamp: string;
+}
+
+export interface BackupSnapshotRecord {
+  id: string;
+  label: string;
+  createdBy: string;
+  createdAt: string;
+  sizeBytes: number;
+  checksumSha256: string;
+  recordCounts: {
+    regions: number;
+    zones: number;
+    partners: number;
+    drivers: number;
+    users: number;
+    deliveries: number;
+    audit: number;
+    settingsVersion: number;
+  };
+  note: string;
 }

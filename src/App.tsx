@@ -7,6 +7,7 @@ import {
   Users,
   ShieldCheck,
   Server,
+  Settings,
   AlertTriangle,
   Cable,
   History,
@@ -26,6 +27,7 @@ import { UserAccessView } from './components/UserAccessView.tsx';
 import { ZonesControlView } from './components/ZonesControlView.tsx';
 import { PartnerControlView } from './components/PartnerControlView.tsx';
 import { InfrastructureView } from './components/InfrastructureView.tsx';
+import { SettingsCentreView } from './components/SettingsCentreView.tsx';
 import {
   AuditPage,
   DeliveriesPage,
@@ -47,6 +49,7 @@ type NavKey =
   | 'exceptions'
   | 'integration'
   | 'infrastructure'
+  | 'settings'
   | 'audit'
   | 'governance';
 
@@ -101,6 +104,11 @@ export default function App() {
     return () => {
       alive = false;
     };
+  }, []);
+
+  const refreshMeta = useCallback(async () => {
+    const nextMeta = await api.getMeta();
+    setMeta(nextMeta);
   }, []);
 
   const refreshWorkspace = useCallback(
@@ -192,6 +200,7 @@ export default function App() {
     { key: 'exceptions', label: 'Exceptions & DLQ', icon: AlertTriangle, visible: !isPartner },
     { key: 'integration', label: 'Integration', icon: Cable, visible: !isPartner },
     { key: 'infrastructure', label: 'Infrastructure', icon: Server, visible: isSuper },
+    { key: 'settings', label: 'Settings Centre', icon: Settings, visible: isSuper },
     { key: 'audit', label: 'Audit Trail', icon: History, visible: true },
     { key: 'governance', label: 'Open Gates', icon: FileText, visible: true },
   ];
@@ -201,6 +210,9 @@ export default function App() {
   const selectedDelivery = selectedDeliveryId
     ? workspace.deliveries.find((d) => d.id === selectedDeliveryId) ?? null
     : null;
+  const brandPlatformName = meta.branding?.platformName ?? 'Saa9vi Driver Platform';
+  const brandControlLabel = meta.branding?.controlCentreLabel ?? 'Platform Control Centre';
+  const showDemoBanner = meta.branding?.showDemoBanner ?? true;
 
   const sharedPageProps = {
     data: workspace,
@@ -215,10 +227,10 @@ export default function App() {
       {/* Desktop Sidebar */}
       <aside className="hidden w-60 shrink-0 flex-col border-r border-slate-200 bg-white lg:flex">
         <div className="flex h-16 flex-col justify-center border-b border-slate-200 px-5">
-          <span className="text-sm font-bold tracking-tight text-slate-900 whitespace-nowrap font-[var(--font-display)]">
-            {isSuper ? 'Platform Control Centre' : 'Saa9vi Driver Platform'}
+          <span className="text-sm font-bold tracking-tight text-slate-900 whitespace-nowrap font-[var(--font-display)] truncate">
+            {isSuper ? brandControlLabel : brandPlatformName}
           </span>
-          {isSuper && <span className="text-[10px] text-slate-500">Saa9vi Driver Platform</span>}
+          {isSuper && <span className="text-[10px] text-slate-500 truncate">{brandPlatformName}</span>}
         </div>
 
         <nav className="flex-1 space-y-0.5 px-3 py-4" aria-label="Operations navigation">
@@ -337,7 +349,7 @@ export default function App() {
             </button>
             <div className="flex items-center gap-2 text-sm min-w-0 truncate">
               <span className="text-slate-400 hidden sm:inline">
-                {isSuper ? 'Platform Control Centre' : 'Operations'}
+                {isSuper ? brandControlLabel : 'Operations'}
               </span>
               <span className="text-slate-300 hidden sm:inline">/</span>
               <span className="font-semibold text-slate-900 truncate">{activeNavLabel}</span>
@@ -345,9 +357,11 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-4 text-xs shrink-0">
-            <span className="hidden sm:inline text-slate-500 whitespace-nowrap">
-              Demo Mode · Live integration disabled
-            </span>
+            {showDemoBanner && (
+              <span className="hidden sm:inline text-slate-500 whitespace-nowrap">
+                Demo Mode · Live integration disabled
+              </span>
+            )}
             <button
               type="button"
               onClick={handleSignOut}
@@ -399,6 +413,13 @@ export default function App() {
             {activeNav === 'integration' && !isPartner && <IntegrationPage {...sharedPageProps} />}
             {activeNav === 'infrastructure' && isSuper && (
               <InfrastructureView onError={(msg) => showToast('error', msg)} />
+            )}
+            {activeNav === 'settings' && isSuper && (
+              <SettingsCentreView
+                onBrandingChanged={refreshMeta}
+                onRefresh={refreshWorkspace}
+                onError={(msg) => showToast('error', msg)}
+              />
             )}
             {activeNav === 'audit' && <AuditPage {...sharedPageProps} />}
             {activeNav === 'governance' && <GovernancePage {...sharedPageProps} />}

@@ -169,4 +169,30 @@ export const ROLE_PERMISSION_MATRIX: readonly PermissionMatrixEntry[] = [
       RIDER: 'NONE',
     },
   },
+  {
+    key: 'settings.global_manage',
+    domain: 'Settings Centre',
+    label: 'Manage global settings, policies & feature flags',
+    description: 'Versioned branding, operational policies, session security, internal alerts, evidence privacy, and feature flags.',
+    roles: {
+      SUPER_ADMIN: 'FULL',
+      REGIONAL_ADMIN: 'NONE',
+      ZONE_ADMIN: 'NONE',
+      PARTNER_ADMIN: 'NONE',
+      RIDER: 'NONE',
+    },
+  },
+  {
+    key: 'backups.manage',
+    domain: 'Backup & Recovery',
+    label: 'Export & restore local JSON snapshots',
+    description: 'Super Admin-only backup snapshots with SHA-256 checksum verification and mandatory audit reason.',
+    roles: {
+      SUPER_ADMIN: 'FULL',
+      REGIONAL_ADMIN: 'NONE',
+      ZONE_ADMIN: 'NONE',
+      PARTNER_ADMIN: 'NONE',
+      RIDER: 'NONE',
+    },
+  },
 ];

@@ -762,9 +762,11 @@ export function buildCommandCentreSummary(store: LocalDurableStore, viewer: Plat
     });
   }
 
-  // Actionable alerts derived from live DB conditions
+  // Actionable alerts derived from live DB conditions and internal operations notification prefs
+  const notif = db.settings?.notifications;
+  const outboxThreshold = notif?.inAppOutboxBacklogThreshold ?? 1;
   const alerts: CommandCentreSummary['alerts'] = [];
-  if (quarantinedEventsOpen > 0) {
+  if (quarantinedEventsOpen > 0 && (notif?.inAppQuarantineAlerts ?? true) && (notif?.inAppCriticalAlerts ?? true)) {
     alerts.push({
       id: 'alt_quarantine',
       severity: 'CRITICAL',
@@ -774,7 +776,7 @@ export function buildCommandCentreSummary(store: LocalDurableStore, viewer: Plat
     });
   }
   const cancelReqCount = visibleDeliveries.filter((d) => d.state === 'CANCEL_REQUESTED').length;
-  if (cancelReqCount > 0) {
+  if (cancelReqCount > 0 && (notif?.inAppCriticalAlerts ?? true)) {
     alerts.push({
       id: 'alt_cancel_req',
       severity: 'WARNING',
@@ -784,7 +786,11 @@ export function buildCommandCentreSummary(store: LocalDurableStore, viewer: Plat
     });
   }
   const pendingPartners = visiblePartners.filter((p) => p.verificationState === 'PENDING_REVIEW').length;
-  if (pendingPartners > 0 && (viewer.role === 'SUPER_ADMIN' || viewer.role === 'REGIONAL_ADMIN')) {
+  if (
+    pendingPartners > 0 &&
+    (viewer.role === 'SUPER_ADMIN' || viewer.role === 'REGIONAL_ADMIN') &&
+    (notif?.inAppPartnerOnboardingAlerts ?? true)
+  ) {
     alerts.push({
       id: 'alt_partners_pending',
       severity: 'WARNING',
@@ -802,12 +808,12 @@ export function buildCommandCentreSummary(store: LocalDurableStore, viewer: Plat
       targetNav: 'drivers',
     });
   }
-  if (outboxPending + outboxRetrying > 0 && isOps) {
+  if (outboxPending + outboxRetrying >= outboxThreshold && isOps) {
     alerts.push({
       id: 'alt_outbox_pending',
       severity: 'WARNING',
       title: `${outboxPending + outboxRetrying} outbox event(s) pending publication`,
-      detail: 'Run a worker cycle to flush pending events to the fake Saa9vi Shipping adapter.',
+      detail: `Threshold reached (${outboxThreshold}). Run a worker cycle to flush pending events.`,
       targetNav: 'exceptions',
     });
   }

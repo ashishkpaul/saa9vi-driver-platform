@@ -1,4 +1,4 @@
-import type { DemoDatabase } from '../../shared/types.ts';
+import type { DemoDatabase, PlatformSettings } from '../../shared/types.ts';
 import { computeDemoVerifierDigest } from '../modules/handover/verifier.ts';
 import { sha256Hex } from '../modules/signing/hmac.ts';
 
@@ -6,8 +6,68 @@ function isoOffset(minutesOffset: number): string {
   return new Date(Date.now() + minutesOffset * 60 * 1000).toISOString();
 }
 
+export function createDefaultPlatformSettings(nowIso: string = new Date().toISOString()): PlatformSettings {
+  return {
+    version: 1,
+    updatedAt: nowIso,
+    updatedBy: 'usr_super',
+    application: {
+      platformName: 'Saa9vi Driver Platform',
+      controlCentreLabel: 'Platform Control Centre',
+      supportContactRef: 'ops-support@saa9vi-ops.example',
+      defaultLocale: 'en-IN',
+      defaultTimezone: 'Asia/Kolkata',
+      accentHex: '#0F4C5C',
+      showDemoBanner: true,
+    },
+    operationalPolicy: {
+      policyVersionLabel: 'OPS-POL-v1.0',
+      maxLocalDistanceKm: 7,
+      defaultAcceptanceWindowMinutes: 15,
+      defaultMaxDeliveryAttempts: 2,
+      handoverWrongCodeLimit: 5,
+      handoverLockoutMinutes: 30,
+      buyerPinProximityRadiusM: 250,
+      autoMaskPiiOnTerminal: true,
+    },
+    security: {
+      sessionMaxAgeMinutes: 480,
+      sessionIdleTimeoutMinutes: 120,
+      allowMultipleSessionsPerUser: true,
+      requireOverrideReasonMinChars: 8,
+      mfaPolicy: 'NOT_ACTIVE_DEMO_ONLY',
+      authMode: 'DEMO_USER_SELECTION_ONLY',
+    },
+    notifications: {
+      inAppCriticalAlerts: true,
+      inAppQuarantineAlerts: true,
+      inAppPartnerOnboardingAlerts: true,
+      inAppOutboxBacklogThreshold: 3,
+      emailDigestEnabled: false,
+      webhookEscalationEnabled: false,
+    },
+    evidencePrivacy: {
+      dropMaskDelayMinutes: 15,
+      retentionDays: 30,
+      allowedMimeTypes: ['image/jpeg', 'image/png', 'image/webp', 'text/plain'],
+      maxEvidenceSizeMb: 5,
+      hashAlgorithm: 'SHA-256',
+      storageEncryption: 'LOCAL_DEMO_METADATA_ONLY',
+    },
+    features: {
+      fakeShippingSimulatorEnabled: true,
+      manualWorkerTriggerEnabled: true,
+      riderProximityEnforcementEnabled: true,
+      partnerSelfProfileEditEnabled: true,
+      adminOverrideEnabled: true,
+      liveSaa9viIntegrationEnabled: false,
+    },
+  };
+}
+
 export function createSeedDatabase(): DemoDatabase {
   const createdAt = isoOffset(-60 * 24 * 6);
+  const initialSettings = createDefaultPlatformSettings(createdAt);
   const verifierSalt1 = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
   const verifierDemoCode1 = '482913';
   const verifierHash1 = computeDemoVerifierDigest(verifierDemoCode1, verifierSalt1, 'del_1001', 1);
@@ -1182,5 +1242,21 @@ export function createSeedDatabase(): DemoDatabase {
       },
     ],
     seenSignatures: {},
+    settings: initialSettings,
+    settingsHistory: [
+      {
+        id: 'setrev_v1',
+        version: 1,
+        section: 'operationalPolicy',
+        actorId: 'usr_super',
+        actorRole: 'SUPER_ADMIN',
+        reason: 'Initial baseline platform configuration seeded for Demo Mode.',
+        summary: 'Seeded global settings v1 (7 km cap, 15m acceptance window, 5 wrong-code lockout, 30-day retention).',
+        changedKeys: ['initial_baseline'],
+        snapshot: initialSettings,
+        timestamp: createdAt,
+      },
+    ],
+    backupHistory: [],
   };
 }

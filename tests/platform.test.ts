@@ -42,6 +42,14 @@ import {
 } from '../server/modules/admin/service.ts';
 import { issueDemoSession, resolveSessionUser } from '../server/modules/auth/rbac.ts';
 import { getInfrastructureStatus } from '../server/infra/status.ts';
+import {
+  createBackupExport,
+  getPlatformSettings,
+  getSettingsHistory,
+  restoreFromBackupSnapshot,
+  rollbackSettingsToVersion,
+  updateSettingsSection,
+} from '../server/modules/settings/service.ts';
 import { canTransition } from '../shared/stateMachine.ts';
 
 function withTempStore(fn: (store: LocalDurableStore) => void) {
@@ -547,5 +555,160 @@ test('Command Centre summary computes actual store KPIs and infra status reports
     assert.equal(infra.environment, 'DEMO_LOCAL_ONLY');
     assert.ok(infra.components.every((c) => c.liveActive === false));
     assert.ok(infra.proposedDependencies.length >= 3);
+  });
+});
+
+test('Settings Centre enforces Super Admin RBAC, 7km cap, live-integration hard lock, and forward rollback', () => {
+  withTempStore((store) => {
+    const db = store.read();
+    const superAdmin = db.users.find((u) => u.id === 'usr_super')!;
+    const zoneAdmin = db.users.find((u) => u.id === 'usr_zone_blr')!;
+
+    // Non-Super-Admin denied settings access
+    assert.throws(
+      () => getPlatformSettings(store, zoneAdmin),
+      (err: unknown) => err instanceof DomainError && err.code === 'SUPER_ADMIN_REQUIRED'
+    );
+
+    const v1 = getPlatformSettings(store, superAdmin);
+    assert.equal(v1.version, 1);
+
+    // Reject > 7 km operational distance cap
+    assert.throws(
+      () =>
+        updateSettingsSection(store, 'operationalPolicy', superAdmin, {
+          reason: 'Attempting invalid distance cap',
+          data: { ...v1.operationalPolicy, maxLocalDistanceKm: 10 },
+        }),
+      (err: unknown) => err instanceof DomainError && err.code === 'INVALID_SETTINGS_INPUT'
+    );
+
+    // Reject enabling liveSaa9viIntegrationEnabled in Demo Mode
+    assert.throws(
+      () =>
+        updateSettingsSection(store, 'features', superAdmin, {
+          reason: 'Attempting to enable live integration prematurely',
+          data: { ...v1.features, liveSaa9viIntegrationEnabled: true },
+        }),
+      (err: unknown) => err instanceof DomainError && err.code === 'INVALID_SETTINGS_INPUT'
+    );
+
+    // Reject idle timeout exceeding session max age
+    assert.throws(
+      () =>
+        updateSettingsSection(store, 'security', superAdmin, {
+          reason: 'Invalid idle timeout check',
+          data: { ...v1.security, sessionMaxAgeMinutes: 60, sessionIdleTimeoutMinutes: 120 },
+        }),
+      (err: unknown) => err instanceof DomainError && err.code === 'INVALID_SESSION_TIMEOUT'
+    );
+
+    // Valid update increments version to v2 and records revision
+    const v2 = updateSettingsSection(store, 'application', superAdmin, {
+      reason: 'Update support contact for pilot desk',
+      data: { ...v1.application, supportContactRef: 'pilot-ops@saa9vi-ops.example' },
+    });
+    assert.equal(v2.settings.version, 2);
+    assert.equal(v2.revision.changedKeys.includes('application.supportContactRef'), true);
+
+    // Forward rollback to v1 creates v3 while preserving history
+    const v3 = rollbackSettingsToVersion(store, superAdmin, {
+      targetVersion: 1,
+      reason: 'Revert support contact after pilot rehearsal',
+    });
+    assert.equal(v3.settings.version, 3);
+    assert.equal(v3.settings.application.supportContactRef, v1.application.supportContactRef);
+    assert.ok(getSettingsHistory(store, superAdmin).length >= 3);
+  });
+});
+
+test('Session security policy enforces single-session, max age, and idle timeout', () => {
+  withTempStore((store) => {
+    const db = store.read();
+    const zoneAdmin = db.users.find((u) => u.id === 'usr_zone_blr')!;
+    const baseMs = Date.now();
+
+    const s1 = issueDemoSession(zoneAdmin, { nowMs: baseMs, allowMultipleSessionsPerUser: false });
+    assert.ok(resolveSessionUser(s1.token, db, { nowMs: baseMs + 60_000, sessionMaxAgeMinutes: 60, sessionIdleTimeoutMinutes: 15 }));
+
+    // Issuing s2 with allowMultipleSessionsPerUser=false revokes s1
+    const s2 = issueDemoSession(zoneAdmin, { nowMs: baseMs + 60_000, allowMultipleSessionsPerUser: false });
+    assert.equal(resolveSessionUser(s1.token, db, { nowMs: baseMs + 61_000 }), null);
+    assert.ok(resolveSessionUser(s2.token, db, { nowMs: baseMs + 61_000, sessionMaxAgeMinutes: 60, sessionIdleTimeoutMinutes: 15 }));
+
+    // Idle timeout expires s2 after 16 minutes of inactivity
+    assert.equal(
+      resolveSessionUser(s2.token, db, {
+        nowMs: baseMs + 61_000 + 16 * 60_000,
+        sessionMaxAgeMinutes: 60,
+        sessionIdleTimeoutMinutes: 15,
+      }),
+      null
+    );
+
+    // Max age expires active session even with frequent activity
+    const s3 = issueDemoSession(zoneAdmin, { nowMs: baseMs });
+    assert.equal(
+      resolveSessionUser(s3.token, db, {
+        nowMs: baseMs + 61 * 60_000,
+        sessionMaxAgeMinutes: 60,
+        sessionIdleTimeoutMinutes: 120,
+      }),
+      null
+    );
+  });
+});
+
+test('Backup export generates verifiable SHA-256 checksum and restore rejects tampered snapshots', () => {
+  withTempStore((store) => {
+    const db = store.read();
+    const superAdmin = db.users.find((u) => u.id === 'usr_super')!;
+    const partnerAdmin = db.users.find((u) => u.id === 'usr_partner_veloce')!;
+
+    assert.throws(
+      () => createBackupExport(store, partnerAdmin, { label: 'unauthorized' }),
+      (err: unknown) => err instanceof DomainError && err.code === 'SUPER_ADMIN_REQUIRED'
+    );
+
+    const exported = createBackupExport(store, superAdmin, {
+      label: 'checkpoint-1',
+      note: 'Pre-policy update backup',
+    });
+    assert.match(exported.record.checksumSha256, /^[0-9a-f]{64}$/);
+    assert.equal(exported.record.recordCounts.deliveries, db.deliveries.length);
+
+    // Reject tampered checksum
+    assert.throws(
+      () =>
+        restoreFromBackupSnapshot(store, superAdmin, {
+          database: exported.database,
+          expectedChecksumSha256: '0'.repeat(64),
+          reason: 'Should fail checksum verification',
+        }),
+      (err: unknown) => err instanceof DomainError && err.code === 'BACKUP_CHECKSUM_MISMATCH'
+    );
+
+    // Reject snapshot missing active Super Admin
+    const noSuperDb = {
+      ...exported.database,
+      users: exported.database.users.filter((u) => u.role !== 'SUPER_ADMIN'),
+    };
+    assert.throws(
+      () =>
+        restoreFromBackupSnapshot(store, superAdmin, {
+          database: noSuperDb,
+          reason: 'Should reject missing super admin',
+        }),
+      (err: unknown) => err instanceof DomainError && err.code === 'BACKUP_MISSING_SUPER_ADMIN'
+    );
+
+    // Valid restore succeeds and logs audit record
+    const restored = restoreFromBackupSnapshot(store, superAdmin, {
+      database: exported.database,
+      expectedChecksumSha256: exported.record.checksumSha256,
+      reason: 'Verified restore from checkpoint-1 snapshot',
+    });
+    assert.equal(restored.ok, true);
+    assert.equal(restored.restoredCounts.deliveries, db.deliveries.length);
   });
 });

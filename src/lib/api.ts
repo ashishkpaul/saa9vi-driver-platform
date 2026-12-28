@@ -2,6 +2,7 @@ import type {
   Assignment,
   AuditRecord,
   AuthSession,
+  BackupSnapshotRecord,
   CommandCentreSummary,
   CommandInboxEntry,
   DeliveryAttempt,
@@ -14,12 +15,15 @@ import type {
   GovernanceGate,
   OperationalZone,
   OutboxEventRecord,
+  PlatformSettings,
   PlatformUser,
   PlatformUserDTO,
   QuarantinedEvent,
   ReconciliationRun,
   Region,
   ScopedDeliveryDTO,
+  SettingsRevision,
+  SettingsSectionKey,
   TrackingSample,
 } from '../../shared/types.ts';
 import type { InfrastructureStatusReport } from '../../server/infra/ports.ts';
@@ -71,6 +75,13 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 
 export interface MetaResponse {
   appName: string;
+  branding?: {
+    platformName: string;
+    controlCentreLabel: string;
+    accentHex: string;
+    showDemoBanner: boolean;
+    settingsVersion: number;
+  };
   environment: string;
   integrationContract: {
     mode: string;
@@ -123,6 +134,40 @@ export const api = {
   // Control Centre
   getCommandCentreSummary: () => request<CommandCentreSummary>('/control-centre/summary'),
   getInfrastructureStatus: () => request<InfrastructureStatusReport>('/control-centre/infrastructure'),
+
+  // Global Settings & Configuration Centre
+  getSettings: () =>
+    request<{ settings: PlatformSettings; history: SettingsRevision[] }>('/settings'),
+  updateSettingsSection: (section: SettingsSectionKey, data: Record<string, unknown>, reason: string) =>
+    request<{ settings: PlatformSettings; revision: SettingsRevision }>(`/settings/${section}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ data, reason }),
+    }),
+  rollbackSettings: (targetVersion: number, reason: string) =>
+    request<{ settings: PlatformSettings; revision: SettingsRevision }>('/settings/rollback', {
+      method: 'POST',
+      body: JSON.stringify({ targetVersion, reason }),
+    }),
+
+  // Backups & Recovery
+  listBackups: () => request<{ backups: BackupSnapshotRecord[] }>('/backups'),
+  exportBackup: (label: string, note?: string) =>
+    request<{ record: BackupSnapshotRecord; database: Record<string, unknown> }>('/backups/export', {
+      method: 'POST',
+      body: JSON.stringify({ label, note }),
+    }),
+  restoreBackup: (body: {
+    database: Record<string, unknown>;
+    expectedChecksumSha256?: string;
+    reason: string;
+  }) =>
+    request<{ ok: true; checksumSha256: string; restoredCounts: BackupSnapshotRecord['recordCounts'] }>(
+      '/backups/restore',
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }
+    ),
 
   // Users & Access
   listUsers: () => request<{ users: PlatformUserDTO[] }>('/admin/users'),

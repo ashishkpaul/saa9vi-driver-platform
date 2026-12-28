@@ -229,3 +229,107 @@ export const VerifyPartnerDocumentSchema = z.object({
   verified: z.boolean(),
   reason: z.string().trim().min(4).max(240),
 });
+
+// ---- Global Settings & Configuration Centre schemas ----
+
+export const SettingsApplicationSchema = z.object({
+  platformName: z.string().trim().min(3).max(80),
+  controlCentreLabel: z.string().trim().min(3).max(60),
+  supportContactRef: z.string().trim().min(4).max(160),
+  defaultLocale: z.enum(['en-IN', 'en-GB', 'en-US']),
+  defaultTimezone: z.string().trim().min(3).max(64),
+  accentHex: z.string().trim().regex(/^#[0-9a-fA-F]{6}$/, 'Expected a 6-digit hex color'),
+  showDemoBanner: z.boolean(),
+});
+
+export const SettingsOperationalPolicySchema = z.object({
+  policyVersionLabel: z.string().trim().min(3).max(40),
+  maxLocalDistanceKm: z.number().min(1).max(7, 'Local operational cap cannot exceed 7 km'),
+  defaultAcceptanceWindowMinutes: z.number().int().min(1).max(60),
+  defaultMaxDeliveryAttempts: z.number().int().min(1).max(5),
+  handoverWrongCodeLimit: z.number().int().min(3).max(10),
+  handoverLockoutMinutes: z.number().int().min(5).max(120),
+  buyerPinProximityRadiusM: z.number().int().min(50).max(1000),
+  autoMaskPiiOnTerminal: z.boolean(),
+});
+
+export const SettingsSecuritySchema = z.object({
+  sessionMaxAgeMinutes: z.number().int().min(15).max(1440),
+  sessionIdleTimeoutMinutes: z.number().int().min(5).max(480),
+  allowMultipleSessionsPerUser: z.boolean(),
+  requireOverrideReasonMinChars: z.number().int().min(8).max(100),
+  mfaPolicy: z.enum(['NOT_ACTIVE_DEMO_ONLY', 'ADMIN_REQUIRED_PENDING_IDP', 'ALL_REQUIRED_PENDING_IDP']),
+  authMode: z.literal('DEMO_USER_SELECTION_ONLY').default('DEMO_USER_SELECTION_ONLY'),
+});
+
+export const SettingsNotificationsSchema = z.object({
+  inAppCriticalAlerts: z.boolean(),
+  inAppQuarantineAlerts: z.boolean(),
+  inAppPartnerOnboardingAlerts: z.boolean(),
+  inAppOutboxBacklogThreshold: z.number().int().min(1).max(100),
+  emailDigestEnabled: z.boolean(),
+  webhookEscalationEnabled: z.boolean(),
+});
+
+export const SettingsEvidencePrivacySchema = z.object({
+  dropMaskDelayMinutes: z.number().int().min(0).max(120),
+  retentionDays: z.number().int().min(7).max(365),
+  allowedMimeTypes: z.array(z.enum(['image/jpeg', 'image/png', 'image/webp', 'text/plain'])).min(1),
+  maxEvidenceSizeMb: z.number().int().min(1).max(20),
+  hashAlgorithm: z.literal('SHA-256').default('SHA-256'),
+  storageEncryption: z.literal('LOCAL_DEMO_METADATA_ONLY').default('LOCAL_DEMO_METADATA_ONLY'),
+});
+
+export const SettingsFeaturesSchema = z.object({
+  fakeShippingSimulatorEnabled: z.boolean(),
+  manualWorkerTriggerEnabled: z.boolean(),
+  riderProximityEnforcementEnabled: z.boolean(),
+  partnerSelfProfileEditEnabled: z.boolean(),
+  adminOverrideEnabled: z.boolean(),
+  liveSaa9viIntegrationEnabled: z.literal(false, {
+    error: 'Live Saa9vi Shipping integration is locked off in Demo Mode pending contract freeze and owner approval.',
+  }),
+});
+
+export const UpdateSettingsSectionRequestSchema = z.object({
+  data: z.record(z.string(), z.unknown()),
+  reason: z.string().trim().min(5).max(300),
+});
+
+export const RollbackSettingsRequestSchema = z.object({
+  targetVersion: z.number().int().positive(),
+  reason: z.string().trim().min(5).max(300),
+});
+
+export const CreateBackupRequestSchema = z.object({
+  label: z.string().trim().min(3).max(80),
+  note: z.string().trim().max(240).optional(),
+});
+
+export const RestoreBackupRequestSchema = z.object({
+  expectedChecksumSha256: z.string().trim().regex(/^[0-9a-fA-F]{64}$/).optional(),
+  reason: z.string().trim().min(8).max(300),
+  database: z.object({
+    regions: z.array(z.record(z.string(), z.unknown())),
+    zones: z.array(z.record(z.string(), z.unknown())),
+    partners: z.array(z.record(z.string(), z.unknown())),
+    drivers: z.array(z.record(z.string(), z.unknown())),
+    users: z.array(z.record(z.string(), z.unknown())).min(1),
+    deliveries: z.array(z.record(z.string(), z.unknown())),
+    offers: z.array(z.record(z.string(), z.unknown())),
+    assignments: z.array(z.record(z.string(), z.unknown())),
+    attempts: z.array(z.record(z.string(), z.unknown())),
+    evidence: z.array(z.record(z.string(), z.unknown())),
+    verifiers: z.array(z.record(z.string(), z.unknown())),
+    trackingSamples: z.array(z.record(z.string(), z.unknown())),
+    commandInbox: z.array(z.record(z.string(), z.unknown())),
+    outbox: z.array(z.record(z.string(), z.unknown())),
+    quarantine: z.array(z.record(z.string(), z.unknown())),
+    audit: z.array(z.record(z.string(), z.unknown())),
+    reconciliationRuns: z.array(z.record(z.string(), z.unknown())),
+    fakeShippingInbox: z.array(z.record(z.string(), z.unknown())),
+    settings: z.record(z.string(), z.unknown()).optional(),
+    settingsHistory: z.array(z.record(z.string(), z.unknown())).optional(),
+    backupHistory: z.array(z.record(z.string(), z.unknown())).optional(),
+  }),
+});
