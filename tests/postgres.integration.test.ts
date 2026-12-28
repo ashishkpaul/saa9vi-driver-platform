@@ -23,9 +23,40 @@ import { hashSessionToken, revokeAllDurableSessionsForUser } from '../src/db/aut
 import { withPgTransaction } from '../src/db/pgRepository.ts';
 import { claimPendingOutboxEvents, runPgWorkerCycle } from '../src/db/pgWorker.ts';
 import { runJsonImportToPostgres, validateSnapshotForImport } from '../scripts/import-json-to-pg.ts';
+import { readMigrationJournal } from '../scripts/migrate.ts';
+import { inspectFirebaseConfig } from '../src/lib/firebase-config-check.ts';
 import { createSeedDatabase } from '../server/store/seed.ts';
 
+if (process.env.CI === 'true' && !isPostgresConfigured()) {
+  throw new Error(
+    'CI=true requires PostgreSQL env vars (SQL_HOST, SQL_USER, SQL_PASSWORD, SQL_DB_NAME) so integration tests are never skipped.'
+  );
+}
+
 const SKIP_PG = !isPostgresConfigured();
+
+describe('Versioned migration journal & Firebase non-secret config checks', () => {
+  it('Migration journal contains baseline SQL with SHA-256 hash', () => {
+    const entries = readMigrationJournal();
+    assert.ok(entries.length >= 1);
+    assert.equal(entries[0].tag, '0000_initial_postgres_cutover');
+    assert.match(entries[0].hash, /^[0-9a-f]{64}$/);
+  });
+
+  it('Firebase structural check validates project match without exposing secret values', () => {
+    const result = inspectFirebaseConfig('buylits-4d100');
+    assert.equal(result.configured, true);
+    assert.equal(result.projectId, 'buylits-4d100');
+    assert.equal(result.authDomainMatchesProject, true);
+    assert.equal(result.clientAdminProjectMatch, true);
+    assert.equal(result.hasOAuthClientId, true);
+    assert.equal('apiKey' in (result as unknown as Record<string, unknown>), false);
+
+    const mismatch = inspectFirebaseConfig('other-project');
+    assert.equal(mismatch.configured, false);
+    assert.equal(mismatch.clientAdminProjectMatch, false);
+  });
+});
 
 function startTestServer(router: express.Router): Promise<{ baseUrl: string; close: () => Promise<void> }> {
   const app = express();
@@ -336,13 +367,19 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
     }
   });
 
-  it('Database health reports connected and all required tables migrated', async () => {
+  it('Database health reports connected and honest versioned migration status', async () => {
     const health = await checkDatabaseHealth();
     assert.equal(health.configured, true);
     assert.equal(health.connected, true);
     assert.equal(health.requiredTablesPresent, true);
-    assert.equal(health.migrationStatus, 'MIGRATED');
     assert.equal(health.missingTables.length, 0);
+    if (process.env.CI === 'true') {
+      assert.equal(health.trackerTablePresent, true);
+      assert.equal(health.migrationStatus, 'UP_TO_DATE');
+      assert.equal(health.pendingMigrationCount, 0);
+    } else {
+      assert.ok(['UP_TO_DATE', 'UNTRACKED_EXISTING_SCHEMA'].includes(health.migrationStatus));
+    }
   });
 
   it('Firebase Auth enforces token checks, UID linking, pending-approval gate, suspended rejection, and demo lockout', async () => {
@@ -427,7 +464,14 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
       // Instance B accepts the session issued by Instance A via PostgreSQL lookup
       const readyCheck = await jsonReq(srvB.baseUrl, '/api/ready');
       assert.equal(readyCheck.status, 200);
-      assert.equal(readyCheck.body.database.migrationStatus, 'MIGRATED');
+      if (process.env.CI === 'true') {
+        assert.equal(readyCheck.body.database.migrationStatus, 'UP_TO_DATE');
+      } else {
+        assert.ok(['UP_TO_DATE', 'UNTRACKED_EXISTING_SCHEMA'].includes(readyCheck.body.database.migrationStatus));
+      }
+      assert.equal(readyCheck.body.firebaseConfig.configured, true);
+      assert.equal(readyCheck.body.firebaseConfig.clientAdminProjectMatch, true);
+      assert.equal('apiKey' in readyCheck.body.firebaseConfig, false);
 
       const infraFromB = await jsonReq(srvB.baseUrl, '/api/control-centre/infrastructure', {
         headers: { Authorization: `Bearer ${token}` },

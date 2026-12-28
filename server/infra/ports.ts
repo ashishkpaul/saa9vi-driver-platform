@@ -46,7 +46,11 @@ export interface InfrastructureStatusReport {
     tableCount: number;
     requiredTablesPresent: boolean;
     missingTables: string[];
-    migrationStatus: 'UNKNOWN' | 'MIGRATED' | 'MISSING_TABLES';
+    trackerTablePresent?: boolean;
+    appliedMigrationCount?: number;
+    pendingMigrationCount?: number;
+    pendingMigrationTags?: string[];
+    migrationStatus: 'UNKNOWN' | 'UP_TO_DATE' | 'PENDING_MIGRATIONS' | 'UNTRACKED_EXISTING_SCHEMA' | 'MISSING_TABLES';
     poolTotal: number;
     poolIdle: number;
     poolWaiting: number;

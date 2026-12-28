@@ -118,7 +118,11 @@ export interface DatabaseHealthResult {
   tableCount: number;
   requiredTablesPresent: boolean;
   missingTables: string[];
-  migrationStatus: 'UNKNOWN' | 'MIGRATED' | 'MISSING_TABLES';
+  trackerTablePresent: boolean;
+  appliedMigrationCount: number;
+  pendingMigrationCount: number;
+  pendingMigrationTags: string[];
+  migrationStatus: 'UNKNOWN' | 'UP_TO_DATE' | 'PENDING_MIGRATIONS' | 'UNTRACKED_EXISTING_SCHEMA' | 'MISSING_TABLES';
   poolTotal: number;
   poolIdle: number;
   poolWaiting: number;
@@ -164,6 +168,10 @@ export async function checkDatabaseHealth(): Promise<DatabaseHealthResult> {
       tableCount: 0,
       requiredTablesPresent: false,
       missingTables: [...REQUIRED_PUBLIC_TABLES],
+      trackerTablePresent: false,
+      appliedMigrationCount: 0,
+      pendingMigrationCount: 0,
+      pendingMigrationTags: [],
       migrationStatus: 'UNKNOWN',
       poolTotal: 0,
       poolIdle: 0,
@@ -184,6 +192,56 @@ export async function checkDatabaseHealth(): Promise<DatabaseHealthResult> {
     const present = new Set(tablesRes.rows.map((r) => r.table_name));
     const missingTables = REQUIRED_PUBLIC_TABLES.filter((t) => !present.has(t));
 
+    // Check Drizzle versioned migration tracking table when accessible
+    const trackerRes = await p.query<{ exists: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1 FROM information_schema.tables
+         WHERE table_schema = 'drizzle' AND table_name = '__drizzle_migrations'
+       ) AS exists`
+    );
+    const trackerTablePresent = Boolean(trackerRes.rows[0]?.exists);
+    let appliedMigrationCount = 0;
+    let pendingMigrationTags: string[] = [];
+    let migrationStatus: DatabaseHealthResult['migrationStatus'] =
+      missingTables.length === 0 ? 'UNTRACKED_EXISTING_SCHEMA' : 'MISSING_TABLES';
+
+    if (trackerTablePresent) {
+      const appliedRes = await p.query<{ hash: string }>(
+        'SELECT hash FROM "drizzle"."__drizzle_migrations"'
+      );
+      appliedMigrationCount = appliedRes.rows.length;
+      const appliedHashes = new Set(appliedRes.rows.map((r) => r.hash));
+
+      try {
+        const fs = await import('node:fs');
+        const path = await import('node:path');
+        const crypto = await import('node:crypto');
+        const journalPath = path.resolve(process.cwd(), 'drizzle', 'meta', '_journal.json');
+        if (fs.existsSync(journalPath)) {
+          const journal = JSON.parse(fs.readFileSync(journalPath, 'utf8')) as {
+            entries?: Array<{ tag: string }>;
+          };
+          pendingMigrationTags = (journal.entries ?? [])
+            .filter((entry) => {
+              const sqlPath = path.resolve(process.cwd(), 'drizzle', `${entry.tag}.sql`);
+              if (!fs.existsSync(sqlPath)) return true;
+              const hash = crypto.createHash('sha256').update(fs.readFileSync(sqlPath, 'utf8')).digest('hex');
+              return !appliedHashes.has(hash);
+            })
+            .map((e) => e.tag);
+        }
+      } catch {
+        // Leave pendingMigrationTags empty if journal cannot be read in bundled runtime
+      }
+
+      migrationStatus =
+        missingTables.length > 0
+          ? 'MISSING_TABLES'
+          : pendingMigrationTags.length > 0
+            ? 'PENDING_MIGRATIONS'
+            : 'UP_TO_DATE';
+    }
+
     return {
       configured: true,
       connected: true,
@@ -193,7 +251,11 @@ export async function checkDatabaseHealth(): Promise<DatabaseHealthResult> {
       tableCount: present.size,
       requiredTablesPresent: missingTables.length === 0,
       missingTables,
-      migrationStatus: missingTables.length === 0 ? 'MIGRATED' : 'MISSING_TABLES',
+      trackerTablePresent,
+      appliedMigrationCount,
+      pendingMigrationCount: pendingMigrationTags.length,
+      pendingMigrationTags,
+      migrationStatus,
       poolTotal: p.totalCount,
       poolIdle: p.idleCount,
       poolWaiting: p.waitingCount,
@@ -208,6 +270,10 @@ export async function checkDatabaseHealth(): Promise<DatabaseHealthResult> {
       tableCount: 0,
       requiredTablesPresent: false,
       missingTables: [...REQUIRED_PUBLIC_TABLES],
+      trackerTablePresent: false,
+      appliedMigrationCount: 0,
+      pendingMigrationCount: 0,
+      pendingMigrationTags: [],
       migrationStatus: 'UNKNOWN',
       poolTotal: p.totalCount,
       poolIdle: p.idleCount,

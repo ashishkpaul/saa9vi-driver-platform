@@ -20,6 +20,11 @@ npm ci                                                     # Reproducible instal
 npm run dev                                                # Starts Express API + Vite frontend on http://localhost:3000
 npm run worker                                             # Starts standalone background worker (PostgreSQL or local demo)
 npm run db:generate                                        # Generates versioned Drizzle SQL migrations in drizzle/
+npm run db:migrate:status                                  # Checks drizzle.__drizzle_migrations & SHA-256 drift
+npm run db:migrate:baseline                                # Baselines existing untracked schema (admin role)
+npm run db:migrate                                         # Applies pending migrations forward-only (admin role)
+npm run auth:verify-firebase                               # Verifies Firebase config, Google certs & Admin SDK
+npm run bench:pg-lock                                      # Benchmarks global advisory lock vs row-level UPDATE
 npm run db:import-json -- --file=<path>                    # Dry-run JSON validation & collision check (no writes)
 npm run db:import-json -- --file=<path> --apply            # Transactional non-overwriting import with audit log
 npm test                                                   # Runs unit + PostgreSQL integration tests
@@ -30,11 +35,12 @@ npm run build                                              # Builds production f
 ## Health & Readiness
 
 - `GET /api/health` — liveness, runtime mode (`POSTGRES` / `LOCAL_STORE`), demo flag, correlation ID.
-- `GET /api/ready` — live PostgreSQL ping, latency, table/migration completeness (`MIGRATED` vs `MISSING_TABLES`), pool counters, and durable `worker_heartbeats` status (returns `503` if PostgreSQL is unreachable or missing tables).
+- `GET /api/ready` — live PostgreSQL ping, latency, versioned migration state (`UP_TO_DATE`, `UNTRACKED_EXISTING_SCHEMA`, `PENDING_MIGRATIONS`, `MISSING_TABLES`), pool counters, non-secret `firebaseConfig` check, and durable `worker_heartbeats` status (returns `503` if PostgreSQL is unreachable or missing tables).
 
 ## Documentation
 
-- `docs/postgres-cutover-runbook.md` — environment variable reference, migrations, JSON import, auth/session lifecycle, worker recovery, rollback, and remaining blockers.
+- `docs/postgres-cutover-runbook.md` — environment variable reference, controlled migrations, JSON import, auth/session lifecycle, worker recovery, rollback, and remaining blockers.
+- `docs/postgres-performance-report.md` — live Cloud SQL concurrency benchmark results for the global advisory-lock design.
 - `docs/settings-governance.md` — per-setting enforcement status.
 - `docs/adr/ADR-001-boundary.md` — facts-only boundary ADR (`Proposed`).
 - `docs/api/CONTRACT-PENDING.md` — pending Saa9vi Shipping contract details.

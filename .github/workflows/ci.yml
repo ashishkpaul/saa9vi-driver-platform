@@ -8,6 +8,33 @@ on:
 jobs:
   verify:
     runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: saa9vi_admin
+          POSTGRES_PASSWORD: ci_local_admin_password
+          POSTGRES_DB: saa9vi_driver_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U saa9vi_admin -d saa9vi_driver_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      CI: "true"
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: "5432"
+      SQL_DB_NAME: saa9vi_driver_ci
+      SQL_USER: saa9vi_admin
+      SQL_PASSWORD: ci_local_admin_password
+      SQL_ADMIN_USER: saa9vi_admin
+      SQL_ADMIN_PASSWORD: ci_local_admin_password
+      SQL_SSL: "false"
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -24,7 +51,18 @@ jobs:
       - name: Type check
         run: npm run lint
 
-      - name: Run automated tests
+      - name: Apply versioned Drizzle migrations
+        run: npm run db:migrate
+
+      - name: Verify migration idempotency & status
+        run: |
+          npm run db:migrate
+          npm run db:migrate:status
+
+      - name: Verify Firebase config structure (non-secret)
+        run: node -e "const c = require('./firebase-applet-config.json'); if (!c.projectId || !c.authDomain || !c.apiKey || !c.appId) { process.exit(1); }"
+
+      - name: Run unit + real PostgreSQL integration tests
         run: npm test
 
       - name: Build production bundle

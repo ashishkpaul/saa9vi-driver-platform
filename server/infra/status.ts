@@ -170,9 +170,13 @@ export async function getInfrastructureStatusAsync(): Promise<InfrastructureStat
       ? 'CONFIGURED'
       : !dbHealth.requiredTablesPresent
         ? 'CONNECTED'
-        : appMode === 'production' && !demoAllowed
-          ? 'PRODUCTION_ENABLED'
-          : 'MIGRATED';
+        : dbHealth.migrationStatus === 'PENDING_MIGRATIONS'
+          ? 'CONNECTED'
+          : appMode === 'production' && !demoAllowed
+            ? 'PRODUCTION_ENABLED'
+            : dbHealth.migrationStatus === 'UP_TO_DATE'
+              ? 'MIGRATED'
+              : 'CONNECTED';
 
   const dbComponent = base.components.find((c) => c.component === 'DATABASE');
   if (dbComponent) {
@@ -181,14 +185,23 @@ export async function getInfrastructureStatusAsync(): Promise<InfrastructureStat
       : 'PostgreSQL configured (connection failed)';
     dbComponent.configured = dbHealth.configured;
     dbComponent.connected = dbHealth.connected;
-    dbComponent.migrated = dbHealth.requiredTablesPresent;
-    dbComponent.verified = dbHealth.connected && dbHealth.requiredTablesPresent;
-    dbComponent.productionEnabled = dbHealth.connected && dbHealth.requiredTablesPresent && appMode === 'production' && !demoAllowed;
+    dbComponent.migrated = dbHealth.requiredTablesPresent && dbHealth.migrationStatus === 'UP_TO_DATE';
+    dbComponent.verified = dbHealth.connected && dbHealth.requiredTablesPresent && dbHealth.migrationStatus === 'UP_TO_DATE';
+    dbComponent.productionEnabled =
+      dbHealth.connected &&
+      dbHealth.requiredTablesPresent &&
+      dbHealth.migrationStatus === 'UP_TO_DATE' &&
+      appMode === 'production' &&
+      !demoAllowed;
     dbComponent.liveActive = dbHealth.connected && dbHealth.requiredTablesPresent;
     dbComponent.status = dbStatus;
     dbComponent.notes = dbHealth.connected
       ? dbHealth.requiredTablesPresent
-        ? `Connected (${dbHealth.latencyMs}ms). All ${dbHealth.tableCount} public tables present. Migration: drizzle/0000_initial_postgres_cutover.sql.`
+        ? dbHealth.migrationStatus === 'UP_TO_DATE'
+          ? `Connected (${dbHealth.latencyMs}ms). All ${dbHealth.tableCount} public tables present; ${dbHealth.appliedMigrationCount} versioned migration(s) tracked in drizzle.__drizzle_migrations.`
+          : dbHealth.migrationStatus === 'PENDING_MIGRATIONS'
+            ? `Connected (${dbHealth.latencyMs}ms). Pending Drizzle migrations: ${dbHealth.pendingMigrationTags.join(', ')}.`
+            : `Connected (${dbHealth.latencyMs}ms). All ${dbHealth.tableCount} public tables present, but drizzle.__drizzle_migrations is missing (UNTRACKED_EXISTING_SCHEMA). Run db:migrate:baseline with admin credentials.`
         : `Connected (${dbHealth.latencyMs}ms), but missing tables: ${dbHealth.missingTables.join(', ')}.`
       : `Connection failed: ${dbHealth.error ?? 'Unknown error'}.`;
   }
@@ -245,6 +258,10 @@ export async function getInfrastructureStatusAsync(): Promise<InfrastructureStat
       tableCount: dbHealth.tableCount,
       requiredTablesPresent: dbHealth.requiredTablesPresent,
       missingTables: dbHealth.missingTables,
+      trackerTablePresent: dbHealth.trackerTablePresent,
+      appliedMigrationCount: dbHealth.appliedMigrationCount,
+      pendingMigrationCount: dbHealth.pendingMigrationCount,
+      pendingMigrationTags: dbHealth.pendingMigrationTags,
       migrationStatus: dbHealth.migrationStatus,
       poolTotal: dbHealth.poolTotal,
       poolIdle: dbHealth.poolIdle,

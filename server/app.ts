@@ -99,6 +99,8 @@ import {
 } from '../src/db/authRepository.ts';
 import { runPgRead, withPgTransaction } from '../src/db/pgRepository.ts';
 import { getLatestWorkerHealth, runPgWorkerCycle } from '../src/db/pgWorker.ts';
+import { adminAuth } from '../src/lib/firebase-admin.ts';
+import { inspectFirebaseConfig } from '../src/lib/firebase-config-check.ts';
 
 interface RequestWithContext extends Request {
   rawBody?: string;
@@ -341,6 +343,14 @@ export function createApiRouter(storeOrOptions?: LocalDurableStore | ApiRouterOp
       }
     }
 
+    let adminProjectId: string | null = null;
+    try {
+      adminProjectId = adminAuth.app.options.projectId ?? null;
+    } catch {
+      adminProjectId = null;
+    }
+    const firebaseConfig = inspectFirebaseConfig(adminProjectId);
+
     const ready = dbHealth.connected && dbHealth.requiredTablesPresent;
     res.status(ready ? 200 : 503).json({
       ready,
@@ -354,11 +364,16 @@ export function createApiRouter(storeOrOptions?: LocalDurableStore | ApiRouterOp
         tableCount: dbHealth.tableCount,
         requiredTablesPresent: dbHealth.requiredTablesPresent,
         missingTables: dbHealth.missingTables,
+        trackerTablePresent: dbHealth.trackerTablePresent,
+        appliedMigrationCount: dbHealth.appliedMigrationCount,
+        pendingMigrationCount: dbHealth.pendingMigrationCount,
+        pendingMigrationTags: dbHealth.pendingMigrationTags,
         migrationStatus: dbHealth.migrationStatus,
         poolTotal: dbHealth.poolTotal,
         poolIdle: dbHealth.poolIdle,
         poolWaiting: dbHealth.poolWaiting,
       },
+      firebaseConfig,
       workers,
       correlationId: req.correlationId,
       checkedAt: new Date().toISOString(),

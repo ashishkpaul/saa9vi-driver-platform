@@ -33,19 +33,35 @@
 
 > Never prefix database credentials with `VITE_` and never commit `.env` or `.demo-data/`.
 
-## 2. Versioned Schema Migrations
+## 2. Controlled Versioned Schema Migrations
 
-Generated Drizzle SQL migrations live under `drizzle/` (baseline: `drizzle/0000_initial_postgres_cutover.sql`, 24 tables).
+Generated Drizzle SQL migrations live under `drizzle/` (baseline: `drizzle/0000_initial_postgres_cutover.sql`, 24 tables), tracked in `drizzle.__drizzle_migrations` and serialized with `pg_advisory_lock(79030661)`.
 
 ```bash
+# Check migration status & SHA-256 drift (read-only; works with runtime credentials)
+npm run db:migrate:status
+
+# One-time baseline for an existing schema pushed prior to Drizzle tracking (requires SQL_ADMIN_USER/PASSWORD)
+npm run db:migrate:baseline
+
+# Apply pending versioned migrations forward-only (requires SQL_ADMIN_USER/PASSWORD)
+npm run db:migrate
+
 # Generate a new versioned migration after editing src/db/schema.ts
 npm run db:generate
-
-# Push schema using migration-only credentials (SQL_ADMIN_USER / SQL_ADMIN_PASSWORD)
-npx drizzle-kit push --config=src/db/drizzle.config.ts --force
 ```
 
-Verify migration state via `GET /api/ready` (`database.migrationStatus === "MIGRATED"`).
+Verify migration state via `GET /api/ready`:
+- `UP_TO_DATE` — all public tables exist and `drizzle.__drizzle_migrations` matches `drizzle/meta/_journal.json` SHA-256 hashes.
+- `UNTRACKED_EXISTING_SCHEMA` — tables exist (e.g., pushed via `drizzle-kit push`), but `drizzle.__drizzle_migrations` has not yet been baselined.
+- `PENDING_MIGRATIONS` — journal contains unapplied SQL migrations.
+- `MISSING_TABLES` — one or more required public tables are missing (`503`).
+
+Additional pre-production checks:
+```bash
+npm run auth:verify-firebase   # Non-secret Firebase config, Google public X.509 cert & Admin SDK check
+npm run bench:pg-lock          # Concurrency 1/5/10/20 benchmark vs targeted row updates
+```
 
 ## 3. Controlled JSON-to-PostgreSQL Import
 
