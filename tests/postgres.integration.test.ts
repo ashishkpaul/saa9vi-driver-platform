@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
-import { eq, inArray } from 'drizzle-orm';
+import { eq, inArray, sql } from 'drizzle-orm';
 import type { DecodedIdToken } from 'firebase-admin/auth';
 import { createApiRouter } from '../server/app.ts';
 import {
@@ -20,6 +20,7 @@ import {
   assignments,
   auditRecords,
   authSessions,
+  commandInbox,
   deliveries,
   deliveryAttempts,
   deliveryEvidence,
@@ -32,13 +33,16 @@ import {
   platformUsers,
   quarantinedEvents,
   regions,
+  seenSignatures,
   trackingSamples,
   workerHeartbeats,
 } from '../src/db/schema.ts';
 import { hashSessionToken, revokeAllDurableSessionsForUser } from '../src/db/authRepository.ts';
 import { withPgTransaction } from '../src/db/pgRepository.ts';
+import { pgPruneExpiredSignatures } from '../src/db/pgIntegrationRepository.ts';
 import { claimPendingOutboxEvents, runPgWorkerCycle } from '../src/db/pgWorker.ts';
 import { computeDemoVerifierDigest } from '../server/modules/handover/verifier.ts';
+import { signPayloadHmacSha256 } from '../server/modules/signing/hmac.ts';
 import { runJsonImportToPostgres, validateSnapshotForImport } from '../scripts/import-json-to-pg.ts';
 import { readMigrationJournal } from '../scripts/migrate.ts';
 import { inspectFirebaseConfig } from '../src/lib/firebase-config-check.ts';
@@ -53,11 +57,13 @@ if (process.env.CI === 'true' && !isPostgresConfigured()) {
 const SKIP_PG = !isPostgresConfigured();
 
 describe('Versioned migration journal & Firebase non-secret config checks', () => {
-  it('Migration journal contains baseline SQL with SHA-256 hash', () => {
+  it('Migration journal contains baseline and tracking index SQL with SHA-256 hashes', () => {
     const entries = readMigrationJournal();
-    assert.ok(entries.length >= 1);
+    assert.ok(entries.length >= 2);
     assert.equal(entries[0].tag, '0000_initial_postgres_cutover');
     assert.match(entries[0].hash, /^[0-9a-f]{64}$/);
+    assert.equal(entries[1].tag, '0001_tracking_samples_idx');
+    assert.match(entries[1].hash, /^[0-9a-f]{64}$/);
   });
 
   it('Fail-closed migration evaluator rejects missing journal, corrupt journal, missing SQL, and hash drift', async () => {
@@ -232,6 +238,9 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
   };
 
   let createdPendingUserId: string | null = null;
+  const createdIntegrationDeliveryIds: string[] = [];
+  const createdReplayKeys: string[] = [];
+  const createdCommandIdempotencyKeys: string[] = [];
 
   before(async () => {
     const now = new Date();
@@ -508,7 +517,13 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
   });
 
   after(async () => {
-    const allDeliveryIds = [ids.delZoneA, ids.delZoneB, ids.delRiderB, ids.delRace];
+    const allDeliveryIds = [
+      ids.delZoneA,
+      ids.delZoneB,
+      ids.delRiderB,
+      ids.delRace,
+      ...createdIntegrationDeliveryIds,
+    ];
     try {
       await db.delete(trackingSamples).where(inArray(trackingSamples.deliveryId, allDeliveryIds));
       await db.delete(deliveryAttempts).where(inArray(deliveryAttempts.deliveryId, allDeliveryIds));
@@ -520,7 +535,21 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
       await db.delete(quarantinedEvents).where(inArray(quarantinedEvents.eventId, [ids.outbox1, ids.outbox2, ids.outboxStale, ids.outboxFail]));
       await db.delete(outboxEvents).where(inArray(outboxEvents.deliveryId, allDeliveryIds));
       await db.delete(outboxEvents).where(inArray(outboxEvents.eventId, [ids.outbox1, ids.outbox2, ids.outboxStale, ids.outboxFail]));
-      await db.delete(auditRecords).where(inArray(auditRecords.targetId, [...allDeliveryIds, ids.offerRaceA, ids.offerRaceB]));
+      if (createdCommandIdempotencyKeys.length > 0) {
+        await db.delete(commandInbox).where(inArray(commandInbox.idempotencyKey, createdCommandIdempotencyKeys));
+      }
+      await db.delete(commandInbox).where(inArray(commandInbox.deliveryId, allDeliveryIds));
+      if (createdReplayKeys.length > 0) {
+        await db.delete(seenSignatures).where(inArray(seenSignatures.replayKey, createdReplayKeys));
+      }
+      await db.delete(auditRecords).where(
+        inArray(auditRecords.targetId, [
+          ...allDeliveryIds,
+          ids.offerRaceA,
+          ids.offerRaceB,
+          ...createdCommandIdempotencyKeys,
+        ])
+      );
       await db.delete(workerHeartbeats).where(inArray(workerHeartbeats.workerId, [ids.workerA, ids.workerB]));
       await db.delete(deliveries).where(inArray(deliveries.id, allDeliveryIds));
       const userIdsToRemove = [
@@ -963,6 +992,237 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
       const dropoffEvent = raceOutbox.find((e) => e.envelopeJson.event === 'DELIVERY_DROPOFF_CONFIRMED_V1');
       assert.ok(dropoffEvent);
       assert.equal(JSON.stringify(dropoffEvent.envelopeJson).includes(code), false);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it('Targeted PostgreSQL integration ingress enforces HMAC replay protection, idempotency, verifier generation, cancel, and tracking index', async () => {
+    // 0. Verify composite tracking_samples index exists in PostgreSQL
+    const idxRes = await db.execute(
+      sql`SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'tracking_samples' AND indexname = 'idx_tracking_delivery_recorded'`
+    );
+    assert.equal(idxRes.rows.length, 1);
+    assert.match(String(idxRes.rows[0].indexdef), /delivery_id.*recorded_at DESC/i);
+
+    const srv = await startTestServer(createApiRouter({ mode: 'postgres', allowDemoMode: false }));
+    let tsCounter = Math.floor(Date.now() / 1000) - 20;
+    const nextTs = () => {
+      tsCounter += 1;
+      return tsCounter;
+    };
+    const signedPost = (urlPath: string, payload: Record<string, unknown>, explicitTs?: number, tsHeaderOverride?: string) => {
+      const rawBody = JSON.stringify(payload);
+      const ts = explicitTs ?? nextTs();
+      const sig = signPayloadHmacSha256(ts, rawBody);
+      createdReplayKeys.push(`${ts}:${sig}`);
+      return jsonReq(srv.baseUrl, urlPath, {
+        method: 'POST',
+        headers: {
+          'X-Timestamp': tsHeaderOverride ?? String(ts),
+          'X-Signature': sig,
+        },
+        body: rawBody,
+      });
+    };
+    const signedGet = (urlPath: string) => {
+      const ts = nextTs();
+      const sig = signPayloadHmacSha256(ts, '');
+      createdReplayKeys.push(`${ts}:${sig}`);
+      return jsonReq(srv.baseUrl, urlPath, {
+        method: 'GET',
+        headers: {
+          'X-Timestamp': String(ts),
+          'X-Signature': sig,
+        },
+      });
+    };
+
+    try {
+      const dispatchReqId = `${P}_int_disp_1`;
+      const overCapReqId = `${P}_int_disp_far`;
+      createdCommandIdempotencyKeys.push(
+        dispatchReqId,
+        overCapReqId,
+        `cancel:${dispatchReqId}`
+      );
+
+      const baseCreatePayload = {
+        schemaVersion: 1 as const,
+        dispatchRequestId: dispatchReqId,
+        saa9viFulfillmentRef: `FUL-INT-${P}`,
+        channelId: 'ch_test',
+        saa9viZoneId: 'sz_a',
+        pincode: '560001',
+        providerLane: 'LOCAL_FLEET_PARTNER' as const,
+        distanceKm: 3.4,
+        pickup: {
+          label: 'Pickup Hub',
+          phone: '9999990001',
+          addressLine: '1 Hub Road',
+          pincode: '560001',
+          location: { lat: 12.97, lng: 77.6, accuracyM: 10 },
+          coordSource: 'BUYER_PIN' as const,
+        },
+        drop: {
+          label: 'Buyer Home',
+          phone: '9876543210',
+          addressLine: '42 Secret Buyer Lane',
+          pincode: '560001',
+          location: { lat: 12.975, lng: 77.605, accuracyM: 12 },
+          coordSource: 'BUYER_PIN' as const,
+        },
+        acceptanceWindowMinutes: 15,
+      };
+
+      // 1. Missing and invalid HMAC signatures -> 401
+      const missingSig = await jsonReq(srv.baseUrl, '/api/integration/v1/deliveries', {
+        method: 'POST',
+        body: JSON.stringify(baseCreatePayload),
+      });
+      assert.equal(missingSig.status, 401);
+      assert.equal(missingSig.body.error.code, 'MISSING_HEADERS');
+
+      const badSig = await jsonReq(srv.baseUrl, '/api/integration/v1/deliveries', {
+        method: 'POST',
+        headers: {
+          'X-Timestamp': String(nextTs()),
+          'X-Signature': '0'.repeat(64),
+        },
+        body: JSON.stringify(baseCreatePayload),
+      });
+      assert.equal(badSig.status, 401);
+      assert.equal(badSig.body.error.code, 'INVALID_SIGNATURE');
+
+      // 2. Concurrent exact replay race -> strictly ONE 202 and ONE 401 REPLAY_DETECTED
+      const raceTs = nextTs();
+      const [c1, c2] = await Promise.all([
+        signedPost('/api/integration/v1/deliveries', baseCreatePayload, raceTs),
+        signedPost('/api/integration/v1/deliveries', baseCreatePayload, raceTs),
+      ]);
+      const createStatuses = [c1.status, c2.status].sort((a, b) => a - b);
+      assert.deepEqual(createStatuses, [202, 401]);
+      const accepted = c1.status === 202 ? c1 : c2;
+      const replayed = c1.status === 401 ? c1 : c2;
+      assert.equal(replayed.body.error.code, 'REPLAY_DETECTED');
+      assert.equal(accepted.body.state, 'QUEUED');
+      assert.equal(accepted.body.idempotentReplay, false);
+      const createdDeliveryId = String(accepted.body.deliveryId);
+      createdIntegrationDeliveryIds.push(createdDeliveryId);
+      createdCommandIdempotencyKeys.push(`${createdDeliveryId}:gen:1`);
+
+      // 3. Leading-zero timestamp replay bypass blocked
+      const leadingZeroReplay = await signedPost(
+        '/api/integration/v1/deliveries',
+        baseCreatePayload,
+        raceTs,
+        `0${raceTs}`
+      );
+      assert.equal(leadingZeroReplay.status, 401);
+      assert.equal(leadingZeroReplay.body.error.code, 'REPLAY_DETECTED');
+
+      // 4. Fresh valid signature + identical payload -> 200 idempotent replay
+      const idemp = await signedPost('/api/integration/v1/deliveries', baseCreatePayload);
+      assert.equal(idemp.status, 200);
+      assert.equal(idemp.body.idempotentReplay, true);
+      assert.equal(idemp.body.deliveryId, createdDeliveryId);
+
+      // 5. Fresh valid signature + modified payload -> 409 IDEMPOTENCY_CONFLICT + audit
+      const conflict = await signedPost('/api/integration/v1/deliveries', {
+        ...baseCreatePayload,
+        distanceKm: 4.9,
+      });
+      assert.equal(conflict.status, 409);
+      assert.equal(conflict.body.error.code, 'IDEMPOTENCY_CONFLICT');
+      const conflictAudits = await db
+        .select()
+        .from(auditRecords)
+        .where(eq(auditRecords.targetId, dispatchReqId));
+      assert.ok(conflictAudits.some((a) => a.action === 'IDEMPOTENCY_CONFLICT'));
+
+      // 6. Distance > 7 km -> 422 OUT_OF_RANGE, repeat identical request also returns 422 OUT_OF_RANGE
+      const farPayload = { ...baseCreatePayload, dispatchRequestId: overCapReqId, distanceKm: 8.5 };
+      const farRes1 = await signedPost('/api/integration/v1/deliveries', farPayload);
+      assert.equal(farRes1.status, 422);
+      assert.equal(farRes1.body.error.code, 'OUT_OF_RANGE');
+      const farRes2 = await signedPost('/api/integration/v1/deliveries', farPayload);
+      assert.equal(farRes2.status, 422);
+      assert.equal(farRes2.body.error.code, 'OUT_OF_RANGE');
+
+      // 7. Handover verifier gen 1 accepted, stale gen 1 rejected while preserving wrongCodeAttemptCount
+      await db
+        .update(deliveries)
+        .set({ wrongCodeAttemptCount: 2 })
+        .where(eq(deliveries.id, createdDeliveryId));
+      const verifierPayload = {
+        schemaVersion: 1 as const,
+        deliveryId: createdDeliveryId,
+        verifierGeneration: 1,
+        saltHex: crypto.randomBytes(16).toString('hex'),
+        verifierHex: crypto.randomBytes(32).toString('hex'),
+        expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+        algorithmLabel: 'DEMO_ONLY_PENDING_APPROVED_KDF' as const,
+      };
+      const verOk = await signedPost('/api/integration/v1/handover-verifiers', verifierPayload);
+      assert.equal(verOk.status, 200);
+      assert.equal(verOk.body.acceptedGeneration, 1);
+      assert.equal(verOk.body.wrongCodeAttemptCountPreserved, 2);
+
+      const verStale = await signedPost('/api/integration/v1/handover-verifiers', verifierPayload);
+      assert.equal(verStale.status, 409);
+      assert.equal(verStale.body.error.code, 'STALE_VERIFIER_GENERATION');
+      const [afterStale] = await db
+        .select()
+        .from(deliveries)
+        .where(eq(deliveries.id, createdDeliveryId));
+      assert.equal(afterStale.wrongCodeAttemptCount, 2);
+
+      // 8. Signed read excludes buyer PII dump and verifier digest
+      const readRes = await signedGet(`/api/integration/v1/deliveries/${createdDeliveryId}`);
+      assert.equal(readRes.status, 200);
+      assert.equal(readRes.body.deliveryId, createdDeliveryId);
+      assert.equal(readRes.body.wrongCodeAttemptCount, 2);
+      const readSerialized = JSON.stringify(readRes.body);
+      assert.equal(readSerialized.includes('9876543210'), false);
+      assert.equal(readSerialized.includes('42 Secret Buyer Lane'), false);
+      assert.equal(readSerialized.includes(verifierPayload.verifierHex), false);
+
+      // 9. Cancel QUEUED delivery -> immediate CANCELLED + repeat cancel idempotent (no 23505)
+      const cancelPayload = {
+        schemaVersion: 1 as const,
+        dispatchRequestId: dispatchReqId,
+        reason: 'Buyer cancelled before dispatch',
+      };
+      const cancel1 = await signedPost('/api/integration/v1/deliveries/cancel', cancelPayload);
+      assert.equal(cancel1.status, 200);
+      assert.equal(cancel1.body.state, 'CANCELLED');
+      assert.equal(cancel1.body.outcome, 'CANCELLED');
+
+      const cancel2 = await signedPost('/api/integration/v1/deliveries/cancel', cancelPayload);
+      assert.equal(cancel2.status, 200);
+      assert.equal(cancel2.body.state, 'CANCELLED');
+      assert.equal(cancel2.body.outcome, 'CANCELLED');
+
+      const cancelOutbox = await db
+        .select()
+        .from(outboxEvents)
+        .where(eq(outboxEvents.deliveryId, createdDeliveryId));
+      assert.ok(cancelOutbox.some((e) => e.envelopeJson.event === 'DELIVERY_CANCELLED_V1'));
+
+      // 10. Signature pruner deletes expired replay key without touching active ones
+      const expiredKey = `${P}_expired:${'a'.repeat(64)}`;
+      createdReplayKeys.push(expiredKey);
+      await db.insert(seenSignatures).values({
+        replayKey: expiredKey,
+        recordedAt: new Date(Date.now() - 10 * 60_000),
+      });
+      const pruned = await pgPruneExpiredSignatures();
+      assert.ok(pruned >= 1);
+      const [stillThere] = await db
+        .select()
+        .from(seenSignatures)
+        .where(eq(seenSignatures.replayKey, expiredKey));
+      assert.equal(stillThere, undefined);
     } finally {
       await srv.close();
     }

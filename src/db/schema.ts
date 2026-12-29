@@ -262,18 +262,22 @@ export const handoverVerifiers = pgTable(
   (table) => [uniqueIndex('uniq_verifier_delivery_gen').on(table.deliveryId, table.generation)]
 );
 
-export const trackingSamples = pgTable('tracking_samples', {
-  id: text('id').primaryKey(),
-  deliveryId: text('delivery_id')
-    .notNull()
-    .references(() => deliveries.id, { onDelete: 'cascade' }),
-  driverId: text('driver_id')
-    .notNull()
-    .references(() => drivers.id),
-  locationJson: jsonb('location_json').$type<GeoPoint>().notNull(),
-  recordedAt: timestamp('recorded_at', { withTimezone: true }).notNull(),
-  source: text('source').notNull(),
-});
+export const trackingSamples = pgTable(
+  'tracking_samples',
+  {
+    id: text('id').primaryKey(),
+    deliveryId: text('delivery_id')
+      .notNull()
+      .references(() => deliveries.id, { onDelete: 'cascade' }),
+    driverId: text('driver_id')
+      .notNull()
+      .references(() => drivers.id),
+    locationJson: jsonb('location_json').$type<GeoPoint>().notNull(),
+    recordedAt: timestamp('recorded_at', { withTimezone: true }).notNull(),
+    source: text('source').notNull(),
+  },
+  (table) => [index('idx_tracking_delivery_recorded').on(table.deliveryId, table.recordedAt.desc())]
+);
 
 export const commandInbox = pgTable(
   'command_inbox',

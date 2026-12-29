@@ -1,0 +1,1 @@
+CREATE INDEX "idx_tracking_delivery_recorded" ON "tracking_samples" USING btree ("delivery_id","recorded_at" DESC NULLS LAST);

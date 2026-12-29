@@ -114,6 +114,13 @@ import {
   pgUpdateTrackingLocation,
   pgVerifyHandover,
 } from '../src/db/pgOperationalRepository.ts';
+import {
+  pgExecuteCancelCommand,
+  pgExecuteCreateCommand,
+  pgExecuteReadCommand,
+  pgExecuteSetHandoverVerifierCommand,
+  pgVerifyAndRecordSignature,
+} from '../src/db/pgIntegrationRepository.ts';
 import { getLatestWorkerHealth, runPgWorkerCycle } from '../src/db/pgWorker.ts';
 import { adminAuth } from '../src/lib/firebase-admin.ts';
 import { inspectFirebaseConfig } from '../src/lib/firebase-config-check.ts';
@@ -292,6 +299,15 @@ export function createApiRouter(storeOrOptions?: LocalDurableStore | ApiRouterOp
   const requireSignedService = async (req: RequestWithContext, _res: Response, next: NextFunction) => {
     try {
       const rawBody = req.rawBody ?? '';
+      if (usePg) {
+        await pgVerifyAndRecordSignature({
+          timestampHeader: req.header('X-Timestamp'),
+          signatureHeader: req.header('X-Signature'),
+          rawBody,
+        });
+        next();
+        return;
+      }
       await runTx((s) => {
         const db = s.read();
         const check = verifySignedRequest({
@@ -593,7 +609,9 @@ export function createApiRouter(storeOrOptions?: LocalDurableStore | ApiRouterOp
 
   router.post('/integration/v1/deliveries', requireSignedService, async (req: RequestWithContext, res, next) => {
     try {
-      const result = await runTx((s) => executeCreateCommand(s, req.body, 'VALID', req.rawBody ?? ''));
+      const result = usePg
+        ? await pgExecuteCreateCommand(req.body, 'VALID', req.rawBody ?? '')
+        : await runTx((s) => executeCreateCommand(s, req.body, 'VALID', req.rawBody ?? ''));
       res.status(result.idempotentReplay ? 200 : 202).json(result);
     } catch (err) {
       next(err);
@@ -602,7 +620,9 @@ export function createApiRouter(storeOrOptions?: LocalDurableStore | ApiRouterOp
 
   router.post('/integration/v1/deliveries/cancel', requireSignedService, async (req: RequestWithContext, res, next) => {
     try {
-      const result = await runTx((s) => executeCancelCommand(s, req.body, 'VALID', req.rawBody ?? ''));
+      const result = usePg
+        ? await pgExecuteCancelCommand(req.body, 'VALID', req.rawBody ?? '')
+        : await runTx((s) => executeCancelCommand(s, req.body, 'VALID', req.rawBody ?? ''));
       res.status(200).json(result);
     } catch (err) {
       next(err);
@@ -611,7 +631,9 @@ export function createApiRouter(storeOrOptions?: LocalDurableStore | ApiRouterOp
 
   router.post('/integration/v1/handover-verifiers', requireSignedService, async (req: RequestWithContext, res, next) => {
     try {
-      const result = await runTx((s) => executeSetHandoverVerifierCommand(s, req.body, 'VALID', req.rawBody ?? ''));
+      const result = usePg
+        ? await pgExecuteSetHandoverVerifierCommand(req.body, 'VALID', req.rawBody ?? '')
+        : await runTx((s) => executeSetHandoverVerifierCommand(s, req.body, 'VALID', req.rawBody ?? ''));
       res.status(200).json(result);
     } catch (err) {
       next(err);
@@ -620,7 +642,8 @@ export function createApiRouter(storeOrOptions?: LocalDurableStore | ApiRouterOp
 
   router.get('/integration/v1/deliveries/:ref', requireSignedService, async (req, res, next) => {
     try {
-      const result = await runRead((s) => executeReadCommand(s, String(req.params.ref)));
+      const ref = String(req.params.ref);
+      const result = usePg ? await pgExecuteReadCommand(ref) : await runRead((s) => executeReadCommand(s, ref));
       res.json(result);
     } catch (err) {
       next(err);

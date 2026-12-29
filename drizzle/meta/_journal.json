@@ -8,6 +8,13 @@
       "when": 1798470911754,
       "tag": "0000_initial_postgres_cutover",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1798551472587,
+      "tag": "0001_tracking_samples_idx",
+      "breakpoints": true
     }
   ]
 }
