@@ -44,3 +44,5 @@
 
 - **Remaining global-lock paths:** Only low-frequency admin/configuration CRUD (`/api/workspace`, `/api/control-centre/summary`, `/api/settings*`, `/api/backups*`, `/api/admin/users*`, `/api/regions*`, `/api/zones*`, `/api/partners*`, `/api/drivers*`, `/api/quarantine*`, `/api/demo/*`) uses `withPgTransaction` / `runPgRead`.
 - **Scheduled replay cleanup evidence:** `worker.ts` schedules `runPgWorkerCycle()` on startup and every `WORKER_INTERVAL_MS` (default `15s`); `pgWorker.ts` delegates directly to `pgPruneExpiredSignatures(nowMs)` with isolated error handling and `worker_heartbeats` visibility.
+- **Prototype cancellation note:** Immediate cancellation for `QUEUED`/`ASSIGNING` deliveries in the current prototype is **not** an approved Saa9vi commercial cancellation policy; acknowledgement-first cancellation remains pending ADR-017 amendment.
+- **Planned future documents (do not create prematurely):** `docs/api/CONTRACT-v1.md` (after external contract freeze), `docs/operations-runbook.md` (alerts, incidents, replay/reconciliation), and `docs/disaster-recovery.md` (RPO/RTO, recovery drills).

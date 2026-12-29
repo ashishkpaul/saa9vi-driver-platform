@@ -21,3 +21,6 @@ Saa9vi separates local delivery operations from e-commerce order management and 
    - `DELIVERY_RETURNED_V1` remains evidence-only until Saa9vi ADR-011 defines the commercial return workflow.
    - Privacy masking (15 min) and purge (30 days) remain proposed pending Legal approval.
    - Fees, commissions, rider payouts, and settlements are out of scope (ADR-018).
+
+## Acceptance Governance
+When formally accepted, record the approving owner, acceptance date, accepted commit SHA, and any superseding ADR. Acceptance of `ADR-001` alone does **not** authorize live Saa9vi Shipping integration; `docs/api/CONTRACT-v1.md` freeze and all external production cutover gates remain separate requirements.

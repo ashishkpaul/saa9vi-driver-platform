@@ -30,7 +30,7 @@
 ### Key Comparison (Concurrency 20)
 - `targeted_pg_operational_tracking` (real `pgUpdateTrackingLocation` transaction: `BEGIN`, `SELECT ... FOR SHARE`, latest-sample check, `INSERT`, `COMMIT`) achieved **45.7× higher throughput** (`38.86` vs `0.85` ops/s) and **45.7× lower p95 latency** (`512.42 ms` vs `23,441.84 ms`) than the legacy global advisory-lock snapshot design.
 - Linear scaling up to `SQL_POOL_MAX=10` (`4.19 → 19.72 → 39.19 ops/s`), followed by bounded queueing at concurrency 20 (`p50: 469.59 ms`) — proving zero cross-delivery lock contention.
-- Single-RTT `targeted_row_update` baseline (`173.49 ops/s`, `p95: 120.57 ms`) shows remaining latency in `targeted_pg_operational_tracking` is purely the 5 sequential round-trips across the ~48 ms cross-region link (`5 × 47 ms ≈ 235 ms`), not lock waiting.
+- `targeted_row_update` is a simple 1-RTT baseline `UPDATE` — **not** a feature-equivalent delivery operation. Its throughput (`173.49 ops/s`, `p95: 120.57 ms`) provides a lower-bound reference; the measured latency of `targeted_pg_operational_tracking` is consistent with its 5 sequential database round trips over the ~48 ms cross-region link, and further profiling in the staging Cloud Run/VPC topology is required to quantify other contributors (query execution, lock waits, pool queueing, serialization, and database contention).
 
 ---
 

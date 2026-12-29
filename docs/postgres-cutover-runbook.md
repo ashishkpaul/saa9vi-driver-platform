@@ -35,27 +35,37 @@
 
 ## 2. Controlled Versioned Schema Migrations
 
-Generated Drizzle SQL migrations live under `drizzle/` (baseline: `drizzle/0000_initial_postgres_cutover.sql`, 24 tables), tracked in `drizzle.__drizzle_migrations` and serialized with `pg_advisory_lock(79030661)`.
+Generated Drizzle SQL migrations live under `drizzle/` (`0000_initial_postgres_cutover.sql`, `0001_tracking_samples_idx.sql`), tracked in `drizzle.__drizzle_migrations` and serialized with `pg_advisory_lock(79030661)`.
 
 ```bash
 # Check migration status & SHA-256 drift (read-only; works with runtime credentials)
 npm run db:migrate:status
 
-# One-time baseline for an existing schema pushed prior to Drizzle tracking (requires SQL_ADMIN_USER/PASSWORD)
+# Read-only parity verification of an existing untracked schema (tables, columns, indexes, SQL files, hashes)
+npx tsx scripts/migrate.ts --verify-baseline
+
+# One-time baseline for an existing schema ONLY after --verify-baseline succeeds (requires SQL_ADMIN_USER/PASSWORD)
 npm run db:migrate:baseline
 
-# Apply pending versioned migrations forward-only (requires SQL_ADMIN_USER/PASSWORD)
+# Verify tracked migration state after baselining or migrating
+npm run db:migrate:status
+
+# Apply pending versioned migrations forward-only (use this on fresh or incomplete databases; requires SQL_ADMIN_USER/PASSWORD)
 npm run db:migrate
 
 # Generate a new versioned migration after editing src/db/schema.ts
 npm run db:generate
 ```
 
+> **Important:** `--baseline` is **only** for an existing schema whose live tables, columns, indexes, and SQL hashes pass `--verify-baseline`. Never baseline a fresh or incomplete database — always run forward migrations (`npm run db:migrate`).
+
 Verify migration state via `GET /api/ready`:
 - `UP_TO_DATE` — all public tables exist and `drizzle.__drizzle_migrations` matches `drizzle/meta/_journal.json` SHA-256 hashes.
-- `UNTRACKED_EXISTING_SCHEMA` — tables exist (e.g., pushed via `drizzle-kit push`), but `drizzle.__drizzle_migrations` has not yet been baselined.
+- `UNTRACKED_EXISTING_SCHEMA` — tables exist, but `drizzle.__drizzle_migrations` has not yet been baselined.
 - `PENDING_MIGRATIONS` — journal contains unapplied SQL migrations.
-- `MISSING_TABLES` — one or more required public tables are missing (`503`).
+- `DRIFT_DETECTED` — applied hash mismatch or missing migration SQL file (`503`).
+- `UNKNOWN` — migration journal missing/corrupt or tracker query failed (`503` when tracker table exists).
+- Missing required public tables also return `503`.
 
 Additional pre-production checks:
 ```bash
@@ -92,17 +102,27 @@ The importer validates Zod schemas, duplicate keys, foreign-key references, and 
 5. `requireAuth` validates **every request** against PostgreSQL `auth_sessions` + `platform_users` (never process-local memory maps in PostgreSQL mode), enforcing revocation, max age, idle timeout, and live account status across all API instances.
 6. `POST /api/auth/signout` and admin actions (`revoke-sessions`, suspend, role change, backup restore) revoke durable PostgreSQL session rows immediately.
 
-## 5. Worker Concurrency & Recovery
+## 5. Worker Concurrency, Replay Cleanup & Operational Observability
 
-- `worker.ts` runs `runPgWorkerCycle()` using `SELECT ... FOR UPDATE SKIP LOCKED` to claim due `outbox_events` with `locked_at` / `locked_by` leases.
+- `worker.ts` runs `runPgWorkerCycle()` on startup and every `WORKER_INTERVAL_MS` (default `15000 ms`, minimum `2000 ms`), using `SELECT ... FOR UPDATE SKIP LOCKED` to claim due `outbox_events` with `locked_at` / `locked_by` leases.
+- Replay-signature cleanup calls `pgPruneExpiredSignatures(nowMs)` on every worker cycle (retention: `timestampSkewLimitSeconds + 60s` = `360s`). Cleanup runs in an isolated `try/catch`: failures log structured JSON, record `signatureCleanupStatus: 'ERROR'` and `signatureCleanupError`, and degrade `worker_heartbeats.lastStatus` to `ATTENTION_REQUIRED` without aborting outbox processing.
 - Stale leases (`> 60s`) are automatically recovered after worker crash/restart.
 - Bounded retries use exponential backoff and move exhausted events into `quarantined_events` (`OUTBOX_DLQ`).
 - Each cycle persists liveness and summary into `worker_heartbeats`, surfaced on `GET /api/ready` and `GET /api/control-centre/infrastructure`.
 
+### Required Operational Acceptance Before Production Approval
+These thresholds and runbooks must be finalized (in a future `docs/operations-runbook.md`) before production traffic:
+- Alert thresholds for `worker_heartbeats.lastStatus = ATTENTION_REQUIRED` and stale heartbeats.
+- Replay-signature cleanup failure alerting and manual recovery/backfill procedure.
+- Outbox backlog age/count and `quarantined_events` alert thresholds.
+- Database connection pool exhaustion monitoring, backpressure, and `SQL_POOL_MAX` sizing.
+- Operator procedures for safe event replay, retry, and reconciliation runs.
+- Evidence retention and deletion verification once S3/GCS object storage is enabled.
+
 ## 6. Rollback & Recovery Procedure
 
-1. **Application rollback**: Deploy previous container revision; database schema changes in `0000_initial_postgres_cutover.sql` are additive.
-2. **Database recovery**: Restore Cloud SQL automated backup / point-in-time recovery snapshot to a **new** database instance, verify table counts and `GET /api/ready`, then switch `SQL_HOST`/`SQL_DB_NAME` atomically.
+1. **Application rollback**: Deploy the previous container revision **only** if the current schema is backward-compatible with it. Do **not** assume future migrations are additive — every migration PR must explicitly declare rollback compatibility or include a tested forward-fix / restore procedure.
+2. **Database recovery capability vs. tested DR**: Cloud SQL provides automated backups and point-in-time recovery (PITR) to a **new** instance (verify table counts and `GET /api/ready` before switching `SQL_HOST`/`SQL_DB_NAME`). However, a formal **Driver Platform DR drill** (end-to-end RPO/RTO verification) has **not yet been completed** and remains pending before production cutover.
 3. **JSON rollback safety**: Original `.demo-data/*.json` files remain untouched by `db:import-json`.
 4. **Post-restore security**: All existing `auth_sessions` rows are revoked during snapshot restore so operators must re-authenticate cleanly.
 
