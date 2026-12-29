@@ -9,12 +9,15 @@ import {
   outboxEvents,
   quarantinedEvents,
   reconciliationRuns,
-  seenSignatures,
   workerHeartbeats,
 } from './schema.ts';
 import type { ReconciliationIssue } from '../../shared/types.ts';
+import { STATE_TRANSITION_RULES } from '../../shared/stateMachine.ts';
 import { deliverEventToFakeSaa9viShipping } from '../../server/adapters/fakeSaa9viShipping.ts';
 import { sha256Hex } from '../../server/modules/signing/hmac.ts';
+import { pgPruneExpiredSignatures } from './pgIntegrationRepository.ts';
+
+export const SIGNATURE_RETENTION_SECONDS = STATE_TRANSITION_RULES.timestampSkewLimitSeconds + 60;
 
 export interface PgWorkerCycleSummary {
   workerId: string;
@@ -27,10 +30,11 @@ export interface PgWorkerCycleSummary {
   deliveriesTimedOut: number;
   reconciliationIssuesFound: number;
   prunedSignatures: number;
+  signatureCleanupStatus: 'OK' | 'ERROR';
+  signatureCleanupError: string | null;
 }
 
 const DEFAULT_LOCK_LEASE_MS = 60_000;
-const SIGNATURE_RETENTION_MS = 10 * 60_000;
 
 /**
  * Safely claims a batch of due outbox events using PostgreSQL `FOR UPDATE SKIP LOCKED`.
@@ -75,9 +79,15 @@ export async function claimPendingOutboxEvents(
  */
 export async function runPgWorkerCycle(
   workerId: string = `worker_${process.pid}`,
-  options?: { batchSize?: number; leaseMs?: number; simulateFailureEventIds?: Set<string> }
+  options?: {
+    batchSize?: number;
+    leaseMs?: number;
+    simulateFailureEventIds?: Set<string>;
+    pruneSignaturesFn?: (nowMs: number) => Promise<number>;
+    nowMs?: number;
+  }
 ): Promise<PgWorkerCycleSummary> {
-  const nowMs = Date.now();
+  const nowMs = options?.nowMs ?? Date.now();
   const now = new Date(nowMs);
   const nowIso = now.toISOString();
 
@@ -95,12 +105,27 @@ export async function runPgWorkerCycle(
     });
 
   try {
-    // 1. Prune expired replay signatures
-    const sigCutoff = new Date(nowMs - SIGNATURE_RETENTION_MS);
-    const prunedSigs = await db
-      .delete(seenSignatures)
-      .where(lte(seenSignatures.recordedAt, sigCutoff))
-      .returning({ key: seenSignatures.replayKey });
+    // 1. Scheduled replay-signature cleanup (isolated so failures never starve outbox processing)
+    let prunedSignatures = 0;
+    let signatureCleanupStatus: 'OK' | 'ERROR' = 'OK';
+    let signatureCleanupError: string | null = null;
+    try {
+      const pruneFn = options?.pruneSignaturesFn ?? pgPruneExpiredSignatures;
+      prunedSignatures = await pruneFn(nowMs);
+    } catch (cleanupErr) {
+      signatureCleanupStatus = 'ERROR';
+      signatureCleanupError = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          component: 'worker',
+          workerId,
+          task: 'signature_cleanup',
+          error: signatureCleanupError,
+          timestamp: new Date().toISOString(),
+        })
+      );
+    }
 
     // 2. Expire stale pending driver offers
     const expiredOffers = await db
@@ -386,17 +411,22 @@ export async function runPgWorkerCycle(
       offersExpired: expiredOffers.length,
       deliveriesTimedOut,
       reconciliationIssuesFound: issues.length,
-      prunedSignatures: prunedSigs.length,
+      prunedSignatures,
+      signatureCleanupStatus,
+      signatureCleanupError,
     };
+
+    const needsAttention =
+      signatureCleanupStatus === 'ERROR' || issues.some((i) => i.severity === 'CRITICAL');
 
     await db
       .update(workerHeartbeats)
       .set({
         lastHeartbeatAt: new Date(),
         lastCycleAt: now,
-        lastStatus: issues.some((i) => i.severity === 'CRITICAL') ? 'ATTENTION_REQUIRED' : 'HEALTHY',
+        lastStatus: needsAttention ? 'ATTENTION_REQUIRED' : 'HEALTHY',
         lastSummaryJson: summary as unknown as Record<string, unknown>,
-        lastError: null,
+        lastError: signatureCleanupError ? `signature_cleanup: ${signatureCleanupError}` : null,
       })
       .where(eq(workerHeartbeats.workerId, workerId));
 

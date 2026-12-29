@@ -32,17 +32,157 @@ export interface MigrationStatusReport {
   status: 'UP_TO_DATE' | 'PENDING_MIGRATIONS' | 'UNTRACKED_EXISTING_SCHEMA' | 'EMPTY_DB' | 'DRIFT_DETECTED';
 }
 
-export function readMigrationJournal(): MigrationJournalEntry[] {
-  if (!fs.existsSync(JOURNAL_PATH)) return [];
-  const raw = JSON.parse(fs.readFileSync(JOURNAL_PATH, 'utf8')) as {
+export interface ExpectedMigrationSchema {
+  journal: MigrationJournalEntry[];
+  missingSqlTags: string[];
+  tables: Record<string, string[]>;
+  indexes: Array<{ name: string; table: string; unique: boolean }>;
+}
+
+export interface SchemaParityReport {
+  ok: boolean;
+  checkedAt: string;
+  journalCount: number;
+  expectedTableCount: number;
+  expectedIndexCount: number;
+  missingSqlTags: string[];
+  driftedTags: string[];
+  missingTables: string[];
+  missingColumns: string[];
+  missingIndexes: string[];
+}
+
+export function readMigrationJournal(migrationsDir: string = MIGRATIONS_DIR): MigrationJournalEntry[] {
+  const journalPath = path.join(migrationsDir, 'meta', '_journal.json');
+  if (!fs.existsSync(journalPath)) return [];
+  const raw = JSON.parse(fs.readFileSync(journalPath, 'utf8')) as {
     entries?: Array<{ idx: number; version: string; when: number; tag: string }>;
   };
   return (raw.entries ?? []).map((entry) => {
-    const sqlPath = path.join(MIGRATIONS_DIR, `${entry.tag}.sql`);
+    const sqlPath = path.join(migrationsDir, `${entry.tag}.sql`);
     const content = fs.existsSync(sqlPath) ? fs.readFileSync(sqlPath, 'utf8') : '';
     const hash = crypto.createHash('sha256').update(content).digest('hex');
     return { ...entry, hash };
   });
+}
+
+export function parseExpectedSchemaFromMigrations(
+  migrationsDir: string = MIGRATIONS_DIR
+): ExpectedMigrationSchema {
+  const journal = readMigrationJournal(migrationsDir);
+  const missingSqlTags: string[] = [];
+  const tables: Record<string, string[]> = {};
+  const indexes: Array<{ name: string; table: string; unique: boolean }> = [];
+
+  for (const entry of journal) {
+    const sqlPath = path.join(migrationsDir, `${entry.tag}.sql`);
+    if (!fs.existsSync(sqlPath)) {
+      missingSqlTags.push(entry.tag);
+      continue;
+    }
+    const content = fs.readFileSync(sqlPath, 'utf8');
+    if (content.trim().length === 0) {
+      missingSqlTags.push(entry.tag);
+      continue;
+    }
+
+    const tableRegex = /CREATE TABLE\s+"([^"]+)"\s*\(([\s\S]*?)\);/g;
+    let tableMatch: RegExpExecArray | null;
+    while ((tableMatch = tableRegex.exec(content)) !== null) {
+      const tableName = tableMatch[1];
+      const body = tableMatch[2];
+      const cols = new Set<string>(tables[tableName] ?? []);
+      for (const rawLine of body.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        const colMatch = line.match(/^"([^"]+)"\s+/);
+        if (colMatch && !/^(CONSTRAINT|PRIMARY|UNIQUE|FOREIGN|CHECK)\b/i.test(line)) {
+          cols.add(colMatch[1]);
+        }
+      }
+      tables[tableName] = [...cols];
+    }
+
+    const indexRegex = /CREATE\s+(UNIQUE\s+)?INDEX\s+"([^"]+)"\s+ON\s+"([^"]+)"/gi;
+    let indexMatch: RegExpExecArray | null;
+    while ((indexMatch = indexRegex.exec(content)) !== null) {
+      indexes.push({
+        unique: Boolean(indexMatch[1]),
+        name: indexMatch[2],
+        table: indexMatch[3],
+      });
+    }
+  }
+
+  return { journal, missingSqlTags, tables, indexes };
+}
+
+export async function verifySchemaParityForBaseline(
+  pool: Pool,
+  migrationsDir: string = MIGRATIONS_DIR
+): Promise<SchemaParityReport> {
+  const expected = parseExpectedSchemaFromMigrations(migrationsDir);
+  const current = await inspectMigrationStatus(pool);
+
+  const colsRes = await pool.query<{ table_name: string; column_name: string }>(
+    "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public'"
+  );
+  const liveColsByTable = new Map<string, Set<string>>();
+  for (const row of colsRes.rows) {
+    let set = liveColsByTable.get(row.table_name);
+    if (!set) {
+      set = new Set<string>();
+      liveColsByTable.set(row.table_name, set);
+    }
+    set.add(row.column_name);
+  }
+
+  const idxRes = await pool.query<{ tablename: string; indexname: string }>(
+    "SELECT tablename, indexname FROM pg_indexes WHERE schemaname = 'public'"
+  );
+  const liveIndexKeys = new Set(idxRes.rows.map((r) => `${r.tablename}.${r.indexname}`));
+
+  const missingTables: string[] = [];
+  const missingColumns: string[] = [];
+  for (const [tableName, cols] of Object.entries(expected.tables)) {
+    const liveCols = liveColsByTable.get(tableName);
+    if (!liveCols) {
+      missingTables.push(tableName);
+      continue;
+    }
+    for (const col of cols) {
+      if (!liveCols.has(col)) {
+        missingColumns.push(`${tableName}.${col}`);
+      }
+    }
+  }
+
+  const missingIndexes: string[] = [];
+  for (const idx of expected.indexes) {
+    if (!liveIndexKeys.has(`${idx.table}.${idx.name}`)) {
+      missingIndexes.push(`${idx.table}.${idx.name}`);
+    }
+  }
+
+  const ok =
+    expected.journal.length > 0 &&
+    expected.missingSqlTags.length === 0 &&
+    current.driftedTags.length === 0 &&
+    missingTables.length === 0 &&
+    missingColumns.length === 0 &&
+    missingIndexes.length === 0;
+
+  return {
+    ok,
+    checkedAt: new Date().toISOString(),
+    journalCount: expected.journal.length,
+    expectedTableCount: Object.keys(expected.tables).length,
+    expectedIndexCount: expected.indexes.length,
+    missingSqlTags: expected.missingSqlTags,
+    driftedTags: current.driftedTags,
+    missingTables,
+    missingColumns,
+    missingIndexes,
+  };
 }
 
 function buildPool(useRuntimeEnv: boolean): Pool {
@@ -149,10 +289,11 @@ async function runCli() {
   const args = process.argv.slice(2);
   const apply = args.includes('--apply');
   const baseline = args.includes('--baseline');
+  const verifyBaselineOnly = args.includes('--verify-baseline');
   const useRuntimeEnv = args.includes('--use-runtime-env');
-  const statusOnly = !apply && !baseline;
+  const statusOnly = !apply && !baseline && !verifyBaselineOnly;
 
-  const pool = buildPool(useRuntimeEnv || statusOnly);
+  const pool = buildPool(useRuntimeEnv || statusOnly || verifyBaselineOnly);
   const client = await pool.connect();
 
   try {
@@ -163,13 +304,26 @@ async function runCli() {
       return;
     }
 
+    if (verifyBaselineOnly) {
+      const parity = await verifySchemaParityForBaseline(pool);
+      console.log(JSON.stringify({ action: 'verify-baseline', parity }, null, 2));
+      if (!parity.ok) process.exitCode = 1;
+      return;
+    }
+
     await client.query(`SELECT pg_advisory_lock(${MIGRATION_ADVISORY_LOCK_ID.toString()})`);
     try {
       if (baseline) {
-        const current = await inspectMigrationStatus(pool);
-        if (current.missingTables.length > 0) {
+        const parity = await verifySchemaParityForBaseline(pool);
+        if (!parity.ok) {
           throw new Error(
-            `Cannot baseline: database is missing required tables (${current.missingTables.join(', ')}). Run --apply on a fresh or incomplete DB instead.`
+            `Cannot baseline — schema parity verification failed: ${JSON.stringify({
+              missingSqlTags: parity.missingSqlTags,
+              driftedTags: parity.driftedTags,
+              missingTables: parity.missingTables,
+              missingColumns: parity.missingColumns,
+              missingIndexes: parity.missingIndexes,
+            })}. Fresh or incomplete databases must run forward migrations (--apply).`
           );
         }
         const journal = readMigrationJournal();

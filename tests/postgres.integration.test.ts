@@ -14,6 +14,7 @@ import {
   closePool,
   db,
   evaluateMigrationStatusFromFs,
+  getPool,
   isPostgresConfigured,
 } from '../src/db/index.ts';
 import {
@@ -39,12 +40,15 @@ import {
 } from '../src/db/schema.ts';
 import { hashSessionToken, revokeAllDurableSessionsForUser } from '../src/db/authRepository.ts';
 import { withPgTransaction } from '../src/db/pgRepository.ts';
-import { pgPruneExpiredSignatures } from '../src/db/pgIntegrationRepository.ts';
 import { claimPendingOutboxEvents, runPgWorkerCycle } from '../src/db/pgWorker.ts';
 import { computeDemoVerifierDigest } from '../server/modules/handover/verifier.ts';
 import { signPayloadHmacSha256 } from '../server/modules/signing/hmac.ts';
 import { runJsonImportToPostgres, validateSnapshotForImport } from '../scripts/import-json-to-pg.ts';
-import { readMigrationJournal } from '../scripts/migrate.ts';
+import {
+  parseExpectedSchemaFromMigrations,
+  readMigrationJournal,
+  verifySchemaParityForBaseline,
+} from '../scripts/migrate.ts';
 import { inspectFirebaseConfig } from '../src/lib/firebase-config-check.ts';
 import { createSeedDatabase } from '../server/store/seed.ts';
 
@@ -64,6 +68,28 @@ describe('Versioned migration journal & Firebase non-secret config checks', () =
     assert.match(entries[0].hash, /^[0-9a-f]{64}$/);
     assert.equal(entries[1].tag, '0001_tracking_samples_idx');
     assert.match(entries[1].hash, /^[0-9a-f]{64}$/);
+
+    // Schema parser captures all 24 tables and 8 non-PK indexes from migrations
+    const expected = parseExpectedSchemaFromMigrations();
+    assert.equal(expected.missingSqlTags.length, 0);
+    assert.equal(Object.keys(expected.tables).length, 24);
+    assert.equal(expected.indexes.length, 8);
+    assert.ok(expected.indexes.some((i) => i.name === 'idx_tracking_delivery_recorded' && i.table === 'tracking_samples'));
+
+    // Fail closed when a referenced migration SQL file is missing
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'saa9vi-base-'));
+    try {
+      fs.mkdirSync(path.join(tmpDir, 'meta'), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmpDir, 'meta', '_journal.json'),
+        JSON.stringify({ entries: [{ idx: 0, version: '7', when: 1, tag: '0000_missing_baseline' }] }),
+        'utf8'
+      );
+      const broken = parseExpectedSchemaFromMigrations(tmpDir);
+      assert.deepEqual(broken.missingSqlTags, ['0000_missing_baseline']);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it('Fail-closed migration evaluator rejects missing journal, corrupt journal, missing SQL, and hash drift', async () => {
@@ -1209,20 +1235,56 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
         .where(eq(outboxEvents.deliveryId, createdDeliveryId));
       assert.ok(cancelOutbox.some((e) => e.envelopeJson.event === 'DELIVERY_CANCELLED_V1'));
 
-      // 10. Signature pruner deletes expired replay key without touching active ones
+      // 10. Scheduled worker replay-signature cleanup deletes expired keys, preserves valid keys,
+      //     and isolates cleanup errors without aborting the worker cycle
       const expiredKey = `${P}_expired:${'a'.repeat(64)}`;
-      createdReplayKeys.push(expiredKey);
-      await db.insert(seenSignatures).values({
-        replayKey: expiredKey,
-        recordedAt: new Date(Date.now() - 10 * 60_000),
-      });
-      const pruned = await pgPruneExpiredSignatures();
-      assert.ok(pruned >= 1);
-      const [stillThere] = await db
+      const freshKey = `${P}_fresh:${'b'.repeat(64)}`;
+      createdReplayKeys.push(expiredKey, freshKey);
+      await db.insert(seenSignatures).values([
+        { replayKey: expiredKey, recordedAt: new Date(Date.now() - 10 * 60_000) },
+        { replayKey: freshKey, recordedAt: new Date(Date.now() - 10_000) },
+      ]);
+
+      const workerSummary = await runPgWorkerCycle(ids.workerA);
+      assert.equal(workerSummary.signatureCleanupStatus, 'OK');
+      assert.equal(workerSummary.signatureCleanupError, null);
+      assert.ok(workerSummary.prunedSignatures >= 1);
+
+      const [expiredAfter] = await db
         .select()
         .from(seenSignatures)
         .where(eq(seenSignatures.replayKey, expiredKey));
-      assert.equal(stillThere, undefined);
+      assert.equal(expiredAfter, undefined);
+
+      const [freshAfter] = await db
+        .select()
+        .from(seenSignatures)
+        .where(eq(seenSignatures.replayKey, freshKey));
+      assert.ok(freshAfter, 'Valid replay key within skew window must NOT be pruned');
+
+      // Cleanup failure degrades worker status to ATTENTION_REQUIRED without aborting cycle
+      const degradedSummary = await runPgWorkerCycle(ids.workerA, {
+        pruneSignaturesFn: async () => {
+          throw new Error('simulated cleanup timeout');
+        },
+      });
+      assert.equal(degradedSummary.signatureCleanupStatus, 'ERROR');
+      assert.equal(degradedSummary.signatureCleanupError, 'simulated cleanup timeout');
+      const [hbAfterErr] = await db
+        .select()
+        .from(workerHeartbeats)
+        .where(eq(workerHeartbeats.workerId, ids.workerA));
+      assert.equal(hbAfterErr.lastStatus, 'ATTENTION_REQUIRED');
+      assert.match(String(hbAfterErr.lastError), /signature_cleanup: simulated cleanup timeout/);
+
+      // 11. Live schema satisfies full baseline parity check (tables, columns, indexes, hashes)
+      const parity = await verifySchemaParityForBaseline(getPool());
+      assert.equal(parity.ok, true, `Baseline parity failed: ${JSON.stringify(parity)}`);
+      assert.equal(parity.missingSqlTags.length, 0);
+      assert.equal(parity.driftedTags.length, 0);
+      assert.equal(parity.missingTables.length, 0);
+      assert.equal(parity.missingColumns.length, 0);
+      assert.equal(parity.missingIndexes.length, 0);
     } finally {
       await srv.close();
     }

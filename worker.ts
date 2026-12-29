@@ -1,6 +1,6 @@
 import { defaultStore } from './server/store/db.ts';
 import { runWorkerCycle } from './server/modules/worker/processor.ts';
-import { runPgWorkerCycle } from './src/db/pgWorker.ts';
+import { runPgWorkerCycle, SIGNATURE_RETENTION_SECONDS } from './src/db/pgWorker.ts';
 import { closePool, getAppMode, isPostgresConfigured, validateRuntimeSqlEnv } from './src/db/index.ts';
 
 /**
@@ -87,6 +87,8 @@ log('info', 'Starting background worker', {
   appMode,
   persistenceMode: usePostgres ? 'postgres' : 'local-store',
   intervalMs: INTERVAL_MS,
+  signatureCleanupSchedule: usePostgres ? 'every_worker_cycle' : 'in_memory_manual',
+  signatureRetentionSeconds: SIGNATURE_RETENTION_SECONDS,
 });
 
 void tick();

@@ -6,7 +6,7 @@
 **Dataset:** 100 synthetic `deliveries` rows (all `tracking_samples` and synthetic rows cleaned up in `finally`; zero failures across all runs)  
 **Network topology caveat:** Measured from the AI Studio workspace container to Cloud SQL (`asia-southeast1`). Observed single-query RTT is **~48 ms** (`minMs: 46.61 ms`). In-region Cloud Run ↔ Cloud SQL private VPC/Unix-socket RTT is typically ~1–3 ms.
 
-> **Status:** Live delivery, offer, pickup, out-for-delivery, failed-attempt, handover verification, return-evidence, cancel-decision, admin override, evidence, tracking, presence, and `requireAuth` security-settings paths now use targeted row-level PostgreSQL transactions (`src/db/pgOperationalRepository.ts`) with **zero** global `pg_advisory_xact_lock` and **zero** full-table snapshot loading. **Production cutover is still NOT approved** pending admin migration baselining, manual Firebase verification, staging VPC benchmarks at 10k+ rows, and remaining governance gates.
+> **Status:** Live delivery, offer, pickup, out-for-delivery, failed-attempt, handover verification, return-evidence, cancel-decision, admin override, evidence, tracking, presence, `requireAuth` security-settings paths (`src/db/pgOperationalRepository.ts`), and all signed integration ingress endpoints (`/api/integration/v1/*` + atomic `seen_signatures` replay protection in `src/db/pgIntegrationRepository.ts`) now use targeted row-level PostgreSQL transactions with **zero** global `pg_advisory_xact_lock` and **zero** full-table snapshot loading. **Production cutover is still NOT approved** pending admin migration baselining, manual Firebase verification, staging VPC benchmarks at 10k+ rows (`p95 < 250 ms`), Shipping contract freeze, and remaining governance gates.
 
 ---
 
@@ -65,10 +65,19 @@
 - `POST /api/deliveries/:deliveryId/evidence` → `pgSubmitEvidenceMetadata()`
 - `POST /api/deliveries/:deliveryId/tracking` → `pgUpdateTrackingLocation()` (`FOR SHARE` + indexed latest sample check)
 
-### Still using `withPgTransaction` (lower-frequency paths)
-- Signed integration ingress endpoints (`/api/integration/v1/*`, replay check `seen_signatures`) — convert next before live Saa9vi Shipping traffic is enabled.
-- Admin CRUD (users, regions, zones, partners, settings, backups) — low-frequency; backup restore may intentionally retain global lock semantics.
-- Note: consider adding an index `(delivery_id, recorded_at DESC)` on `tracking_samples` via a future versioned Drizzle migration before testing at 50k+ tracking samples.
+### Refactored to targeted row-level SQL (`src/db/pgIntegrationRepository.ts`)
+- `requireSignedService` → `pgVerifyAndRecordSignature()` (atomic `INSERT ... ON CONFLICT DO NOTHING` on `seen_signatures` with integer-normalized timestamp replay keys)
+- `POST /api/integration/v1/deliveries` → `pgExecuteCreateCommand()`
+- `POST /api/integration/v1/deliveries/cancel` → `pgExecuteCancelCommand()`
+- `POST /api/integration/v1/handover-verifiers` → `pgExecuteSetHandoverVerifierCommand()`
+- `GET /api/integration/v1/deliveries/:ref` → `pgExecuteReadCommand()`
+- Scheduled worker cleanup → `pgPruneExpiredSignatures()` invoked on every `worker.ts` cycle (`WORKER_INTERVAL_MS`, default 15 s) with isolated error handling
+
+### Applied schema indexing
+- `idx_tracking_delivery_recorded ON public.tracking_samples USING btree (delivery_id, recorded_at DESC NULLS LAST)` — added via `drizzle/0001_tracking_samples_idx.sql`, applied to Cloud SQL via `cloudsql.UpdateSchema`, and verified in `pg_indexes`.
+
+### Still using `withPgTransaction` / `runPgRead` (low-frequency admin & configuration paths)
+- `/api/workspace`, `/api/control-centre/summary`, `/api/settings*`, `/api/backups*`, `/api/admin/users*`, `/api/regions*`, `/api/zones*`, `/api/partners*`, `/api/drivers*`, `/api/quarantine*`, and demo-only `/api/demo/*` (backup restore may intentionally retain global lock semantics).
 
 ## 4. Required Staging Validation Before Production Go-Live
 1. Re-run `npm run bench:pg-lock -- --rows=500` (and extend with realistic 10,000+ deliveries / 50,000+ tracking samples) from the **actual Cloud Run staging service** in `asia-southeast1` over private VPC / Unix socket.

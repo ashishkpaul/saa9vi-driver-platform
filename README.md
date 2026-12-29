@@ -8,8 +8,8 @@ Independent local-delivery operations platform built as a **modular monolith** w
 
 - **UI:** React 19, TypeScript, Vite, Tailwind CSS v4, `lucide-react`.
 - **API & Worker:** Express 4 + TypeScript (`tsx`) running modular domain services under `server/modules/*`.
-- **Durable Persistence:** **Cloud SQL PostgreSQL** (`pg` + **Drizzle ORM**) with 24 normalized tables, versioned migration (`drizzle/0000_initial_postgres_cutover.sql`), transaction-scoped advisory locking, and `FOR UPDATE SKIP LOCKED` worker outbox claiming.
-- **Authentication & Sessions:** Firebase Authentication (Google sign-in verified via Firebase Admin SDK with revocation checks) separated from PostgreSQL authorization (`platform_users`) and durable SHA-256 hashed sessions (`auth_sessions`). Uninvited Google users are registered as `PENDING_APPROVAL` (`active: false`) with zero privileges.
+- **Durable Persistence:** **Cloud SQL PostgreSQL** (`pg` + **Drizzle ORM**) with 24 normalized tables and two versioned migrations (`drizzle/0000_initial_postgres_cutover.sql`, `drizzle/0001_tracking_samples_idx.sql`). High-frequency operational paths (`src/db/pgOperationalRepository.ts`) and signed integration ingress (`src/db/pgIntegrationRepository.ts`) use targeted row-level transactions (`FOR UPDATE` / `FOR SHARE`) with atomic `seen_signatures` replay protection (`ON CONFLICT DO NOTHING`) and zero global advisory locks. The background worker (`worker.ts` / `src/db/pgWorker.ts`) uses `FOR UPDATE SKIP LOCKED` for outbox claiming and executes scheduled replay-signature pruning (`pgPruneExpiredSignatures()`) on every cycle (default 15 s) with isolated failure reporting. Legacy global advisory locking (`withPgTransaction` / `runPgRead`) remains only on low-frequency admin/configuration CRUD and backup/restore paths.
+- **Authentication & Sessions:** Firebase Authentication (Google sign-in verified via Firebase Admin SDK with revocation checks and explicit `projectId` match) separated from PostgreSQL authorization (`platform_users`) and durable SHA-256 hashed sessions (`auth_sessions`). Uninvited Google users are registered as `PENDING_APPROVAL` (`active: false`) with zero privileges.
 - **Ephemeral Presence & Evidence Blobs:** Presence uses an in-memory map (future Redis boundary; never a durable ledger). Evidence stores metadata + SHA-256 hashes (future S3 boundary).
 - **Isolated Unit-Test Mode:** Passing an explicit `LocalDurableStore` instance in tests keeps fast isolated unit tests working without live credentials.
 
@@ -21,10 +21,11 @@ npm run dev                                                # Starts Express API 
 npm run worker                                             # Starts standalone background worker (PostgreSQL or local demo)
 npm run db:generate                                        # Generates versioned Drizzle SQL migrations in drizzle/
 npm run db:migrate:status                                  # Checks drizzle.__drizzle_migrations & SHA-256 drift
-npm run db:migrate:baseline                                # Baselines existing untracked schema (admin role)
+npx tsx scripts/migrate.ts --verify-baseline               # Read-only parity check (tables, columns, indexes, hashes)
+npm run db:migrate:baseline                                # Verifies schema parity, then baselines untracked schema (admin role)
 npm run db:migrate                                         # Applies pending migrations forward-only (admin role)
 npm run auth:verify-firebase                               # Verifies Firebase config, Google certs & Admin SDK
-npm run bench:pg-lock                                      # Benchmarks global advisory lock vs row-level UPDATE
+npm run bench:pg-lock                                      # Benchmarks legacy global lock vs targeted tracking vs row-level UPDATE
 npm run db:import-json -- --file=<path>                    # Dry-run JSON validation & collision check (no writes)
 npm run db:import-json -- --file=<path> --apply            # Transactional non-overwriting import with audit log
 npm test                                                   # Runs unit + PostgreSQL integration tests
@@ -35,12 +36,13 @@ npm run build                                              # Builds production f
 ## Health & Readiness
 
 - `GET /api/health` — liveness, runtime mode (`POSTGRES` / `LOCAL_STORE`), demo flag, correlation ID.
-- `GET /api/ready` — live PostgreSQL ping, latency, versioned migration state (`UP_TO_DATE`, `UNTRACKED_EXISTING_SCHEMA`, `PENDING_MIGRATIONS`, `MISSING_TABLES`), pool counters, non-secret `firebaseConfig` check, and durable `worker_heartbeats` status (returns `503` if PostgreSQL is unreachable or missing tables).
+- `GET /api/ready` — live PostgreSQL ping, latency, fail-closed versioned migration state (`UP_TO_DATE`, `UNTRACKED_EXISTING_SCHEMA`, `PENDING_MIGRATIONS`, `DRIFT_DETECTED`, `UNKNOWN`), pool counters, non-secret `firebaseConfig` check, and durable `worker_heartbeats` status (returns `503` if PostgreSQL is unreachable, missing tables, `DRIFT_DETECTED`, or tracked `UNKNOWN`).
 
 ## Documentation
 
+- `docs/production-readiness-gates.md` — current production cutover gate closure status (**NOT APPROVED**; live integration **DISABLED**).
 - `docs/postgres-cutover-runbook.md` — environment variable reference, controlled migrations, JSON import, auth/session lifecycle, worker recovery, rollback, and remaining blockers.
-- `docs/postgres-performance-report.md` — live Cloud SQL concurrency benchmark results for the global advisory-lock design.
+- `docs/postgres-performance-report.md` — live Cloud SQL benchmark comparing legacy global advisory locking against targeted row-level operational transactions.
 - `docs/settings-governance.md` — per-setting enforcement status.
 - `docs/adr/ADR-001-boundary.md` — facts-only boundary ADR (`Proposed`).
-- `docs/api/CONTRACT-PENDING.md` — pending Saa9vi Shipping contract details.
+- `docs/api/CONTRACT-PENDING.md` — pending Saa9vi Shipping contract details (HMAC key identifier, signature encoding, canonicalization, rotation, approved KDF).
