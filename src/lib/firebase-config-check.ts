@@ -6,12 +6,14 @@ const firebaseConfig = require('../../firebase-applet-config.json') as Record<st
 export interface FirebaseConfigVerification {
   configured: boolean;
   projectId: string | null;
+  adminProjectId: string | null;
   authDomain: string | null;
   hasApiKey: boolean;
   hasAppId: boolean;
   hasMessagingSenderId: boolean;
   hasStorageBucket: boolean;
   hasOAuthClientId: boolean;
+  hasAdminProjectId: boolean;
   authDomainMatchesProject: boolean;
   clientAdminProjectMatch: boolean;
   issues: string[];
@@ -19,6 +21,7 @@ export interface FirebaseConfigVerification {
 
 /**
  * Validates non-secret structural integrity of Firebase client + Admin SDK config.
+ * Requires an explicit adminProjectId and never falls back to client projectId.
  * Never returns API keys, client secrets, or tokens.
  */
 export function inspectFirebaseConfig(adminProjectId?: string | null): FirebaseConfigVerification {
@@ -40,8 +43,12 @@ export function inspectFirebaseConfig(adminProjectId?: string | null): FirebaseC
   const authDomainMatchesProject = Boolean(
     projectId && authDomain && (authDomain === `${projectId}.firebaseapp.com` || authDomain === `${projectId}.web.app`)
   );
-  const resolvedAdminProject = adminProjectId ?? projectId;
-  const clientAdminProjectMatch = Boolean(projectId && resolvedAdminProject === projectId);
+  const resolvedAdminProject =
+    typeof adminProjectId === 'string' && adminProjectId.trim() ? adminProjectId.trim() : null;
+  const hasAdminProjectId = Boolean(resolvedAdminProject);
+  const clientAdminProjectMatch = Boolean(
+    projectId && resolvedAdminProject && resolvedAdminProject === projectId
+  );
 
   const issues: string[] = [];
   if (!projectId) issues.push('Missing projectId');
@@ -50,17 +57,23 @@ export function inspectFirebaseConfig(adminProjectId?: string | null): FirebaseC
   if (!hasAppId) issues.push('Missing or malformed appId');
   if (!hasOAuthClientId) issues.push('Missing oAuthClientId for Google Sign-In');
   if (!authDomainMatchesProject) issues.push('authDomain does not match projectId');
-  if (!clientAdminProjectMatch) issues.push('Client and Admin SDK projectId mismatch');
+  if (!hasAdminProjectId) {
+    issues.push('Missing explicit Admin SDK projectId');
+  } else if (!clientAdminProjectMatch) {
+    issues.push('Client and Admin SDK projectId mismatch');
+  }
 
   return {
     configured: issues.length === 0,
     projectId,
+    adminProjectId: resolvedAdminProject,
     authDomain,
     hasApiKey,
     hasAppId,
     hasMessagingSenderId,
     hasStorageBucket,
     hasOAuthClientId,
+    hasAdminProjectId,
     authDomainMatchesProject,
     clientAdminProjectMatch,
     issues,

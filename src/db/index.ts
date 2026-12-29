@@ -109,6 +109,14 @@ export async function closePool(): Promise<void> {
 
 export const db = drizzle(createPool(), { schema });
 
+export type DatabaseMigrationStatus =
+  | 'UNKNOWN'
+  | 'UP_TO_DATE'
+  | 'PENDING_MIGRATIONS'
+  | 'UNTRACKED_EXISTING_SCHEMA'
+  | 'MISSING_TABLES'
+  | 'DRIFT_DETECTED';
+
 export interface DatabaseHealthResult {
   configured: boolean;
   connected: boolean;
@@ -122,11 +130,154 @@ export interface DatabaseHealthResult {
   appliedMigrationCount: number;
   pendingMigrationCount: number;
   pendingMigrationTags: string[];
-  migrationStatus: 'UNKNOWN' | 'UP_TO_DATE' | 'PENDING_MIGRATIONS' | 'UNTRACKED_EXISTING_SCHEMA' | 'MISSING_TABLES';
+  driftedMigrationTags: string[];
+  migrationStatus: DatabaseMigrationStatus;
+  migrationError?: string;
   poolTotal: number;
   poolIdle: number;
   poolWaiting: number;
   error?: string;
+}
+
+export interface MigrationJournalEvalResult {
+  migrationStatus: DatabaseMigrationStatus;
+  pendingMigrationTags: string[];
+  driftedMigrationTags: string[];
+  migrationError?: string;
+}
+
+/**
+ * Pure fail-closed evaluator for Drizzle migration journal vs applied hashes.
+ * Returns UP_TO_DATE ONLY when journal is readable, non-empty, every SQL file exists,
+ * every journal hash is applied, and no unknown hashes exist in the tracker table.
+ */
+export async function evaluateMigrationStatusFromFs(params: {
+  appliedHashes: Set<string>;
+  missingTables: string[];
+  migrationsDir?: string;
+}): Promise<MigrationJournalEvalResult> {
+  const { appliedHashes, missingTables } = params;
+  if (missingTables.length > 0) {
+    return {
+      migrationStatus: 'MISSING_TABLES',
+      pendingMigrationTags: [],
+      driftedMigrationTags: [],
+    };
+  }
+
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const crypto = await import('node:crypto');
+
+  const migrationsDir = params.migrationsDir ?? path.resolve(process.cwd(), 'drizzle');
+  const journalPath = path.join(migrationsDir, 'meta', '_journal.json');
+
+  if (!fs.existsSync(journalPath)) {
+    return {
+      migrationStatus: 'UNKNOWN',
+      pendingMigrationTags: [],
+      driftedMigrationTags: [],
+      migrationError: `Migration journal missing at ${journalPath}. Cannot verify schema version.`,
+    };
+  }
+
+  let parsed: { entries?: unknown };
+  try {
+    parsed = JSON.parse(fs.readFileSync(journalPath, 'utf8')) as { entries?: unknown };
+  } catch (err) {
+    return {
+      migrationStatus: 'UNKNOWN',
+      pendingMigrationTags: [],
+      driftedMigrationTags: [],
+      migrationError: `Failed to read/parse migration journal: ${err instanceof Error ? err.message : 'unknown error'}`,
+    };
+  }
+
+  if (!Array.isArray(parsed.entries) || parsed.entries.length === 0) {
+    return {
+      migrationStatus: 'UNKNOWN',
+      pendingMigrationTags: [],
+      driftedMigrationTags: [],
+      migrationError: 'Migration journal contains no valid entries.',
+    };
+  }
+
+  const pendingMigrationTags: string[] = [];
+  const driftedMigrationTags: string[] = [];
+  const journalHashes = new Set<string>();
+  const missingSqlTags: string[] = [];
+
+  for (const rawEntry of parsed.entries) {
+    const tag = (rawEntry as { tag?: unknown })?.tag;
+    if (typeof tag !== 'string' || !tag.trim()) {
+      return {
+        migrationStatus: 'UNKNOWN',
+        pendingMigrationTags: [],
+        driftedMigrationTags: [],
+        migrationError: 'Migration journal contains an entry without a valid tag.',
+      };
+    }
+
+    const sqlPath = path.join(migrationsDir, `${tag}.sql`);
+    if (!fs.existsSync(sqlPath)) {
+      missingSqlTags.push(tag);
+      driftedMigrationTags.push(`missing_sql:${tag}`);
+      continue;
+    }
+
+    let sqlContent: string;
+    try {
+      sqlContent = fs.readFileSync(sqlPath, 'utf8');
+    } catch {
+      missingSqlTags.push(tag);
+      driftedMigrationTags.push(`unreadable_sql:${tag}`);
+      continue;
+    }
+
+    const hash = crypto.createHash('sha256').update(sqlContent).digest('hex');
+    journalHashes.add(hash);
+    if (!appliedHashes.has(hash)) {
+      pendingMigrationTags.push(tag);
+    }
+  }
+
+  for (const appliedHash of appliedHashes) {
+    if (!journalHashes.has(appliedHash)) {
+      driftedMigrationTags.push(`unknown_hash:${appliedHash.slice(0, 12)}`);
+    }
+  }
+
+  if (missingSqlTags.length > 0) {
+    return {
+      migrationStatus: 'DRIFT_DETECTED',
+      pendingMigrationTags,
+      driftedMigrationTags,
+      migrationError: `Missing or unreadable migration SQL file(s): ${missingSqlTags.join(', ')}.`,
+    };
+  }
+
+  if (driftedMigrationTags.length > 0) {
+    return {
+      migrationStatus: 'DRIFT_DETECTED',
+      pendingMigrationTags,
+      driftedMigrationTags,
+      migrationError: `Applied migration hashes do not match journal (${driftedMigrationTags.join(', ')}).`,
+    };
+  }
+
+  if (pendingMigrationTags.length > 0) {
+    return {
+      migrationStatus: 'PENDING_MIGRATIONS',
+      pendingMigrationTags,
+      driftedMigrationTags: [],
+    };
+  }
+
+  return {
+    migrationStatus: 'UP_TO_DATE',
+    pendingMigrationTags: [],
+    driftedMigrationTags: [],
+  };
 }
 
 export const REQUIRED_PUBLIC_TABLES = [
@@ -172,6 +323,7 @@ export async function checkDatabaseHealth(): Promise<DatabaseHealthResult> {
       appliedMigrationCount: 0,
       pendingMigrationCount: 0,
       pendingMigrationTags: [],
+      driftedMigrationTags: [],
       migrationStatus: 'UNKNOWN',
       poolTotal: 0,
       poolIdle: 0,
@@ -202,44 +354,31 @@ export async function checkDatabaseHealth(): Promise<DatabaseHealthResult> {
     const trackerTablePresent = Boolean(trackerRes.rows[0]?.exists);
     let appliedMigrationCount = 0;
     let pendingMigrationTags: string[] = [];
-    let migrationStatus: DatabaseHealthResult['migrationStatus'] =
+    let driftedMigrationTags: string[] = [];
+    let migrationError: string | undefined;
+    let migrationStatus: DatabaseMigrationStatus =
       missingTables.length === 0 ? 'UNTRACKED_EXISTING_SCHEMA' : 'MISSING_TABLES';
 
     if (trackerTablePresent) {
-      const appliedRes = await p.query<{ hash: string }>(
-        'SELECT hash FROM "drizzle"."__drizzle_migrations"'
-      );
-      appliedMigrationCount = appliedRes.rows.length;
-      const appliedHashes = new Set(appliedRes.rows.map((r) => r.hash));
-
       try {
-        const fs = await import('node:fs');
-        const path = await import('node:path');
-        const crypto = await import('node:crypto');
-        const journalPath = path.resolve(process.cwd(), 'drizzle', 'meta', '_journal.json');
-        if (fs.existsSync(journalPath)) {
-          const journal = JSON.parse(fs.readFileSync(journalPath, 'utf8')) as {
-            entries?: Array<{ tag: string }>;
-          };
-          pendingMigrationTags = (journal.entries ?? [])
-            .filter((entry) => {
-              const sqlPath = path.resolve(process.cwd(), 'drizzle', `${entry.tag}.sql`);
-              if (!fs.existsSync(sqlPath)) return true;
-              const hash = crypto.createHash('sha256').update(fs.readFileSync(sqlPath, 'utf8')).digest('hex');
-              return !appliedHashes.has(hash);
-            })
-            .map((e) => e.tag);
-        }
-      } catch {
-        // Leave pendingMigrationTags empty if journal cannot be read in bundled runtime
+        const appliedRes = await p.query<{ hash: string }>(
+          'SELECT hash FROM "drizzle"."__drizzle_migrations"'
+        );
+        appliedMigrationCount = appliedRes.rows.length;
+        const appliedHashes = new Set(appliedRes.rows.map((r) => r.hash));
+        const evalResult = await evaluateMigrationStatusFromFs({
+          appliedHashes,
+          missingTables: [...missingTables],
+        });
+        migrationStatus = evalResult.migrationStatus;
+        pendingMigrationTags = evalResult.pendingMigrationTags;
+        driftedMigrationTags = evalResult.driftedMigrationTags;
+        migrationError = evalResult.migrationError;
+      } catch (err) {
+        // Fail closed if the tracker table exists but cannot be read (e.g. permissions error)
+        migrationStatus = 'UNKNOWN';
+        migrationError = `Unable to query drizzle.__drizzle_migrations: ${err instanceof Error ? err.message : 'unknown error'}`;
       }
-
-      migrationStatus =
-        missingTables.length > 0
-          ? 'MISSING_TABLES'
-          : pendingMigrationTags.length > 0
-            ? 'PENDING_MIGRATIONS'
-            : 'UP_TO_DATE';
     }
 
     return {
@@ -255,7 +394,9 @@ export async function checkDatabaseHealth(): Promise<DatabaseHealthResult> {
       appliedMigrationCount,
       pendingMigrationCount: pendingMigrationTags.length,
       pendingMigrationTags,
+      driftedMigrationTags,
       migrationStatus,
+      migrationError,
       poolTotal: p.totalCount,
       poolIdle: p.idleCount,
       poolWaiting: p.waitingCount,
@@ -274,6 +415,7 @@ export async function checkDatabaseHealth(): Promise<DatabaseHealthResult> {
       appliedMigrationCount: 0,
       pendingMigrationCount: 0,
       pendingMigrationTags: [],
+      driftedMigrationTags: [],
       migrationStatus: 'UNKNOWN',
       poolTotal: p.totalCount,
       poolIdle: p.idleCount,

@@ -50,7 +50,15 @@ export interface InfrastructureStatusReport {
     appliedMigrationCount?: number;
     pendingMigrationCount?: number;
     pendingMigrationTags?: string[];
-    migrationStatus: 'UNKNOWN' | 'UP_TO_DATE' | 'PENDING_MIGRATIONS' | 'UNTRACKED_EXISTING_SCHEMA' | 'MISSING_TABLES';
+    driftedMigrationTags?: string[];
+    migrationStatus:
+      | 'UNKNOWN'
+      | 'UP_TO_DATE'
+      | 'PENDING_MIGRATIONS'
+      | 'UNTRACKED_EXISTING_SCHEMA'
+      | 'MISSING_TABLES'
+      | 'DRIFT_DETECTED';
+    migrationError?: string;
     poolTotal: number;
     poolIdle: number;
     poolWaiting: number;

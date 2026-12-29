@@ -2,26 +2,43 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import http from 'node:http';
 import { after, before, describe, it } from 'node:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import express from 'express';
 import { eq, inArray } from 'drizzle-orm';
 import type { DecodedIdToken } from 'firebase-admin/auth';
 import { createApiRouter } from '../server/app.ts';
-import { checkDatabaseHealth, closePool, db, isPostgresConfigured } from '../src/db/index.ts';
 import {
+  checkDatabaseHealth,
+  closePool,
+  db,
+  evaluateMigrationStatusFromFs,
+  isPostgresConfigured,
+} from '../src/db/index.ts';
+import {
+  assignments,
+  auditRecords,
   authSessions,
   deliveries,
+  deliveryAttempts,
+  deliveryEvidence,
+  driverOffers,
   drivers,
   fleetPartners,
+  handoverVerifiers,
   operationalZones,
   outboxEvents,
   platformUsers,
   quarantinedEvents,
   regions,
+  trackingSamples,
   workerHeartbeats,
 } from '../src/db/schema.ts';
 import { hashSessionToken, revokeAllDurableSessionsForUser } from '../src/db/authRepository.ts';
 import { withPgTransaction } from '../src/db/pgRepository.ts';
 import { claimPendingOutboxEvents, runPgWorkerCycle } from '../src/db/pgWorker.ts';
+import { computeDemoVerifierDigest } from '../server/modules/handover/verifier.ts';
 import { runJsonImportToPostgres, validateSnapshotForImport } from '../scripts/import-json-to-pg.ts';
 import { readMigrationJournal } from '../scripts/migrate.ts';
 import { inspectFirebaseConfig } from '../src/lib/firebase-config-check.ts';
@@ -43,18 +60,114 @@ describe('Versioned migration journal & Firebase non-secret config checks', () =
     assert.match(entries[0].hash, /^[0-9a-f]{64}$/);
   });
 
-  it('Firebase structural check validates project match without exposing secret values', () => {
+  it('Fail-closed migration evaluator rejects missing journal, corrupt journal, missing SQL, and hash drift', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'saa9vi-mig-'));
+    try {
+      // Missing journal -> UNKNOWN
+      const missingJournal = await evaluateMigrationStatusFromFs({
+        appliedHashes: new Set(),
+        missingTables: [],
+        migrationsDir: tmpDir,
+      });
+      assert.equal(missingJournal.migrationStatus, 'UNKNOWN');
+      assert.ok(missingJournal.migrationError);
+
+      // Corrupt JSON journal -> UNKNOWN
+      fs.mkdirSync(path.join(tmpDir, 'meta'), { recursive: true });
+      fs.writeFileSync(path.join(tmpDir, 'meta', '_journal.json'), '{not-json', 'utf8');
+      const badJson = await evaluateMigrationStatusFromFs({
+        appliedHashes: new Set(),
+        missingTables: [],
+        migrationsDir: tmpDir,
+      });
+      assert.equal(badJson.migrationStatus, 'UNKNOWN');
+
+      // Empty entries -> UNKNOWN
+      fs.writeFileSync(path.join(tmpDir, 'meta', '_journal.json'), JSON.stringify({ entries: [] }), 'utf8');
+      const emptyEntries = await evaluateMigrationStatusFromFs({
+        appliedHashes: new Set(),
+        missingTables: [],
+        migrationsDir: tmpDir,
+      });
+      assert.equal(emptyEntries.migrationStatus, 'UNKNOWN');
+
+      // Missing SQL file -> DRIFT_DETECTED
+      fs.writeFileSync(
+        path.join(tmpDir, 'meta', '_journal.json'),
+        JSON.stringify({ entries: [{ tag: '0000_missing' }] }),
+        'utf8'
+      );
+      const missingSql = await evaluateMigrationStatusFromFs({
+        appliedHashes: new Set(),
+        missingTables: [],
+        migrationsDir: tmpDir,
+      });
+      assert.equal(missingSql.migrationStatus, 'DRIFT_DETECTED');
+      assert.ok(missingSql.driftedMigrationTags.includes('missing_sql:0000_missing'));
+
+      // Valid SQL file with unknown applied hash -> DRIFT_DETECTED
+      const sqlContent = 'SELECT 1;';
+      fs.writeFileSync(path.join(tmpDir, '0000_missing.sql'), sqlContent, 'utf8');
+      const goodHash = crypto.createHash('sha256').update(sqlContent).digest('hex');
+      const drifted = await evaluateMigrationStatusFromFs({
+        appliedHashes: new Set([goodHash, 'deadbeef'.repeat(8)]),
+        missingTables: [],
+        migrationsDir: tmpDir,
+      });
+      assert.equal(drifted.migrationStatus, 'DRIFT_DETECTED');
+
+      // Missing applied hash -> PENDING_MIGRATIONS
+      const pending = await evaluateMigrationStatusFromFs({
+        appliedHashes: new Set(),
+        missingTables: [],
+        migrationsDir: tmpDir,
+      });
+      assert.equal(pending.migrationStatus, 'PENDING_MIGRATIONS');
+      assert.deepEqual(pending.pendingMigrationTags, ['0000_missing']);
+
+      // Exact verified match -> UP_TO_DATE
+      const upToDate = await evaluateMigrationStatusFromFs({
+        appliedHashes: new Set([goodHash]),
+        missingTables: [],
+        migrationsDir: tmpDir,
+      });
+      assert.equal(upToDate.migrationStatus, 'UP_TO_DATE');
+      assert.equal(upToDate.pendingMigrationTags.length, 0);
+      assert.equal(upToDate.driftedMigrationTags.length, 0);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Firebase structural check requires explicit Admin SDK projectId without exposing secret values', () => {
+    const missingUndefined = inspectFirebaseConfig(undefined);
+    assert.equal(missingUndefined.configured, false);
+    assert.equal(missingUndefined.hasAdminProjectId, false);
+    assert.equal(missingUndefined.clientAdminProjectMatch, false);
+
+    const missingNull = inspectFirebaseConfig(null);
+    assert.equal(missingNull.configured, false);
+    assert.equal(missingNull.hasAdminProjectId, false);
+    assert.equal(missingNull.clientAdminProjectMatch, false);
+
+    const missingBlank = inspectFirebaseConfig('   ');
+    assert.equal(missingBlank.configured, false);
+    assert.equal(missingBlank.hasAdminProjectId, false);
+
+    const mismatch = inspectFirebaseConfig('other-project');
+    assert.equal(mismatch.configured, false);
+    assert.equal(mismatch.hasAdminProjectId, true);
+    assert.equal(mismatch.clientAdminProjectMatch, false);
+
     const result = inspectFirebaseConfig('buylits-4d100');
     assert.equal(result.configured, true);
     assert.equal(result.projectId, 'buylits-4d100');
+    assert.equal(result.adminProjectId, 'buylits-4d100');
+    assert.equal(result.hasAdminProjectId, true);
     assert.equal(result.authDomainMatchesProject, true);
     assert.equal(result.clientAdminProjectMatch, true);
     assert.equal(result.hasOAuthClientId, true);
     assert.equal('apiKey' in (result as unknown as Record<string, unknown>), false);
-
-    const mismatch = inspectFirebaseConfig('other-project');
-    assert.equal(mismatch.configured, false);
-    assert.equal(mismatch.clientAdminProjectMatch, false);
   });
 });
 
@@ -97,6 +210,7 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
     zoneAdminA: `${P}_uZoneA`,
     partnerAdminA: `${P}_uPartA`,
     riderA: `${P}_uRiderA`,
+    riderB: `${P}_uRiderB`,
     suspendedUser: `${P}_uSusp`,
     unlinkedUser: `${P}_uUnlink`,
     pendingFbEmail: `${P}_pending@example.test`,
@@ -105,6 +219,10 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
     delZoneA: `${P}_delA`,
     delZoneB: `${P}_delB`,
     delRiderB: `${P}_delRB`,
+    delRace: `${P}_delRace`,
+    offerRaceA: `${P}_offRaceA`,
+    offerRaceB: `${P}_offRaceB`,
+    verifierRace: `${P}_verRace`,
     outbox1: `${P}_out1`,
     outbox2: `${P}_out2`,
     outboxStale: `${P}_outStale`,
@@ -257,6 +375,18 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
         canOverride: false,
       },
       {
+        id: ids.riderB,
+        uid: `${P}_uid_riderb`,
+        email: `${P}_riderb@example.test`,
+        name: 'PG Rider B',
+        role: 'RIDER',
+        active: true,
+        assignedRegionIds: [],
+        assignedZoneIds: [],
+        driverId: ids.driverB,
+        canOverride: false,
+      },
+      {
         id: ids.suspendedUser,
         uid: `${P}_uid_susp`,
         email: `${P}_susp@example.test`,
@@ -338,20 +468,67 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
         assignedDriverId: ids.driverB,
         assignedPartnerId: ids.partnerB,
       },
+      {
+        id: ids.delRace,
+        dispatchRequestId: `${P}_dispRace`,
+        saa9viFulfillmentRef: 'FUL-RACE',
+        channelId: 'ch_test',
+        saa9viZoneId: 'sz_a',
+        operationalZoneId: ids.zoneA,
+        providerLane: 'LOCAL_FLEET_PARTNER',
+        state: 'ASSIGNING',
+        distanceKm: '2.10',
+        pickupJson: contact,
+        dropJson: contact,
+        acceptanceWindowExpiresAt: future,
+        assignedDriverId: null,
+        assignedPartnerId: null,
+      },
+    ]);
+    await db.insert(driverOffers).values([
+      {
+        id: ids.offerRaceA,
+        deliveryId: ids.delRace,
+        driverId: ids.driverA,
+        zoneId: ids.zoneA,
+        offeredAt: now,
+        expiresAt: future,
+        outcome: 'PENDING',
+      },
+      {
+        id: ids.offerRaceB,
+        deliveryId: ids.delRace,
+        driverId: ids.driverB,
+        zoneId: ids.zoneA,
+        offeredAt: now,
+        expiresAt: future,
+        outcome: 'PENDING',
+      },
     ]);
   });
 
   after(async () => {
+    const allDeliveryIds = [ids.delZoneA, ids.delZoneB, ids.delRiderB, ids.delRace];
     try {
+      await db.delete(trackingSamples).where(inArray(trackingSamples.deliveryId, allDeliveryIds));
+      await db.delete(deliveryAttempts).where(inArray(deliveryAttempts.deliveryId, allDeliveryIds));
+      await db.delete(deliveryEvidence).where(inArray(deliveryEvidence.deliveryId, allDeliveryIds));
+      await db.delete(handoverVerifiers).where(inArray(handoverVerifiers.deliveryId, allDeliveryIds));
+      await db.delete(assignments).where(inArray(assignments.deliveryId, allDeliveryIds));
+      await db.delete(driverOffers).where(inArray(driverOffers.deliveryId, allDeliveryIds));
+      await db.delete(quarantinedEvents).where(inArray(quarantinedEvents.deliveryId, allDeliveryIds));
       await db.delete(quarantinedEvents).where(inArray(quarantinedEvents.eventId, [ids.outbox1, ids.outbox2, ids.outboxStale, ids.outboxFail]));
+      await db.delete(outboxEvents).where(inArray(outboxEvents.deliveryId, allDeliveryIds));
       await db.delete(outboxEvents).where(inArray(outboxEvents.eventId, [ids.outbox1, ids.outbox2, ids.outboxStale, ids.outboxFail]));
+      await db.delete(auditRecords).where(inArray(auditRecords.targetId, [...allDeliveryIds, ids.offerRaceA, ids.offerRaceB]));
       await db.delete(workerHeartbeats).where(inArray(workerHeartbeats.workerId, [ids.workerA, ids.workerB]));
-      await db.delete(deliveries).where(inArray(deliveries.id, [ids.delZoneA, ids.delZoneB, ids.delRiderB]));
+      await db.delete(deliveries).where(inArray(deliveries.id, allDeliveryIds));
       const userIdsToRemove = [
         ids.superUser,
         ids.zoneAdminA,
         ids.partnerAdminA,
         ids.riderA,
+        ids.riderB,
         ids.suspendedUser,
         ids.unlinkedUser,
         ...(createdPendingUserId ? [createdPendingUserId] : []),
@@ -671,5 +848,123 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
     });
     assert.equal(collisionRes.applied, false);
     assert.ok(collisionRes.duplicateConflicts.some((c) => c.includes(ids.region)));
+  });
+
+  it('Targeted row-level PostgreSQL hot paths handle concurrent offer race, pickup, tracking, attempt, and handover lockout', async () => {
+    const mockVerifier = async (token: string): Promise<DecodedIdToken> => {
+      if (token === 'rider_a') return { uid: `${P}_uid_ridera`, email: `${P}_ridera@example.test` } as DecodedIdToken;
+      if (token === 'rider_b') return { uid: `${P}_uid_riderb`, email: `${P}_riderb@example.test` } as DecodedIdToken;
+      throw new Error('bad');
+    };
+    const srv = await startTestServer(createApiRouter({ mode: 'postgres', allowDemoMode: false, firebaseVerifier: mockVerifier }));
+    try {
+      const rATok = (await jsonReq(srv.baseUrl, '/api/auth/firebase-signin', { method: 'POST', headers: { Authorization: 'Bearer rider_a' } })).body.token;
+      const rBTok = (await jsonReq(srv.baseUrl, '/api/auth/firebase-signin', { method: 'POST', headers: { Authorization: 'Bearer rider_b' } })).body.token;
+
+      // 1. Concurrent offer acceptance race -> strictly ONE winner via row-level delivery lock
+      const [resA, resB] = await Promise.all([
+        jsonReq(srv.baseUrl, `/api/offers/${ids.offerRaceA}/respond`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${rATok}` },
+          body: JSON.stringify({ decision: 'ACCEPT' }),
+        }),
+        jsonReq(srv.baseUrl, `/api/offers/${ids.offerRaceB}/respond`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${rBTok}` },
+          body: JSON.stringify({ decision: 'ACCEPT' }),
+        }),
+      ]);
+      const statuses = [resA.status, resB.status].sort((a, b) => a - b);
+      assert.deepEqual(statuses, [200, 409]);
+
+      const winnerToken = resA.status === 200 ? rATok : rBTok;
+      const winnerDriverId = resA.status === 200 ? ids.driverA : ids.driverB;
+      const loserOfferId = resA.status === 200 ? ids.offerRaceB : ids.offerRaceA;
+
+      const [loserOffer] = await db.select().from(driverOffers).where(eq(driverOffers.id, loserOfferId));
+      assert.equal(loserOffer.outcome, 'SUPERSEDED');
+
+      const activeAssignments = await db.select().from(assignments).where(eq(assignments.deliveryId, ids.delRace));
+      assert.equal(activeAssignments.length, 1);
+      assert.equal(activeAssignments[0].driverId, winnerDriverId);
+
+      // 2. Pickup -> Out for delivery -> Tracking (valid + stale ignored)
+      const pickup = await jsonReq(srv.baseUrl, `/api/deliveries/${ids.delRace}/pickup`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${winnerToken}` },
+        body: JSON.stringify({ note: 'Picked up at hub' }),
+      });
+      assert.equal(pickup.status, 200);
+      assert.equal(pickup.body.delivery.state, 'PICKED_UP');
+
+      const ofd = await jsonReq(srv.baseUrl, `/api/deliveries/${ids.delRace}/out-for-delivery`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${winnerToken}` },
+      });
+      assert.equal(ofd.status, 200);
+      assert.equal(ofd.body.delivery.state, 'OUT_FOR_DELIVERY');
+
+      const tNew = new Date().toISOString();
+      const tOld = new Date(Date.now() - 60_000).toISOString();
+      const trk1 = await jsonReq(srv.baseUrl, `/api/deliveries/${ids.delRace}/tracking`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${winnerToken}` },
+        body: JSON.stringify({ location: { lat: 12.97, lng: 77.6, accuracyM: 12 }, recordedAt: tNew }),
+      });
+      assert.equal(trk1.status, 200);
+      assert.equal(trk1.body.accepted, true);
+
+      const trkStale = await jsonReq(srv.baseUrl, `/api/deliveries/${ids.delRace}/tracking`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${winnerToken}` },
+        body: JSON.stringify({ location: { lat: 12.97, lng: 77.6, accuracyM: 12 }, recordedAt: tOld }),
+      });
+      assert.equal(trkStale.status, 200);
+      assert.equal(trkStale.body.accepted, false);
+      assert.equal(trkStale.body.reason, 'STALE_SAMPLE_IGNORED');
+
+      // 3. Handover verifier check: wrong code persists counter durably, valid code completes delivery
+      const saltHex = crypto.randomBytes(16).toString('hex');
+      const code = '482913';
+      const verifierHex = computeDemoVerifierDigest(code, saltHex, ids.delRace, 1);
+      await db.insert(handoverVerifiers).values({
+        id: ids.verifierRace,
+        deliveryId: ids.delRace,
+        generation: 1,
+        saltHex,
+        verifierHex,
+        algorithmLabel: 'DEMO_HMAC_SHA256_V1',
+        expiresAt: new Date(Date.now() + 3600_000),
+      });
+      await db.update(deliveries).set({ currentVerifierGeneration: 1 }).where(eq(deliveries.id, ids.delRace));
+
+      const wrong = await jsonReq(srv.baseUrl, `/api/deliveries/${ids.delRace}/verify-handover`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${winnerToken}` },
+        body: JSON.stringify({ code: '000000', riderLocation: { lat: 12.97, lng: 77.6, accuracyM: 10 } }),
+      });
+      assert.equal(wrong.status, 400);
+      assert.equal(wrong.body.error.code, 'INVALID_HANDOVER_CODE');
+      const [afterWrong] = await db.select().from(deliveries).where(eq(deliveries.id, ids.delRace));
+      assert.equal(afterWrong.wrongCodeAttemptCount, 1);
+
+      const okHandover = await jsonReq(srv.baseUrl, `/api/deliveries/${ids.delRace}/verify-handover`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${winnerToken}` },
+        body: JSON.stringify({ code, riderLocation: { lat: 12.97, lng: 77.6, accuracyM: 10 } }),
+      });
+      assert.equal(okHandover.status, 200);
+      assert.equal(okHandover.body.delivery.state, 'DELIVERED');
+
+      const [verAfter] = await db.select().from(handoverVerifiers).where(eq(handoverVerifiers.id, ids.verifierRace));
+      assert.ok(verAfter.consumedAt);
+
+      const raceOutbox = await db.select().from(outboxEvents).where(eq(outboxEvents.deliveryId, ids.delRace));
+      const dropoffEvent = raceOutbox.find((e) => e.envelopeJson.event === 'DELIVERY_DROPOFF_CONFIRMED_V1');
+      assert.ok(dropoffEvent);
+      assert.equal(JSON.stringify(dropoffEvent.envelopeJson).includes(code), false);
+    } finally {
+      await srv.close();
+    }
   });
 });

@@ -1,8 +1,10 @@
 import crypto from 'node:crypto';
 import { eq, inArray, sql } from 'drizzle-orm';
 import { closePool, db } from '../src/db/index.ts';
-import { deliveries, drivers, fleetPartners, operationalZones, regions } from '../src/db/schema.ts';
+import { deliveries, drivers, fleetPartners, operationalZones, regions, trackingSamples } from '../src/db/schema.ts';
 import { withPgTransaction } from '../src/db/pgRepository.ts';
+import { pgUpdateTrackingLocation } from '../src/db/pgOperationalRepository.ts';
+import type { PlatformUser } from '../shared/types.ts';
 
 interface LatencyStats {
   label: string;
@@ -71,12 +73,32 @@ async function runLevel(
 }
 
 async function main() {
+  const rowsArg = process.argv.find((a) => a.startsWith('--rows='));
+  const targetRows = Math.max(20, Math.min(500, Number(rowsArg?.split('=')[1] ?? 100) || 100));
+
   const P = `bench_${crypto.randomBytes(3).toString('hex')}`;
   const regionId = `${P}_reg`;
   const zoneId = `${P}_zone`;
   const partnerId = `${P}_partner`;
   const driverId = `${P}_driver`;
   const deliveryIds: string[] = [];
+
+  const riderActor: PlatformUser = {
+    id: `${P}_rider_user`,
+    email: `${P}@bench.test`,
+    name: 'Bench Rider',
+    role: 'RIDER',
+    active: true,
+    assignedRegionIds: [],
+    assignedZoneIds: [zoneId],
+    partnerId,
+    driverId,
+    canOverride: false,
+    lastLoginAt: null,
+    invitedBy: null,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
 
   try {
     const now = new Date();
@@ -130,10 +152,10 @@ async function main() {
       coordSource: 'BUYER_PIN' as const,
     };
 
-    for (let i = 0; i < 20; i++) {
+    const deliveryRows = Array.from({ length: targetRows }, (_, i) => {
       const id = `${P}_del_${i}`;
       deliveryIds.push(id);
-      await db.insert(deliveries).values({
+      return {
         id,
         dispatchRequestId: `${P}_disp_${i}`,
         saa9viFulfillmentRef: `FUL-${i}`,
@@ -148,15 +170,16 @@ async function main() {
         acceptanceWindowExpiresAt: future,
         assignedDriverId: driverId,
         assignedPartnerId: partnerId,
-      });
-    }
+      };
+    });
+    await db.insert(deliveries).values(deliveryRows);
 
     const levels = [1, 5, 10, 20];
     const results: LatencyStats[] = [];
 
     for (const c of levels) {
       const opsPerWorker = c === 1 ? 5 : 2;
-      // 1. Current global pg_advisory_xact_lock + full snapshot load + diff commit
+      // 1. Legacy global pg_advisory_xact_lock + full snapshot load + diff commit
       const advisoryStats = await runLevel('global_advisory_lock_snapshot_diff', c, opsPerWorker, async (wIdx, opIdx) => {
         const targetId = deliveryIds[wIdx % deliveryIds.length];
         await withPgTransaction((txStore) => {
@@ -171,7 +194,18 @@ async function main() {
       });
       results.push(advisoryStats);
 
-      // 2. Targeted row-level UPDATE on distinct rows (baseline comparison)
+      // 2. Refactored targeted row-level operational repository (real pgUpdateTrackingLocation tx)
+      const baseTs = Date.now() + c * 1000;
+      const targetedTxStats = await runLevel('targeted_pg_operational_tracking', c, opsPerWorker, async (wIdx, opIdx) => {
+        const targetId = deliveryIds[wIdx % deliveryIds.length];
+        await pgUpdateTrackingLocation(targetId, riderActor, {
+          location: { lat: 12.971 + wIdx * 0.0001, lng: 77.601 + opIdx * 0.0001, accuracyM: 12 },
+          recordedAt: new Date(baseTs + wIdx * 10 + opIdx * 100).toISOString(),
+        });
+      });
+      results.push(targetedTxStats);
+
+      // 3. Raw targeted row-level UPDATE baseline
       const rowStats = await runLevel('targeted_row_update', c, opsPerWorker, async (wIdx, opIdx) => {
         const targetId = deliveryIds[wIdx % deliveryIds.length];
         await db
@@ -200,6 +234,7 @@ async function main() {
     );
   } finally {
     if (deliveryIds.length > 0) {
+      await db.delete(trackingSamples).where(inArray(trackingSamples.deliveryId, deliveryIds));
       await db.delete(deliveries).where(inArray(deliveries.id, deliveryIds));
     }
     await db.delete(drivers).where(eq(drivers.id, driverId));

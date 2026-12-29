@@ -170,9 +170,11 @@ export async function getInfrastructureStatusAsync(): Promise<InfrastructureStat
       ? 'CONFIGURED'
       : !dbHealth.requiredTablesPresent
         ? 'CONNECTED'
-        : dbHealth.migrationStatus === 'PENDING_MIGRATIONS'
+        : dbHealth.migrationStatus === 'PENDING_MIGRATIONS' ||
+            dbHealth.migrationStatus === 'DRIFT_DETECTED' ||
+            dbHealth.migrationStatus === 'UNKNOWN'
           ? 'CONNECTED'
-          : appMode === 'production' && !demoAllowed
+          : appMode === 'production' && !demoAllowed && dbHealth.migrationStatus === 'UP_TO_DATE'
             ? 'PRODUCTION_ENABLED'
             : dbHealth.migrationStatus === 'UP_TO_DATE'
               ? 'MIGRATED'
@@ -198,10 +200,14 @@ export async function getInfrastructureStatusAsync(): Promise<InfrastructureStat
     dbComponent.notes = dbHealth.connected
       ? dbHealth.requiredTablesPresent
         ? dbHealth.migrationStatus === 'UP_TO_DATE'
-          ? `Connected (${dbHealth.latencyMs}ms). All ${dbHealth.tableCount} public tables present; ${dbHealth.appliedMigrationCount} versioned migration(s) tracked in drizzle.__drizzle_migrations.`
+          ? `Connected (${dbHealth.latencyMs}ms). All ${dbHealth.tableCount} public tables present; ${dbHealth.appliedMigrationCount} versioned migration(s) verified in drizzle.__drizzle_migrations.`
           : dbHealth.migrationStatus === 'PENDING_MIGRATIONS'
             ? `Connected (${dbHealth.latencyMs}ms). Pending Drizzle migrations: ${dbHealth.pendingMigrationTags.join(', ')}.`
-            : `Connected (${dbHealth.latencyMs}ms). All ${dbHealth.tableCount} public tables present, but drizzle.__drizzle_migrations is missing (UNTRACKED_EXISTING_SCHEMA). Run db:migrate:baseline with admin credentials.`
+            : dbHealth.migrationStatus === 'DRIFT_DETECTED'
+              ? `Connected (${dbHealth.latencyMs}ms). Migration drift detected: ${dbHealth.migrationError ?? dbHealth.driftedMigrationTags.join(', ')}.`
+              : dbHealth.migrationStatus === 'UNKNOWN'
+                ? `Connected (${dbHealth.latencyMs}ms). Migration state UNKNOWN (fail-closed): ${dbHealth.migrationError ?? 'unable to verify journal'}.`
+                : `Connected (${dbHealth.latencyMs}ms). All ${dbHealth.tableCount} public tables present, but drizzle.__drizzle_migrations is missing (UNTRACKED_EXISTING_SCHEMA). Run db:migrate:baseline with admin credentials.`
         : `Connected (${dbHealth.latencyMs}ms), but missing tables: ${dbHealth.missingTables.join(', ')}.`
       : `Connection failed: ${dbHealth.error ?? 'Unknown error'}.`;
   }
@@ -262,7 +268,9 @@ export async function getInfrastructureStatusAsync(): Promise<InfrastructureStat
       appliedMigrationCount: dbHealth.appliedMigrationCount,
       pendingMigrationCount: dbHealth.pendingMigrationCount,
       pendingMigrationTags: dbHealth.pendingMigrationTags,
+      driftedMigrationTags: dbHealth.driftedMigrationTags,
       migrationStatus: dbHealth.migrationStatus,
+      migrationError: dbHealth.migrationError,
       poolTotal: dbHealth.poolTotal,
       poolIdle: dbHealth.poolIdle,
       poolWaiting: dbHealth.poolWaiting,

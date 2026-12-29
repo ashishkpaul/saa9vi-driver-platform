@@ -98,6 +98,22 @@ import {
   validateDurableSession,
 } from '../src/db/authRepository.ts';
 import { runPgRead, withPgTransaction } from '../src/db/pgRepository.ts';
+import {
+  pgApplyAdminOverride,
+  pgConfirmPickup,
+  pgDispatchOffersForDelivery,
+  pgGetDeliveryById,
+  pgGetGlobalSettings,
+  pgMarkOutForDelivery,
+  pgRecordFailedAttempt,
+  pgRecordReturnEvidence,
+  pgResolveCancelRequest,
+  pgRespondToOffer,
+  pgSubmitEvidenceMetadata,
+  pgUpdateDriverPresence,
+  pgUpdateTrackingLocation,
+  pgVerifyHandover,
+} from '../src/db/pgOperationalRepository.ts';
 import { getLatestWorkerHealth, runPgWorkerCycle } from '../src/db/pgWorker.ts';
 import { adminAuth } from '../src/lib/firebase-admin.ts';
 import { inspectFirebaseConfig } from '../src/lib/firebase-config-check.ts';
@@ -242,7 +258,7 @@ export function createApiRouter(storeOrOptions?: LocalDurableStore | ApiRouterOp
       }
 
       if (usePg) {
-        const sec = await runRead((s) => s.read().settings?.security);
+        const sec = (await pgGetGlobalSettings())?.security;
         const validated = await validateDurableSession(token, {
           sessionMaxAgeMinutes: sec?.sessionMaxAgeMinutes,
           sessionIdleTimeoutMinutes: sec?.sessionIdleTimeoutMinutes,
@@ -351,7 +367,11 @@ export function createApiRouter(storeOrOptions?: LocalDurableStore | ApiRouterOp
     }
     const firebaseConfig = inspectFirebaseConfig(adminProjectId);
 
-    const ready = dbHealth.connected && dbHealth.requiredTablesPresent;
+    const ready =
+      dbHealth.connected &&
+      dbHealth.requiredTablesPresent &&
+      dbHealth.migrationStatus !== 'DRIFT_DETECTED' &&
+      !(dbHealth.trackerTablePresent && dbHealth.migrationStatus === 'UNKNOWN');
     res.status(ready ? 200 : 503).json({
       ready,
       mode: 'POSTGRES',
@@ -368,7 +388,9 @@ export function createApiRouter(storeOrOptions?: LocalDurableStore | ApiRouterOp
         appliedMigrationCount: dbHealth.appliedMigrationCount,
         pendingMigrationCount: dbHealth.pendingMigrationCount,
         pendingMigrationTags: dbHealth.pendingMigrationTags,
+        driftedMigrationTags: dbHealth.driftedMigrationTags,
         migrationStatus: dbHealth.migrationStatus,
+        migrationError: dbHealth.migrationError,
         poolTotal: dbHealth.poolTotal,
         poolIdle: dbHealth.poolIdle,
         poolWaiting: dbHealth.poolWaiting,
@@ -493,7 +515,7 @@ export function createApiRouter(storeOrOptions?: LocalDurableStore | ApiRouterOp
           );
         }
 
-        const sec = await runRead((s) => s.read().settings?.security);
+        const sec = (await pgGetGlobalSettings())?.security;
         const token = generateSessionToken();
         const created = await createDurableSession(user.id, token, {
           authProvider: 'FIREBASE',
@@ -1051,6 +1073,11 @@ export function createApiRouter(storeOrOptions?: LocalDurableStore | ApiRouterOp
         throw new DomainError(400, 'INVALID_AVAILABILITY', 'Invalid availability status.');
       }
 
+      if (usePg) {
+        res.json(await pgUpdateDriverPresence(targetDriverId, availability as 'OFFLINE' | 'AVAILABLE' | 'BUSY', user));
+        return;
+      }
+
       const updated = await runRead((s) => {
         const db = s.read();
         const driver = db.drivers.find((d) => d.id === targetDriverId);
@@ -1084,12 +1111,17 @@ export function createApiRouter(storeOrOptions?: LocalDurableStore | ApiRouterOp
     }
   });
 
-  // Deliveries
+  // Deliveries (targeted row-level SQL transactions in PostgreSQL mode)
   router.get('/deliveries/:deliveryId', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
+      const deliveryId = String(req.params.deliveryId);
+      if (usePg) {
+        res.json(await pgGetDeliveryById(deliveryId, req.authUser!));
+        return;
+      }
       const dto = await runRead((s) => {
         const db = s.read();
-        const delivery = db.deliveries.find((d) => d.id === String(req.params.deliveryId));
+        const delivery = db.deliveries.find((d) => d.id === deliveryId);
         if (!delivery) throw new DomainError(404, 'DELIVERY_NOT_FOUND', 'Delivery not found.');
         assertCanViewDelivery(req.authUser!, delivery, db);
         return toScopedDeliveryDTO(delivery, req.authUser!, db.verifiers);
@@ -1102,7 +1134,10 @@ export function createApiRouter(storeOrOptions?: LocalDurableStore | ApiRouterOp
 
   router.post('/deliveries/:deliveryId/dispatch-offers', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      const result = await runTx((s) => dispatchOffersForDelivery(s, String(req.params.deliveryId), req.authUser!));
+      const deliveryId = String(req.params.deliveryId);
+      const result = usePg
+        ? await pgDispatchOffersForDelivery(deliveryId, req.authUser!)
+        : await runTx((s) => dispatchOffersForDelivery(s, deliveryId, req.authUser!));
       res.json(result);
     } catch (err) {
       next(err);
@@ -1111,10 +1146,11 @@ export function createApiRouter(storeOrOptions?: LocalDurableStore | ApiRouterOp
 
   router.post('/offers/:offerId/respond', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
+      const offerId = String(req.params.offerId);
       const decision = req.body?.decision === 'ACCEPT' ? 'ACCEPT' : 'DECLINE';
-      const result = await runTx((s) =>
-        respondToOffer(s, String(req.params.offerId), decision, req.authUser!, req.body?.reason)
-      );
+      const result = usePg
+        ? await pgRespondToOffer(offerId, decision, req.authUser!, req.body?.reason)
+        : await runTx((s) => respondToOffer(s, offerId, decision, req.authUser!, req.body?.reason));
       res.json(result);
     } catch (err) {
       next(err);
@@ -1123,9 +1159,10 @@ export function createApiRouter(storeOrOptions?: LocalDurableStore | ApiRouterOp
 
   router.post('/deliveries/:deliveryId/pickup', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      const result = await runTx((s) =>
-        confirmPickupAction(s, String(req.params.deliveryId), req.authUser!, req.body?.note)
-      );
+      const deliveryId = String(req.params.deliveryId);
+      const result = usePg
+        ? await pgConfirmPickup(deliveryId, req.authUser!, req.body?.note)
+        : await runTx((s) => confirmPickupAction(s, deliveryId, req.authUser!, req.body?.note));
       res.json(result);
     } catch (err) {
       next(err);
@@ -1134,7 +1171,10 @@ export function createApiRouter(storeOrOptions?: LocalDurableStore | ApiRouterOp
 
   router.post('/deliveries/:deliveryId/out-for-delivery', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      const result = await runTx((s) => markOutForDeliveryAction(s, String(req.params.deliveryId), req.authUser!));
+      const deliveryId = String(req.params.deliveryId);
+      const result = usePg
+        ? await pgMarkOutForDelivery(deliveryId, req.authUser!)
+        : await runTx((s) => markOutForDeliveryAction(s, deliveryId, req.authUser!));
       res.json(result);
     } catch (err) {
       next(err);
@@ -1143,9 +1183,10 @@ export function createApiRouter(storeOrOptions?: LocalDurableStore | ApiRouterOp
 
   router.post('/deliveries/:deliveryId/attempt-failed', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      const result = await runTx((s) =>
-        recordFailedAttemptAction(s, String(req.params.deliveryId), req.authUser!, req.body)
-      );
+      const deliveryId = String(req.params.deliveryId);
+      const result = usePg
+        ? await pgRecordFailedAttempt(deliveryId, req.authUser!, req.body)
+        : await runTx((s) => recordFailedAttemptAction(s, deliveryId, req.authUser!, req.body));
       res.json(result);
     } catch (err) {
       next(err);
@@ -1154,9 +1195,10 @@ export function createApiRouter(storeOrOptions?: LocalDurableStore | ApiRouterOp
 
   router.post('/deliveries/:deliveryId/verify-handover', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      const result = await runTx((s) =>
-        verifyHandoverAction(s, String(req.params.deliveryId), req.authUser!, req.body)
-      );
+      const deliveryId = String(req.params.deliveryId);
+      const result = usePg
+        ? await pgVerifyHandover(deliveryId, req.authUser!, req.body)
+        : await runTx((s) => verifyHandoverAction(s, deliveryId, req.authUser!, req.body));
       res.json(result);
     } catch (err) {
       next(err);
@@ -1165,9 +1207,11 @@ export function createApiRouter(storeOrOptions?: LocalDurableStore | ApiRouterOp
 
   router.post('/deliveries/:deliveryId/return-evidence', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      const result = await runTx((s) =>
-        recordReturnEvidenceAction(s, String(req.params.deliveryId), req.authUser!, String(req.body?.reason ?? ''))
-      );
+      const deliveryId = String(req.params.deliveryId);
+      const reason = String(req.body?.reason ?? '');
+      const result = usePg
+        ? await pgRecordReturnEvidence(deliveryId, req.authUser!, reason)
+        : await runTx((s) => recordReturnEvidenceAction(s, deliveryId, req.authUser!, reason));
       res.json(result);
     } catch (err) {
       next(err);
@@ -1176,16 +1220,12 @@ export function createApiRouter(storeOrOptions?: LocalDurableStore | ApiRouterOp
 
   router.post('/deliveries/:deliveryId/cancel-decision', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
+      const deliveryId = String(req.params.deliveryId);
       const decision = req.body?.decision === 'ACKNOWLEDGE_CANCEL' ? 'ACKNOWLEDGE_CANCEL' : 'REFUSE_CANCEL';
-      const result = await runTx((s) =>
-        resolveCancelRequestAction(
-          s,
-          String(req.params.deliveryId),
-          decision,
-          req.authUser!,
-          String(req.body?.reason ?? 'Operational acknowledgement')
-        )
-      );
+      const reason = String(req.body?.reason ?? 'Operational acknowledgement');
+      const result = usePg
+        ? await pgResolveCancelRequest(deliveryId, decision, req.authUser!, reason)
+        : await runTx((s) => resolveCancelRequestAction(s, deliveryId, decision, req.authUser!, reason));
       res.json(result);
     } catch (err) {
       next(err);
@@ -1194,21 +1234,24 @@ export function createApiRouter(storeOrOptions?: LocalDurableStore | ApiRouterOp
 
   router.post('/deliveries/:deliveryId/override', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      const result = await runTx((s) => {
-        const db = s.read();
-        if (db.settings?.features.adminOverrideEnabled === false) {
-          throw new DomainError(403, 'FEATURE_DISABLED', 'Admin override is disabled by Platform Settings.');
-        }
-        const minLen = db.settings?.security.requireOverrideReasonMinChars ?? 8;
-        if (String(req.body?.reason ?? '').trim().length < minLen) {
-          throw new DomainError(
-            400,
-            'OVERRIDE_REASON_TOO_SHORT',
-            `Override reason must be at least ${minLen} characters per current security policy.`
-          );
-        }
-        return applyAdminOverrideAction(s, String(req.params.deliveryId), req.authUser!, req.body);
-      });
+      const deliveryId = String(req.params.deliveryId);
+      const result = usePg
+        ? await pgApplyAdminOverride(deliveryId, req.authUser!, req.body)
+        : await runTx((s) => {
+            const db = s.read();
+            if (db.settings?.features.adminOverrideEnabled === false) {
+              throw new DomainError(403, 'FEATURE_DISABLED', 'Admin override is disabled by Platform Settings.');
+            }
+            const minLen = db.settings?.security.requireOverrideReasonMinChars ?? 8;
+            if (String(req.body?.reason ?? '').trim().length < minLen) {
+              throw new DomainError(
+                400,
+                'OVERRIDE_REASON_TOO_SHORT',
+                `Override reason must be at least ${minLen} characters per current security policy.`
+              );
+            }
+            return applyAdminOverrideAction(s, deliveryId, req.authUser!, req.body);
+          });
       res.json(result);
     } catch (err) {
       next(err);
@@ -1217,18 +1260,21 @@ export function createApiRouter(storeOrOptions?: LocalDurableStore | ApiRouterOp
 
   router.post('/deliveries/:deliveryId/evidence', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      const evidence = await runTx((s) => {
-        const db = s.read();
-        const allowedMimes = db.settings?.evidencePrivacy.allowedMimeTypes;
-        if (allowedMimes && req.body?.mimeType && !allowedMimes.includes(req.body.mimeType)) {
-          throw new DomainError(
-            400,
-            'EVIDENCE_MIME_BLOCKED',
-            `Evidence MIME type ${String(req.body.mimeType)} is blocked by Evidence & Privacy settings.`
-          );
-        }
-        return submitEvidenceMetadata(s, String(req.params.deliveryId), req.authUser!, req.body);
-      });
+      const deliveryId = String(req.params.deliveryId);
+      const evidence = usePg
+        ? await pgSubmitEvidenceMetadata(deliveryId, req.authUser!, req.body)
+        : await runTx((s) => {
+            const db = s.read();
+            const allowedMimes = db.settings?.evidencePrivacy.allowedMimeTypes;
+            if (allowedMimes && req.body?.mimeType && !allowedMimes.includes(req.body.mimeType)) {
+              throw new DomainError(
+                400,
+                'EVIDENCE_MIME_BLOCKED',
+                `Evidence MIME type ${String(req.body.mimeType)} is blocked by Evidence & Privacy settings.`
+              );
+            }
+            return submitEvidenceMetadata(s, deliveryId, req.authUser!, req.body);
+          });
       res.status(201).json(evidence);
     } catch (err) {
       next(err);
@@ -1237,9 +1283,10 @@ export function createApiRouter(storeOrOptions?: LocalDurableStore | ApiRouterOp
 
   router.post('/deliveries/:deliveryId/tracking', requireAuth, async (req: RequestWithContext, res, next) => {
     try {
-      const result = await runTx((s) =>
-        updateTrackingLocation(s, String(req.params.deliveryId), req.authUser!, req.body)
-      );
+      const deliveryId = String(req.params.deliveryId);
+      const result = usePg
+        ? await pgUpdateTrackingLocation(deliveryId, req.authUser!, req.body)
+        : await runTx((s) => updateTrackingLocation(s, deliveryId, req.authUser!, req.body));
       res.json(result);
     } catch (err) {
       next(err);
