@@ -1,6 +1,6 @@
 # PostgreSQL Authentication & Persistence Cutover Runbook
 
-**Status:** Active on Cloud SQL PostgreSQL (`asia-southeast1`) for runtime persistence and durable sessions; live Saa9vi Shipping integration remains **disabled** pending Stage 0 gates.  
+**Status:** PostgreSQL runtime persistence is implemented and currently verified against the designated Cloud SQL development environment (`cloud_sql_development_database`, `asia-southeast1`). **Production cutover remains NOT APPROVED**, and live Saa9vi Shipping integration remains **disabled** pending Stage 0 gates.  
 **Architecture Boundary:** Vendure / Saa9vi Commerce and Saa9vi Shipping remain strictly external. `docs/adr/ADR-001-boundary.md` remains `Proposed` until formally accepted by the repository owner.
 
 ## 1. Environment Variable Reference
