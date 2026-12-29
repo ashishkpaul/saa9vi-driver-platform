@@ -25,6 +25,18 @@
 - **Baseline parity (`0000_initial_postgres_cutover.sql`):** 24/24 tables present with matching columns; all 7 non-PK indexes present (`idx_audit_target`, `idx_auth_sessions_active`, `idx_auth_sessions_user`, `uniq_command_op_key`, `idx_deliveries_zone_state`, `uniq_verifier_delivery_gen`, `idx_outbox_pending`).
 - **Additive migration (`0001_tracking_samples_idx.sql`):** `CREATE INDEX idx_tracking_delivery_recorded ON public.tracking_samples USING btree (delivery_id, recorded_at DESC NULLS LAST)` applied and verified via `pg_indexes`.
 - **Tracker table:** `drizzle.__drizzle_migrations` intentionally **absent** until executed by an admin credential — `db:migrate:status` honestly reports `UNTRACKED_EXISTING_SCHEMA` and never fabricates readiness.
+- **Latest `--verify-baseline` release evidence (`2026-12-29T14:31:14.370Z`):** `ok: true`, `journalCount: 2`, `expectedTableCount: 24`, `expectedIndexCount: 8`, `missingSqlTags: []`, `driftedTags: []`, `missingTables: []`, `missingColumns: []`, `missingIndexes: []`.
+- **Current row classification (do not describe DB as empty):** 22 tables have `0` rows (including all operational, integration, and auth tables); `fake_shipping_inbox` has `2` test/worker-generated rows and `reconciliation_runs` has `8` test/worker-generated rows from `runPgWorkerCycle` verification runs.
+
+---
+
+## Next Milestone: External Production Cutover Gate Closure
+
+1. **Admin migration baseline:** Execute `npm run db:migrate:baseline` with `SQL_ADMIN_USER`/`SQL_ADMIN_PASSWORD` only after retaining a passing `--verify-baseline` output; confirm fresh databases run forward migrations (`npm run db:migrate`).
+2. **Firebase ownership & IAM:** Confirm ownership of `buylits-4d100` and complete interactive browser Google Sign-In and IAM checks.
+3. **Mandatory staging performance acceptance test:** Run the **10,000+ delivery** Cloud Run/VPC benchmark in `asia-southeast1` and verify `p95 < 250 ms`.
+4. **Shipping contract & boundary governance:** Freeze `docs/api/CONTRACT-PENDING.md` and obtain `ADR-001` ratification before enabling live Saa9vi Shipping integration.
+5. **Infrastructure & privacy sign-off:** Complete managed Redis, S3/GCS evidence storage, and Legal PII retention/masking approvals before production traffic.
 
 ---
 
