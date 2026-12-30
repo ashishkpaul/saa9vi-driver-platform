@@ -147,11 +147,12 @@ function extractBearer(req: Request): string | undefined {
 }
 
 function resolveOptions(arg?: LocalDurableStore | ApiRouterOptions) {
+  const isProd = getAppMode() === 'production';
   if (!arg) {
     return {
       mode: isPostgresConfigured() ? ('postgres' as const) : ('local-store' as const),
       store: defaultStore,
-      allowDemoMode: isDemoModeAllowed(),
+      allowDemoMode: isProd ? false : isDemoModeAllowed(),
       firebaseVerifier: undefined,
     };
   }
@@ -159,7 +160,7 @@ function resolveOptions(arg?: LocalDurableStore | ApiRouterOptions) {
     return {
       mode: 'local-store' as const,
       store: arg,
-      allowDemoMode: true,
+      allowDemoMode: isProd ? false : true,
       firebaseVerifier: undefined,
     };
   }
@@ -167,7 +168,7 @@ function resolveOptions(arg?: LocalDurableStore | ApiRouterOptions) {
   return {
     mode,
     store: arg.store ?? defaultStore,
-    allowDemoMode: getAppMode() === 'production' ? false : (arg.allowDemoMode ?? isDemoModeAllowed()),
+    allowDemoMode: isProd ? false : (arg.allowDemoMode ?? isDemoModeAllowed()),
     firebaseVerifier: arg.firebaseVerifier,
   };
 }

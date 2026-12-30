@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, it } from 'node:test';
-import type { Request, Response } from 'express';
+import express, { type Request, type Response } from 'express';
 import type { DecodedIdToken } from 'firebase-admin/auth';
 import { getAppMode, isDemoModeAllowed } from '../src/db/index.ts';
 import {
@@ -9,6 +13,8 @@ import {
   type FirebaseAuthRequest,
 } from '../src/middleware/auth.ts';
 import { sanitizeLogText } from '../src/lib/log-sanitize.ts';
+import { createApiRouter } from '../server/app.ts';
+import { LocalDurableStore } from '../server/store/db.ts';
 
 function invokeMiddleware(
   middleware: ReturnType<typeof createFirebaseAuthMiddleware>,
@@ -101,6 +107,75 @@ describe('Auth mode, revocation policy, and demo guard', () => {
       isDemoModeAllowed({ NODE_ENV: 'production', ALLOW_DEMO_MODE: 'true' } as NodeJS.ProcessEnv),
       false
     );
+  });
+
+  it('forces production mode when NODE_ENV=production even with APP_MODE=demo and ALLOW_DEMO_MODE=true', () => {
+    const conflictEnv = { NODE_ENV: 'production', APP_MODE: 'demo' } as NodeJS.ProcessEnv;
+    assert.equal(getAppMode(conflictEnv), 'production');
+    assert.equal(shouldCheckFirebaseRevoked(conflictEnv), true);
+    assert.equal(isDemoModeAllowed(conflictEnv), false);
+
+    const doubleConflictEnv = {
+      NODE_ENV: 'production',
+      APP_MODE: 'demo',
+      ALLOW_DEMO_MODE: 'true',
+    } as NodeJS.ProcessEnv;
+    assert.equal(getAppMode(doubleConflictEnv), 'production');
+    assert.equal(shouldCheckFirebaseRevoked(doubleConflictEnv), true);
+    assert.equal(isDemoModeAllowed(doubleConflictEnv), false);
+  });
+
+  it('blocks demo routes in production for both LocalDurableStore overload and explicit allowDemoMode: true', async () => {
+    const prevNodeEnv = process.env['NODE_ENV'];
+    const prevAppMode = process.env['APP_MODE'];
+    const prevAllowDemo = process.env['ALLOW_DEMO_MODE'];
+    process.env['NODE_ENV'] = 'production';
+    process.env['APP_MODE'] = 'demo';
+    process.env['ALLOW_DEMO_MODE'] = 'true';
+
+    const checkDemoBlocked = async (router: express.Router) => {
+      const app = express();
+      app.use('/api', router);
+      const server = http.createServer(app);
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const addr = server.address();
+      if (!addr || typeof addr === 'string') {
+        server.close();
+        throw new Error('Unexpected test server address');
+      }
+      try {
+        const usersRes = await fetch(`http://127.0.0.1:${addr.port}/api/auth/demo-users`);
+        assert.equal(usersRes.status, 403);
+        const usersBody = (await usersRes.json()) as { error: { code: string } };
+        assert.equal(usersBody.error.code, 'DEMO_MODE_DISABLED');
+
+        const signInRes = await fetch(`http://127.0.0.1:${addr.port}/api/auth/demo-signin`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ userId: 'usr_super' }),
+        });
+        assert.equal(signInRes.status, 403);
+        const signInBody = (await signInRes.json()) as { error: { code: string } };
+        assert.equal(signInBody.error.code, 'DEMO_MODE_DISABLED');
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    };
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'saa9vi-auth-test-'));
+    try {
+      const store = new LocalDurableStore(path.join(tmpDir, 'db.json'));
+      await checkDemoBlocked(createApiRouter(store));
+      await checkDemoBlocked(createApiRouter({ mode: 'local-store', store, allowDemoMode: true }));
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      if (prevNodeEnv === undefined) delete process.env['NODE_ENV'];
+      else process.env['NODE_ENV'] = prevNodeEnv;
+      if (prevAppMode === undefined) delete process.env['APP_MODE'];
+      else process.env['APP_MODE'] = prevAppMode;
+      if (prevAllowDemo === undefined) delete process.env['ALLOW_DEMO_MODE'];
+      else process.env['ALLOW_DEMO_MODE'] = prevAllowDemo;
+    }
   });
 
   it('respects explicit ALLOW_DEMO_MODE flag in non-production', () => {

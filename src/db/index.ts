@@ -14,10 +14,10 @@ export interface EnvValidationResult {
 }
 
 export function getAppMode(env: NodeJS.ProcessEnv = process.env): AppMode {
+  if (env['NODE_ENV']?.trim().toLowerCase() === 'production') return 'production';
   const raw = env['APP_MODE']?.trim().toLowerCase();
   if (raw === 'production') return 'production';
-  if (raw === 'demo') return 'demo';
-  return env['NODE_ENV'] === 'production' ? 'production' : 'demo';
+  return 'demo';
 }
 
 export function isDemoModeAllowed(env: NodeJS.ProcessEnv = process.env): boolean {
