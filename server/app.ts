@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import { LocalDurableStore, defaultStore } from './store/db.ts';
-import { createSeedDatabase } from './store/seed.ts';
+import { createDefaultPlatformSettings, createSeedDatabase } from './store/seed.ts';
 import { INTEGRATION_CONTRACT, OPEN_GOVERNANCE_GATES } from '../shared/contract.ts';
 import { EVENT_TO_SAA9VI_MAPPING } from '../shared/stateMachine.ts';
 import {
@@ -171,10 +171,21 @@ function resolveOptions(arg?: LocalDurableStore | ApiRouterOptions) {
   };
 }
 
+function sanitizeLogText(value: string, maxLen = 300): string {
+  return value
+    .replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, 'postgresql://[REDACTED]')
+    .replace(/(password|secret|token)=[^\s&'"]+/gi, '$1=[REDACTED]')
+    .slice(0, maxLen);
+}
+
 function logError(correlationId: string, err: unknown, path: string, method: string) {
-  const message = err instanceof Error ? err.message : 'Unknown error';
+  const message = err instanceof Error ? sanitizeLogText(err.message) : 'Unknown error';
   const code = err instanceof DomainError ? err.code : 'INTERNAL_ERROR';
   const status = err instanceof DomainError ? err.statusCode : 500;
+  const cause = err instanceof Error ? (err as { cause?: unknown }).cause : undefined;
+  const causeObj = cause && typeof cause === 'object' ? (cause as { code?: unknown; message?: unknown; detail?: unknown }) : undefined;
+  const causeCode = typeof causeObj?.code === 'string' ? causeObj.code : undefined;
+  const causeMessage = typeof causeObj?.message === 'string' ? sanitizeLogText(causeObj.message) : undefined;
   if (status >= 500) {
     console.error(
       JSON.stringify({
@@ -186,6 +197,8 @@ function logError(correlationId: string, err: unknown, path: string, method: str
         status,
         code,
         error: message,
+        ...(causeCode ? { causeCode } : {}),
+        ...(causeMessage ? { causeMessage } : {}),
         timestamp: new Date().toISOString(),
       })
     );
@@ -424,7 +437,18 @@ export function createApiRouter(storeOrOptions?: LocalDurableStore | ApiRouterOp
 
   router.get('/meta', async (_req, res, next) => {
     try {
-      const branding = await runRead((s) => getPublicBrandingConfig(s));
+      const branding = usePg
+        ? await pgGetGlobalSettings().then((row) => {
+            const s = row ?? createDefaultPlatformSettings();
+            return {
+              platformName: s.application.platformName,
+              controlCentreLabel: s.application.controlCentreLabel,
+              accentHex: s.application.accentHex,
+              showDemoBanner: s.application.showDemoBanner,
+              settingsVersion: s.version,
+            };
+          })
+        : await runRead((s) => getPublicBrandingConfig(s));
       res.json({
         appName: branding.platformName,
         branding,
