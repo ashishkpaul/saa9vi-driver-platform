@@ -27,6 +27,7 @@ interface SignInViewProps {
 
 function scopeSummary(u: DemoUserOption): string {
   if (u.role === 'SUPER_ADMIN') return 'All regions & operational zones · Override permitted';
+  if (u.role === 'REGIONAL_ADMIN') return 'Assigned region: Bengaluru Metro (Central & East zones)';
   if (u.role === 'ZONE_ADMIN') return 'Assigned zone: Bengaluru Central (OPZ-BLR-CTR) only';
   if (u.role === 'PARTNER_ADMIN') return 'Own organisation: Veloce Local Logistics (Demo) only';
   if (u.driverId === 'drv_arjun') return 'Direct Saa9vi Local Hub · Own offers & assigned deliveries';
@@ -124,6 +125,14 @@ export function SignInView({
                       <div className="mt-2 h-3 w-64 animate-pulse rounded bg-slate-100" />
                     </div>
                   ))}
+                </div>
+              ) : users.length === 0 ? (
+                <div className="px-6 py-8 text-center text-xs text-slate-500">
+                  No demo accounts are currently loaded in PostgreSQL. Seed the development database with{' '}
+                  <code className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-slate-700">
+                    npm run db:import-json -- --seed --apply
+                  </code>{' '}
+                  to preview all roles.
                 </div>
               ) : (
                 <ul className="divide-y divide-slate-200">
