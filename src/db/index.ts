@@ -13,18 +13,19 @@ export interface EnvValidationResult {
   missing: string[];
 }
 
-export function getAppMode(): AppMode {
-  const raw = process.env['APP_MODE']?.trim().toLowerCase();
+export function getAppMode(env: NodeJS.ProcessEnv = process.env): AppMode {
+  const raw = env['APP_MODE']?.trim().toLowerCase();
   if (raw === 'production') return 'production';
   if (raw === 'demo') return 'demo';
-  return process.env['NODE_ENV'] === 'production' ? 'production' : 'demo';
+  return env['NODE_ENV'] === 'production' ? 'production' : 'demo';
 }
 
-export function isDemoModeAllowed(): boolean {
-  const explicit = process.env['ALLOW_DEMO_MODE']?.trim().toLowerCase();
+export function isDemoModeAllowed(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (getAppMode(env) === 'production') return false;
+  const explicit = env['ALLOW_DEMO_MODE']?.trim().toLowerCase();
   if (explicit === 'false') return false;
   if (explicit === 'true') return true;
-  return getAppMode() !== 'production';
+  return true;
 }
 
 export function validateRuntimeSqlEnv(): EnvValidationResult {

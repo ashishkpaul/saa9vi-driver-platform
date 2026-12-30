@@ -26,6 +26,10 @@ function log(level: 'info' | 'warn' | 'error', message: string, extra?: Record<s
 
 async function startServer() {
   if (appMode === 'production') {
+    if (process.env['ALLOW_DEMO_MODE']?.trim().toLowerCase() === 'true') {
+      log('error', 'Production mode forbids ALLOW_DEMO_MODE=true');
+      process.exit(1);
+    }
     const sqlEnv = validateRuntimeSqlEnv();
     if (!sqlEnv.valid) {
       log('error', 'Production mode requires PostgreSQL runtime environment variables', {
@@ -53,8 +57,25 @@ async function startServer() {
 
   if (!isProduction) {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
+    });
+    // In Vite 8 middlewareMode with HMR/WS disabled, /@vite/client still runs
+    // transport.connect() against port 24678, throwing "WebSocket closed without opened."
+    // Skip only that connect call so updateStyle/removeStyle/createHotContext stay intact.
+    app.get('/@vite/client', async (_req, res, next) => {
+      try {
+        const result = await vite.transformRequest('/@vite/client');
+        if (!result) return next();
+        const patched = result.code.replace(
+          'transport.connect(createHMRHandler(handleMessage));',
+          '/* HMR WebSocket disabled in middleware mode */'
+        );
+        res.setHeader('Cache-Control', 'no-cache');
+        res.type('application/javascript').send(patched);
+      } catch (err) {
+        next(err);
+      }
     });
     app.use(vite.middlewares);
   } else {

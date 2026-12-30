@@ -88,6 +88,7 @@ import {
   isDemoModeAllowed,
   isPostgresConfigured,
 } from '../src/db/index.ts';
+import { sanitizeLogText } from '../src/lib/log-sanitize.ts';
 import {
   createDurableSession,
   generateSessionToken,
@@ -166,16 +167,9 @@ function resolveOptions(arg?: LocalDurableStore | ApiRouterOptions) {
   return {
     mode,
     store: arg.store ?? defaultStore,
-    allowDemoMode: arg.allowDemoMode ?? isDemoModeAllowed(),
+    allowDemoMode: getAppMode() === 'production' ? false : (arg.allowDemoMode ?? isDemoModeAllowed()),
     firebaseVerifier: arg.firebaseVerifier,
   };
-}
-
-function sanitizeLogText(value: string, maxLen = 300): string {
-  return value
-    .replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, 'postgresql://[REDACTED]')
-    .replace(/(password|secret|token)=[^\s&'"]+/gi, '$1=[REDACTED]')
-    .slice(0, maxLen);
 }
 
 function logError(correlationId: string, err: unknown, path: string, method: string) {

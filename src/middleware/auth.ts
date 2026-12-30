@@ -1,6 +1,8 @@
 import type { Request, Response, NextFunction } from 'express';
 import type { DecodedIdToken } from 'firebase-admin/auth';
 import { adminAuth } from '../lib/firebase-admin.ts';
+import { getAppMode, type AppMode } from '../db/index.ts';
+import { sanitizeLogText } from '../lib/log-sanitize.ts';
 
 export interface FirebaseAuthRequest extends Request {
   firebaseUser?: DecodedIdToken;
@@ -8,14 +10,26 @@ export interface FirebaseAuthRequest extends Request {
 
 export type FirebaseTokenVerifier = (token: string, checkRevoked?: boolean) => Promise<DecodedIdToken>;
 
-const hasServiceAccountCreds = Boolean(process.env.GOOGLE_APPLICATION_CREDENTIALS?.trim());
-const shouldCheckRevokedByDefault =
-  process.env.APP_MODE?.trim().toLowerCase() === 'production' || hasServiceAccountCreds;
+export interface FirebaseAuthMiddlewareOptions {
+  shouldCheckRevoked?: () => boolean;
+  getMode?: () => AppMode;
+}
 
-const defaultVerifier: FirebaseTokenVerifier = (token, checkRevoked = shouldCheckRevokedByDefault) =>
+export function shouldCheckFirebaseRevoked(env: NodeJS.ProcessEnv = process.env): boolean {
+  const hasServiceAccountCreds = Boolean(env['GOOGLE_APPLICATION_CREDENTIALS']?.trim());
+  return getAppMode(env) === 'production' || hasServiceAccountCreds;
+}
+
+const defaultVerifier: FirebaseTokenVerifier = (token, checkRevoked = shouldCheckFirebaseRevoked()) =>
   adminAuth.verifyIdToken(token, checkRevoked);
 
-export function createFirebaseAuthMiddleware(verifier: FirebaseTokenVerifier = defaultVerifier) {
+export function createFirebaseAuthMiddleware(
+  verifier: FirebaseTokenVerifier = defaultVerifier,
+  options?: FirebaseAuthMiddlewareOptions
+) {
+  const resolveCheckRevoked = options?.shouldCheckRevoked ?? (() => shouldCheckFirebaseRevoked());
+  const resolveMode = options?.getMode ?? (() => getAppMode());
+
   return async (req: FirebaseAuthRequest, res: Response, next: NextFunction): Promise<void> => {
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -29,8 +43,9 @@ export function createFirebaseAuthMiddleware(verifier: FirebaseTokenVerifier = d
       return;
     }
 
+    const checkRevoked = resolveCheckRevoked();
     try {
-      req.firebaseUser = await verifier(token, shouldCheckRevokedByDefault);
+      req.firebaseUser = await verifier(token, checkRevoked);
       next();
     } catch (error) {
       const code = (error as { code?: string })?.code ?? '';
@@ -40,8 +55,8 @@ export function createFirebaseAuthMiddleware(verifier: FirebaseTokenVerifier = d
           level: 'error',
           component: 'firebase-auth',
           errorCode: code || 'UNKNOWN',
-          message: rawMessage.slice(0, 200),
-          checkRevoked: shouldCheckRevokedByDefault,
+          message: sanitizeLogText(rawMessage, 200),
+          checkRevoked,
           timestamp: new Date().toISOString(),
         })
       );
@@ -58,11 +73,14 @@ export function createFirebaseAuthMiddleware(verifier: FirebaseTokenVerifier = d
         code === 'app/invalid-credential' ||
         /default credentials/i.test(rawMessage)
       ) {
+        const message =
+          resolveMode() === 'production'
+            ? 'Firebase Admin credentials are not configured for token revocation verification.'
+            : 'Firebase Admin revocation check requires service-account credentials (GOOGLE_APPLICATION_CREDENTIALS). Use a demo role below in preview mode.';
         res.status(503).json({
           error: {
             code: 'FIREBASE_ADMIN_CREDENTIALS_MISSING',
-            message:
-              'Firebase Admin revocation check requires service-account credentials (GOOGLE_APPLICATION_CREDENTIALS). Use a demo role below in preview mode.',
+            message,
           },
         });
         return;
