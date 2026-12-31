@@ -1,6 +1,6 @@
 # Saa9vi Driver Platform
 
-Independent local-delivery operations platform built as a **modular monolith** with separately runnable API (`server.ts`) and background worker (`worker.ts`) processes, aligned to `SAA9VI-DRIVER-PLATFORM-ARCHITECTURE.md` and `AGENTS.md`.
+Independent local-delivery operations platform built as a **modular monolith** with separately runnable API (`server.ts`) and background worker (`worker.ts`) processes, aligned to `AGENT.md`, `public/assets/aistudio/SAA9VI-DRIVER-PLATFORM-ARCHITECTURE_05b1f70b.md`, and `public/assets/aistudio/AGENTS-driver-platform_83dff3b0.md`.
 
 > **Ownership Boundary:** No Vendure database or Admin API connection, no buyer JWTs, no buyer notifications, no payments/fees/payouts, and live Saa9vi Shipping integration remains **disabled** pending Stage 0 contract freeze and `ADR-001` / `ADR-017` / `ADR-011` sign-off.
 
@@ -40,6 +40,8 @@ npm run build                                              # Builds production f
 
 ## Documentation
 
+- `roadmap.md` — pending task list (`DP-01`–`DP-12`) and recommended closure order.
+- `AGENT.md` — working instructions, ownership boundaries, and change-control rules.
 - `docs/production-readiness-gates.md` — current production cutover gate closure status (**NOT APPROVED**; live integration **DISABLED**).
 - `docs/postgres-cutover-runbook.md` — environment variable reference, controlled migrations, JSON import, auth/session lifecycle, worker recovery, rollback, and remaining blockers.
 - `docs/postgres-performance-report.md` — live Cloud SQL benchmark comparing legacy global advisory locking against targeted row-level operational transactions.

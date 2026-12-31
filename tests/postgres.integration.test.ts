@@ -1023,6 +1023,77 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
     }
   });
 
+  it('Disabled live integration gate rejects valid HMAC-signed requests on all four PostgreSQL integration endpoints without writes', async () => {
+    const srv = await startTestServer(createApiRouter({ mode: 'postgres', allowDemoMode: false }));
+    const nowTs = Math.floor(Date.now() / 1000);
+    const countRows = async () => {
+      const [delCnt] = await db.select({ c: sql<number>`count(*)::int` }).from(deliveries);
+      const [cmdCnt] = await db.select({ c: sql<number>`count(*)::int` }).from(commandInbox);
+      const [outCnt] = await db.select({ c: sql<number>`count(*)::int` }).from(outboxEvents);
+      const [audCnt] = await db.select({ c: sql<number>`count(*)::int` }).from(auditRecords);
+      const [sigCnt] = await db.select({ c: sql<number>`count(*)::int` }).from(seenSignatures);
+      return {
+        deliveries: delCnt?.c ?? 0,
+        commandInbox: cmdCnt?.c ?? 0,
+        outboxEvents: outCnt?.c ?? 0,
+        auditRecords: audCnt?.c ?? 0,
+        seenSignatures: sigCnt?.c ?? 0,
+      };
+    };
+
+    try {
+      const before = await countRows();
+      const postSigned = (urlPath: string, payload: Record<string, unknown>, offset: number) => {
+        const rawBody = JSON.stringify(payload);
+        const ts = nowTs + offset;
+        return jsonReq(srv.baseUrl, urlPath, {
+          method: 'POST',
+          headers: {
+            'X-Timestamp': String(ts),
+            'X-Signature': signPayloadHmacSha256(ts, rawBody),
+          },
+          body: rawBody,
+        });
+      };
+
+      const r1 = await postSigned('/api/integration/v1/deliveries', { dispatchRequestId: `${P}_blocked` }, 0);
+      assert.equal(r1.status, 503);
+      assert.equal(r1.body.error.code, 'LIVE_INTEGRATION_DISABLED');
+
+      const r2 = await postSigned(
+        '/api/integration/v1/deliveries/cancel',
+        { dispatchRequestId: `${P}_blocked`, reason: 'Should be blocked' },
+        1
+      );
+      assert.equal(r2.status, 503);
+      assert.equal(r2.body.error.code, 'LIVE_INTEGRATION_DISABLED');
+
+      const r3 = await postSigned(
+        '/api/integration/v1/handover-verifiers',
+        { deliveryId: ids.delZoneA, verifierGeneration: 9 },
+        2
+      );
+      assert.equal(r3.status, 503);
+      assert.equal(r3.body.error.code, 'LIVE_INTEGRATION_DISABLED');
+
+      const readTs = nowTs + 3;
+      const r4 = await jsonReq(srv.baseUrl, `/api/integration/v1/deliveries/${ids.delZoneA}`, {
+        method: 'GET',
+        headers: {
+          'X-Timestamp': String(readTs),
+          'X-Signature': signPayloadHmacSha256(readTs, ''),
+        },
+      });
+      assert.equal(r4.status, 503);
+      assert.equal(r4.body.error.code, 'LIVE_INTEGRATION_DISABLED');
+
+      const after = await countRows();
+      assert.deepEqual(after, before);
+    } finally {
+      await srv.close();
+    }
+  });
+
   it('Targeted PostgreSQL integration ingress enforces HMAC replay protection, idempotency, verifier generation, cancel, and tracking index', async () => {
     // 0. Verify composite tracking_samples index exists in PostgreSQL
     const idxRes = await db.execute(
@@ -1031,7 +1102,13 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
     assert.equal(idxRes.rows.length, 1);
     assert.match(String(idxRes.rows[0].indexdef), /delivery_id.*recorded_at DESC/i);
 
-    const srv = await startTestServer(createApiRouter({ mode: 'postgres', allowDemoMode: false }));
+    const srv = await startTestServer(
+      createApiRouter({
+        mode: 'postgres',
+        allowDemoMode: false,
+        allowIntegrationEndpointsForTests: true,
+      })
+    );
     let tsCounter = Math.floor(Date.now() / 1000) - 20;
     const nextTs = () => {
       tsCounter += 1;
@@ -1213,27 +1290,98 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
       assert.equal(readSerialized.includes('42 Secret Buyer Lane'), false);
       assert.equal(readSerialized.includes(verifierPayload.verifierHex), false);
 
-      // 9. Cancel QUEUED delivery -> immediate CANCELLED + repeat cancel idempotent (no 23505)
+      // 9. Cancel QUEUED delivery -> immediate CANCELLED + concurrent identical replay deduped + payload conflict 409
       const cancelPayload = {
         schemaVersion: 1 as const,
         dispatchRequestId: dispatchReqId,
         reason: 'Buyer cancelled before dispatch',
       };
-      const cancel1 = await signedPost('/api/integration/v1/deliveries/cancel', cancelPayload);
-      assert.equal(cancel1.status, 200);
-      assert.equal(cancel1.body.state, 'CANCELLED');
-      assert.equal(cancel1.body.outcome, 'CANCELLED');
+      const [cancelA, cancelB] = await Promise.all([
+        signedPost('/api/integration/v1/deliveries/cancel', cancelPayload),
+        signedPost('/api/integration/v1/deliveries/cancel', cancelPayload),
+      ]);
+      assert.equal(cancelA.status, 200);
+      assert.equal(cancelB.status, 200);
+      assert.equal(cancelA.body.state, 'CANCELLED');
+      assert.equal(cancelB.body.state, 'CANCELLED');
+      assert.equal(cancelA.body.outcome, 'CANCELLED');
+      assert.equal(cancelB.body.outcome, 'CANCELLED');
+      assert.deepEqual([cancelA.body.idempotentReplay, cancelB.body.idempotentReplay].sort(), [false, true]);
 
-      const cancel2 = await signedPost('/api/integration/v1/deliveries/cancel', cancelPayload);
-      assert.equal(cancel2.status, 200);
-      assert.equal(cancel2.body.state, 'CANCELLED');
-      assert.equal(cancel2.body.outcome, 'CANCELLED');
+      const [cancelCmdRow] = await db
+        .select()
+        .from(commandInbox)
+        .where(eq(commandInbox.idempotencyKey, `cancel:${dispatchReqId}`));
+      assert.ok(cancelCmdRow);
+      assert.equal(cancelCmdRow.attempts, 2);
+      const originalCancelHash = cancelCmdRow.requestHashSha256;
+
+      // Mismatched cancel payload with same key -> 409 IDEMPOTENCY_CONFLICT without overwriting requestHashSha256
+      const cancelConflict = await signedPost('/api/integration/v1/deliveries/cancel', {
+        ...cancelPayload,
+        reason: 'Modified cancel reason',
+      });
+      assert.equal(cancelConflict.status, 409);
+      assert.equal(cancelConflict.body.error.code, 'IDEMPOTENCY_CONFLICT');
+      const [cancelCmdAfterConflict] = await db
+        .select()
+        .from(commandInbox)
+        .where(eq(commandInbox.idempotencyKey, `cancel:${dispatchReqId}`));
+      assert.equal(cancelCmdAfterConflict.requestHashSha256, originalCancelHash);
+      const cancelConflictAudits = await db
+        .select()
+        .from(auditRecords)
+        .where(eq(auditRecords.targetId, `cancel:${dispatchReqId}`));
+      assert.ok(cancelConflictAudits.some((a) => a.action === 'IDEMPOTENCY_CONFLICT'));
 
       const cancelOutbox = await db
         .select()
         .from(outboxEvents)
         .where(eq(outboxEvents.deliveryId, createdDeliveryId));
-      assert.ok(cancelOutbox.some((e) => e.envelopeJson.event === 'DELIVERY_CANCELLED_V1'));
+      assert.equal(cancelOutbox.filter((e) => e.envelopeJson.event === 'DELIVERY_CANCELLED_V1').length, 1);
+
+      // 9b. Refused cancel on PICKED_UP delivery emits DELIVERY_CANCEL_REFUSED_V1 strictly once on retry
+      const pickupReqId = `${P}_int_disp_pickup`;
+      createdCommandIdempotencyKeys.push(pickupReqId, `cancel:${pickupReqId}`);
+      const pickupCreated = await signedPost('/api/integration/v1/deliveries', {
+        ...baseCreatePayload,
+        dispatchRequestId: pickupReqId,
+      });
+      assert.equal(pickupCreated.status, 202);
+      const pickupDeliveryId = String(pickupCreated.body.deliveryId);
+      createdIntegrationDeliveryIds.push(pickupDeliveryId);
+      await db
+        .update(deliveries)
+        .set({ state: 'PICKED_UP' })
+        .where(eq(deliveries.id, pickupDeliveryId));
+
+      const refusedPayload = {
+        schemaVersion: 1 as const,
+        dispatchRequestId: pickupReqId,
+        reason: 'Late cancel after pickup',
+      };
+      const ref1 = await signedPost('/api/integration/v1/deliveries/cancel', refusedPayload);
+      assert.equal(ref1.status, 200);
+      assert.equal(ref1.body.outcome, 'CANCEL_REFUSED');
+      assert.equal(ref1.body.idempotentReplay, false);
+
+      const ref2 = await signedPost('/api/integration/v1/deliveries/cancel', refusedPayload);
+      assert.equal(ref2.status, 200);
+      assert.equal(ref2.body.outcome, 'CANCEL_REFUSED');
+      assert.equal(ref2.body.idempotentReplay, true);
+
+      const refConflict = await signedPost('/api/integration/v1/deliveries/cancel', {
+        ...refusedPayload,
+        reason: 'Different late cancel reason',
+      });
+      assert.equal(refConflict.status, 409);
+      assert.equal(refConflict.body.error.code, 'IDEMPOTENCY_CONFLICT');
+
+      const refusedOutbox = await db
+        .select()
+        .from(outboxEvents)
+        .where(eq(outboxEvents.deliveryId, pickupDeliveryId));
+      assert.equal(refusedOutbox.filter((e) => e.envelopeJson.event === 'DELIVERY_CANCEL_REFUSED_V1').length, 1);
 
       // 10. Scheduled worker replay-signature cleanup deletes expired keys, preserves valid keys,
       //     and isolates cleanup errors without aborting the worker cycle

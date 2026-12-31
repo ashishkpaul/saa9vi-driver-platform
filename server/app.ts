@@ -137,6 +137,11 @@ export interface ApiRouterOptions {
   mode?: 'postgres' | 'local-store';
   store?: LocalDurableStore;
   allowDemoMode?: boolean;
+  /**
+   * Test-only opt-in to exercise signed `/api/integration/v1/*` handlers in isolated tests.
+   * Always clamped to `false` in production and never controlled by environment variables.
+   */
+  allowIntegrationEndpointsForTests?: boolean;
   firebaseVerifier?: FirebaseTokenVerifier;
 }
 
@@ -153,6 +158,7 @@ function resolveOptions(arg?: LocalDurableStore | ApiRouterOptions) {
       mode: isPostgresConfigured() ? ('postgres' as const) : ('local-store' as const),
       store: defaultStore,
       allowDemoMode: isProd ? false : isDemoModeAllowed(),
+      allowIntegrationEndpoints: false,
       firebaseVerifier: undefined,
     };
   }
@@ -161,6 +167,7 @@ function resolveOptions(arg?: LocalDurableStore | ApiRouterOptions) {
       mode: 'local-store' as const,
       store: arg,
       allowDemoMode: isProd ? false : true,
+      allowIntegrationEndpoints: false,
       firebaseVerifier: undefined,
     };
   }
@@ -169,6 +176,7 @@ function resolveOptions(arg?: LocalDurableStore | ApiRouterOptions) {
     mode,
     store: arg.store ?? defaultStore,
     allowDemoMode: isProd ? false : (arg.allowDemoMode ?? isDemoModeAllowed()),
+    allowIntegrationEndpoints: isProd ? false : (arg.allowIntegrationEndpointsForTests === true),
     firebaseVerifier: arg.firebaseVerifier,
   };
 }
@@ -205,6 +213,7 @@ export function createApiRouter(storeOrOptions?: LocalDurableStore | ApiRouterOp
   const usePg = opts.mode === 'postgres';
   const localStore = opts.store;
   const allowDemo = opts.allowDemoMode;
+  const allowIntegration = opts.allowIntegrationEndpoints;
   const firebaseAuthMiddleware = createFirebaseAuthMiddleware(opts.firebaseVerifier);
 
   const router = express.Router();
@@ -623,51 +632,85 @@ export function createApiRouter(storeOrOptions?: LocalDurableStore | ApiRouterOp
 
   // ============================================================
   // Signed Service-to-Service Integration Contract Endpoints
-  // (Always HMAC-SHA256 verified; live integration disabled)
+  // (Fail-closed disabled gate runs BEFORE signature verification or any DB write)
   // ============================================================
 
-  router.post('/integration/v1/deliveries', requireSignedService, async (req: RequestWithContext, res, next) => {
-    try {
-      const result = usePg
-        ? await pgExecuteCreateCommand(req.body, 'VALID', req.rawBody ?? '')
-        : await runTx((s) => executeCreateCommand(s, req.body, 'VALID', req.rawBody ?? ''));
-      res.status(result.idempotentReplay ? 200 : 202).json(result);
-    } catch (err) {
-      next(err);
+  const requireIntegrationEnabled = (_req: Request, _res: Response, next: NextFunction) => {
+    if (!allowIntegration) {
+      next(
+        new DomainError(
+          503,
+          'LIVE_INTEGRATION_DISABLED',
+          'Live Saa9vi Shipping integration is disabled pending Stage 0 contract freeze and owner approval.'
+        )
+      );
+      return;
     }
-  });
+    next();
+  };
 
-  router.post('/integration/v1/deliveries/cancel', requireSignedService, async (req: RequestWithContext, res, next) => {
-    try {
-      const result = usePg
-        ? await pgExecuteCancelCommand(req.body, 'VALID', req.rawBody ?? '')
-        : await runTx((s) => executeCancelCommand(s, req.body, 'VALID', req.rawBody ?? ''));
-      res.status(200).json(result);
-    } catch (err) {
-      next(err);
+  router.post(
+    '/integration/v1/deliveries',
+    requireIntegrationEnabled,
+    requireSignedService,
+    async (req: RequestWithContext, res, next) => {
+      try {
+        const result = usePg
+          ? await pgExecuteCreateCommand(req.body, 'VALID', req.rawBody ?? '')
+          : await runTx((s) => executeCreateCommand(s, req.body, 'VALID', req.rawBody ?? ''));
+        res.status(result.idempotentReplay ? 200 : 202).json(result);
+      } catch (err) {
+        next(err);
+      }
     }
-  });
+  );
 
-  router.post('/integration/v1/handover-verifiers', requireSignedService, async (req: RequestWithContext, res, next) => {
-    try {
-      const result = usePg
-        ? await pgExecuteSetHandoverVerifierCommand(req.body, 'VALID', req.rawBody ?? '')
-        : await runTx((s) => executeSetHandoverVerifierCommand(s, req.body, 'VALID', req.rawBody ?? ''));
-      res.status(200).json(result);
-    } catch (err) {
-      next(err);
+  router.post(
+    '/integration/v1/deliveries/cancel',
+    requireIntegrationEnabled,
+    requireSignedService,
+    async (req: RequestWithContext, res, next) => {
+      try {
+        const result = usePg
+          ? await pgExecuteCancelCommand(req.body, 'VALID', req.rawBody ?? '')
+          : await runTx((s) => executeCancelCommand(s, req.body, 'VALID', req.rawBody ?? ''));
+        res.status(200).json(result);
+      } catch (err) {
+        next(err);
+      }
     }
-  });
+  );
 
-  router.get('/integration/v1/deliveries/:ref', requireSignedService, async (req, res, next) => {
-    try {
-      const ref = String(req.params.ref);
-      const result = usePg ? await pgExecuteReadCommand(ref) : await runRead((s) => executeReadCommand(s, ref));
-      res.json(result);
-    } catch (err) {
-      next(err);
+  router.post(
+    '/integration/v1/handover-verifiers',
+    requireIntegrationEnabled,
+    requireSignedService,
+    async (req: RequestWithContext, res, next) => {
+      try {
+        const result = usePg
+          ? await pgExecuteSetHandoverVerifierCommand(req.body, 'VALID', req.rawBody ?? '')
+          : await runTx((s) => executeSetHandoverVerifierCommand(s, req.body, 'VALID', req.rawBody ?? ''));
+        res.status(200).json(result);
+      } catch (err) {
+        next(err);
+      }
     }
-  });
+  );
+
+  router.get(
+    '/integration/v1/deliveries/:ref',
+    requireIntegrationEnabled,
+    requireSignedService,
+    async (req, res, next) => {
+      try {
+        const ref = String(req.params.ref);
+        const result = usePg ? await pgExecuteReadCommand(ref) : await runRead((s) => executeReadCommand(s, ref));
+        res.json(result);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
 
   // ============================================================
   // Protected Operations Console & Rider PWA Endpoints

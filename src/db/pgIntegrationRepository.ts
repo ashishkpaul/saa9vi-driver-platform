@@ -502,54 +502,107 @@ export async function pgExecuteCancelCommand(
   const nowIso = new Date().toISOString();
   const nowDate = new Date(nowIso);
 
-  return db.transaction(async (tx) => {
+  const txResult = await db.transaction(async (tx) => {
     const [deliveryRow] = await tx
       .select()
       .from(deliveriesTable)
       .where(eq(deliveriesTable.dispatchRequestId, input.dispatchRequestId))
       .for('update');
     if (!deliveryRow) {
-      throw new DomainError(404, 'DELIVERY_NOT_FOUND', `No delivery found for ${input.dispatchRequestId}.`);
+      return {
+        error: new DomainError(404, 'DELIVERY_NOT_FOUND', `No delivery found for ${input.dispatchRequestId}.`),
+      };
     }
 
     const delivery = mapDeliveryRow(deliveryRow);
     const commandId = genId('cmd');
     const idempotencyKey = `cancel:${input.dispatchRequestId}`;
 
-    const recordCommand = async (outcomeCode: string) => {
-      await tx
-        .insert(commandInbox)
-        .values({
-          commandId,
-          operation: 'cancel',
-          idempotencyKey,
-          requestHashSha256: requestHash,
-          signatureStatus,
-          receivedAt: nowDate,
-          processedAt: nowDate,
-          status: 'PROCESSED',
-          deliveryId: delivery.id,
-          outcomeCode,
-          attempts: 1,
-        })
-        .onConflictDoUpdate({
-          target: [commandInbox.operation, commandInbox.idempotencyKey],
-          set: {
-            requestHashSha256: requestHash,
-            processedAt: nowDate,
-            outcomeCode,
-            attempts: sql`${commandInbox.attempts} + 1`,
-          },
+    const [existingCmd] = await tx
+      .select()
+      .from(commandInbox)
+      .where(and(eq(commandInbox.operation, 'cancel'), eq(commandInbox.idempotencyKey, idempotencyKey)))
+      .limit(1);
+
+    if (existingCmd) {
+      if (existingCmd.requestHashSha256 !== requestHash) {
+        await insertAuditTx(tx, {
+          actorId: 'svc_saa9vi_shipping',
+          actorRole: 'SERVICE',
+          action: 'IDEMPOTENCY_CONFLICT',
+          targetType: 'COMMAND',
+          targetId: idempotencyKey,
+          reason: 'Reused cancel idempotency key with different request body hash',
+          correlationId: input.correlationId ?? commandId,
+          summary: `Cancel command rejected for ${input.dispatchRequestId}: payload mismatch.`,
+          isOverride: false,
+          timestamp: nowIso,
         });
+        return {
+          error: new DomainError(
+            409,
+            'IDEMPOTENCY_CONFLICT',
+            'Cancel command idempotency key was already used with a different request payload.'
+          ),
+        };
+      }
+
+      await tx
+        .update(commandInbox)
+        .set({
+          processedAt: nowDate,
+          attempts: sql`${commandInbox.attempts} + 1`,
+        })
+        .where(eq(commandInbox.commandId, existingCmd.commandId));
+
+      const replayOutcome =
+        existingCmd.outcomeCode === 'CANCELLED' ||
+        existingCmd.outcomeCode === 'CANCEL_REQUESTED' ||
+        existingCmd.outcomeCode === 'CANCEL_REFUSED'
+          ? existingCmd.outcomeCode
+          : delivery.state === 'CANCELLED'
+            ? ('CANCELLED' as const)
+            : delivery.state === 'CANCEL_REQUESTED'
+              ? ('CANCEL_REQUESTED' as const)
+              : ('CANCEL_REFUSED' as const);
+
+      return {
+        ok: {
+          idempotentReplay: true,
+          deliveryId: delivery.id,
+          state: delivery.state,
+          outcome: replayOutcome,
+          policyNote: 'Idempotent replay; original cancellation outcome returned without duplicate events.',
+        },
+      };
+    }
+
+    const insertCommand = async (outcomeCode: 'CANCELLED' | 'CANCEL_REQUESTED' | 'CANCEL_REFUSED') => {
+      await tx.insert(commandInbox).values({
+        commandId,
+        operation: 'cancel',
+        idempotencyKey,
+        requestHashSha256: requestHash,
+        signatureStatus,
+        receivedAt: nowDate,
+        processedAt: nowDate,
+        status: 'PROCESSED',
+        deliveryId: delivery.id,
+        outcomeCode,
+        attempts: 1,
+      });
     };
 
     if (delivery.state === 'CANCELLED') {
-      await recordCommand('CANCELLED');
+      await insertCommand('CANCELLED');
       return {
-        deliveryId: delivery.id,
-        state: delivery.state,
-        outcome: 'CANCELLED' as const,
-        policyNote: 'Idempotent replay; delivery is already cancelled.',
+        ok: {
+          idempotentReplay: false,
+          deliveryId: delivery.id,
+          state: delivery.state,
+          outcome: 'CANCELLED' as const,
+          policyNote: 'Delivery is already cancelled.',
+        },
       };
     }
 
@@ -574,7 +627,7 @@ export async function pgExecuteCancelCommand(
         .where(and(eq(driverOffers.deliveryId, delivery.id), eq(driverOffers.outcome, 'PENDING')));
 
       await insertOutboxTx(tx, delivery, 'DELIVERY_CANCELLED_V1', { reason: input.reason }, nowIso);
-      await recordCommand('CANCELLED');
+      await insertCommand('CANCELLED');
       await insertAuditTx(tx, {
         actorId: 'svc_saa9vi_shipping',
         actorRole: 'SERVICE',
@@ -588,10 +641,13 @@ export async function pgExecuteCancelCommand(
         timestamp: nowIso,
       });
       return {
-        deliveryId: delivery.id,
-        state: delivery.state,
-        outcome: 'CANCELLED' as const,
-        policyNote: 'Immediate cancel before rider acceptance.',
+        ok: {
+          idempotentReplay: false,
+          deliveryId: delivery.id,
+          state: delivery.state,
+          outcome: 'CANCELLED' as const,
+          policyNote: 'Immediate cancel before rider acceptance.',
+        },
       };
     }
 
@@ -617,7 +673,7 @@ export async function pgExecuteCancelCommand(
           })
           .where(eq(deliveriesTable.id, delivery.id));
       }
-      await recordCommand('CANCEL_REQUESTED');
+      await insertCommand('CANCEL_REQUESTED');
       await insertAuditTx(tx, {
         actorId: 'svc_saa9vi_shipping',
         actorRole: 'SERVICE',
@@ -631,10 +687,13 @@ export async function pgExecuteCancelCommand(
         timestamp: nowIso,
       });
       return {
-        deliveryId: delivery.id,
-        state: delivery.state,
-        outcome: 'CANCEL_REQUESTED' as const,
-        policyNote: 'Acknowledgement-first cancellation is pending ADR-017 amendment approval.',
+        ok: {
+          idempotentReplay: false,
+          deliveryId: delivery.id,
+          state: delivery.state,
+          outcome: 'CANCEL_REQUESTED' as const,
+          policyNote: 'Acknowledgement-first cancellation is pending ADR-017 amendment approval.',
+        },
       };
     }
 
@@ -650,7 +709,7 @@ export async function pgExecuteCancelCommand(
         nowIso
       );
     }
-    await recordCommand('CANCEL_REFUSED');
+    await insertCommand('CANCEL_REFUSED');
     await insertAuditTx(tx, {
       actorId: 'svc_saa9vi_shipping',
       actorRole: 'SERVICE',
@@ -664,12 +723,18 @@ export async function pgExecuteCancelCommand(
       timestamp: nowIso,
     });
     return {
-      deliveryId: delivery.id,
-      state: delivery.state,
-      outcome: 'CANCEL_REFUSED' as const,
-      policyNote: 'DELIVERY_CANCEL_REFUSED_V1 is proposed; confirm in frozen Stage 0 contract.',
+      ok: {
+        idempotentReplay: false,
+        deliveryId: delivery.id,
+        state: delivery.state,
+        outcome: 'CANCEL_REFUSED' as const,
+        policyNote: 'DELIVERY_CANCEL_REFUSED_V1 is proposed; confirm in frozen Stage 0 contract.',
+      },
     };
   });
+
+  if (txResult.error) throw txResult.error;
+  return txResult.ok!;
 }
 
 /**

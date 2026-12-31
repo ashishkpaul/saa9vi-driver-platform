@@ -352,18 +352,74 @@ export function executeCancelCommand(
   const input = parsed.data;
   const nowIso = new Date().toISOString();
 
-  return store.runTransaction((db) => {
+  const requestHash = sha256Hex(rawBodyForHash);
+
+  const txResult = store.runTransaction((db) => {
     const delivery = db.deliveries.find((d) => d.dispatchRequestId === input.dispatchRequestId);
     if (!delivery) {
-      throw new DomainError(404, 'DELIVERY_NOT_FOUND', `No delivery found for ${input.dispatchRequestId}.`);
+      return {
+        error: new DomainError(404, 'DELIVERY_NOT_FOUND', `No delivery found for ${input.dispatchRequestId}.`),
+      };
     }
 
     const commandId = genId('cmd');
+    const idempotencyKey = `cancel:${input.dispatchRequestId}`;
+    const existingCmd = db.commandInbox.find(
+      (c) => c.operation === 'cancel' && c.idempotencyKey === idempotencyKey
+    );
+
+    if (existingCmd) {
+      if (existingCmd.requestHashSha256 !== requestHash) {
+        appendAudit(db, {
+          actorId: 'svc_saa9vi_shipping',
+          actorRole: 'SERVICE',
+          action: 'IDEMPOTENCY_CONFLICT',
+          targetType: 'COMMAND',
+          targetId: idempotencyKey,
+          reason: 'Reused cancel idempotency key with different request body hash',
+          correlationId: input.correlationId ?? commandId,
+          summary: `Cancel command rejected for ${input.dispatchRequestId}: payload mismatch.`,
+          isOverride: false,
+          timestamp: nowIso,
+        });
+        return {
+          error: new DomainError(
+            409,
+            'IDEMPOTENCY_CONFLICT',
+            'Cancel command idempotency key was already used with a different request payload.'
+          ),
+        };
+      }
+
+      existingCmd.attempts += 1;
+      existingCmd.processedAt = nowIso;
+      const replayOutcome =
+        existingCmd.outcomeCode === 'CANCELLED' ||
+        existingCmd.outcomeCode === 'CANCEL_REQUESTED' ||
+        existingCmd.outcomeCode === 'CANCEL_REFUSED'
+          ? existingCmd.outcomeCode
+          : delivery.state === 'CANCELLED'
+            ? ('CANCELLED' as const)
+            : delivery.state === 'CANCEL_REQUESTED'
+              ? ('CANCEL_REQUESTED' as const)
+              : ('CANCEL_REFUSED' as const);
+
+      return {
+        ok: {
+          idempotentReplay: true,
+          deliveryId: delivery.id,
+          state: delivery.state,
+          outcome: replayOutcome,
+          policyNote: 'Idempotent replay; original cancellation outcome returned without duplicate events.',
+        },
+      };
+    }
+
     db.commandInbox.unshift({
       commandId,
       operation: 'cancel',
-      idempotencyKey: `cancel:${input.dispatchRequestId}`,
-      requestHashSha256: sha256Hex(rawBodyForHash),
+      idempotencyKey,
+      requestHashSha256: requestHash,
       signatureStatus,
       receivedAt: nowIso,
       processedAt: nowIso,
@@ -372,14 +428,17 @@ export function executeCancelCommand(
       attempts: 1,
     });
 
-    // Idempotent if already cancelled
+    // Already cancelled
     if (delivery.state === 'CANCELLED') {
       db.commandInbox[0].outcomeCode = 'CANCELLED';
       return {
-        deliveryId: delivery.id,
-        state: delivery.state,
-        outcome: 'CANCELLED' as const,
-        policyNote: 'Idempotent replay; delivery is already cancelled.',
+        ok: {
+          idempotentReplay: false,
+          deliveryId: delivery.id,
+          state: delivery.state,
+          outcome: 'CANCELLED' as const,
+          policyNote: 'Delivery is already cancelled.',
+        },
       };
     }
 
@@ -407,10 +466,13 @@ export function executeCancelCommand(
         timestamp: nowIso,
       });
       return {
-        deliveryId: delivery.id,
-        state: delivery.state,
-        outcome: 'CANCELLED' as const,
-        policyNote: 'Immediate cancel before rider acceptance.',
+        ok: {
+          idempotentReplay: false,
+          deliveryId: delivery.id,
+          state: delivery.state,
+          outcome: 'CANCELLED' as const,
+          policyNote: 'Immediate cancel before rider acceptance.',
+        },
       };
     }
 
@@ -440,10 +502,13 @@ export function executeCancelCommand(
         timestamp: nowIso,
       });
       return {
-        deliveryId: delivery.id,
-        state: delivery.state,
-        outcome: 'CANCEL_REQUESTED' as const,
-        policyNote: 'Acknowledgement-first cancellation is pending ADR-017 amendment approval.',
+        ok: {
+          idempotentReplay: false,
+          deliveryId: delivery.id,
+          state: delivery.state,
+          outcome: 'CANCEL_REQUESTED' as const,
+          policyNote: 'Acknowledgement-first cancellation is pending ADR-017 amendment approval.',
+        },
       };
     }
 
@@ -474,12 +539,18 @@ export function executeCancelCommand(
       timestamp: nowIso,
     });
     return {
-      deliveryId: delivery.id,
-      state: delivery.state,
-      outcome: 'CANCEL_REFUSED' as const,
-      policyNote: 'DELIVERY_CANCEL_REFUSED_V1 is proposed; confirm in frozen Stage 0 contract.',
+      ok: {
+        idempotentReplay: false,
+        deliveryId: delivery.id,
+        state: delivery.state,
+        outcome: 'CANCEL_REFUSED' as const,
+        policyNote: 'DELIVERY_CANCEL_REFUSED_V1 is proposed; confirm in frozen Stage 0 contract.',
+      },
     };
   });
+
+  if ('error' in txResult && txResult.error) throw txResult.error;
+  return txResult.ok!;
 }
 
 export function executeSetHandoverVerifierCommand(

@@ -15,6 +15,7 @@ import {
 import { sanitizeLogText } from '../src/lib/log-sanitize.ts';
 import { createApiRouter } from '../server/app.ts';
 import { LocalDurableStore } from '../server/store/db.ts';
+import { signPayloadHmacSha256 } from '../server/modules/signing/hmac.ts';
 
 function invokeMiddleware(
   middleware: ReturnType<typeof createFirebaseAuthMiddleware>,
@@ -294,5 +295,103 @@ describe('Auth mode, revocation policy, and demo guard', () => {
     assert.equal(clean.includes('topsecret'), false);
     assert.equal(clean.includes(fakeJwt), false);
     assert.equal(clean.includes('AIzaFakeKey123'), false);
+  });
+
+  it('rejects valid signed requests to all four integration endpoints while disabled (and clamps override in production)', async () => {
+    const prevNodeEnv = process.env['NODE_ENV'];
+    const prevAppMode = process.env['APP_MODE'];
+
+    const assertAllFourDisabled = async (router: express.Router, store: LocalDurableStore) => {
+      const before = store.read();
+      const beforeDeliveries = before.deliveries.length;
+      const beforeInbox = before.commandInbox.length;
+      const beforeOutbox = before.outbox.length;
+      const beforeAudit = before.audit.length;
+      const beforeReplay = Object.keys(before.seenSignatures).length;
+
+      const app = express();
+      app.use('/api', router);
+      const server = http.createServer(app);
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const addr = server.address();
+      if (!addr || typeof addr === 'string') {
+        server.close();
+        throw new Error('Unexpected test server address');
+      }
+
+      const nowTs = Math.floor(Date.now() / 1000);
+      const postSigned = async (urlPath: string, payload: Record<string, unknown>, offset: number) => {
+        const rawBody = JSON.stringify(payload);
+        const ts = nowTs + offset;
+        const sig = signPayloadHmacSha256(ts, rawBody);
+        return fetch(`http://127.0.0.1:${addr.port}${urlPath}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Timestamp': String(ts),
+            'X-Signature': sig,
+          },
+          body: rawBody,
+        });
+      };
+
+      try {
+        const createRes = await postSigned('/api/integration/v1/deliveries', { dispatchRequestId: 'dr_disabled_1' }, 0);
+        assert.equal(createRes.status, 503);
+        assert.equal(((await createRes.json()) as { error: { code: string } }).error.code, 'LIVE_INTEGRATION_DISABLED');
+
+        const cancelRes = await postSigned('/api/integration/v1/deliveries/cancel', { dispatchRequestId: 'FUL-8421:1', reason: 'Test cancel' }, 1);
+        assert.equal(cancelRes.status, 503);
+        assert.equal(((await cancelRes.json()) as { error: { code: string } }).error.code, 'LIVE_INTEGRATION_DISABLED');
+
+        const verifierRes = await postSigned('/api/integration/v1/handover-verifiers', { deliveryId: 'del_1001', verifierGeneration: 9 }, 2);
+        assert.equal(verifierRes.status, 503);
+        assert.equal(((await verifierRes.json()) as { error: { code: string } }).error.code, 'LIVE_INTEGRATION_DISABLED');
+
+        const readTs = nowTs + 3;
+        const readRes = await fetch(`http://127.0.0.1:${addr.port}/api/integration/v1/deliveries/del_1001`, {
+          method: 'GET',
+          headers: {
+            'X-Timestamp': String(readTs),
+            'X-Signature': signPayloadHmacSha256(readTs, ''),
+          },
+        });
+        assert.equal(readRes.status, 503);
+        assert.equal(((await readRes.json()) as { error: { code: string } }).error.code, 'LIVE_INTEGRATION_DISABLED');
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+
+      const after = store.read();
+      assert.equal(after.deliveries.length, beforeDeliveries);
+      assert.equal(after.commandInbox.length, beforeInbox);
+      assert.equal(after.outbox.length, beforeOutbox);
+      assert.equal(after.audit.length, beforeAudit);
+      assert.equal(Object.keys(after.seenSignatures).length, beforeReplay);
+    };
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'saa9vi-int-gate-'));
+    try {
+      const store = new LocalDurableStore(path.join(tmpDir, 'db.json'));
+
+      // Default non-production router has integration endpoints disabled
+      process.env['NODE_ENV'] = 'development';
+      process.env['APP_MODE'] = 'demo';
+      await assertAllFourDisabled(createApiRouter({ mode: 'local-store', store }), store);
+
+      // Production clamps even explicit allowIntegrationEndpointsForTests: true
+      process.env['NODE_ENV'] = 'production';
+      process.env['APP_MODE'] = 'demo';
+      await assertAllFourDisabled(
+        createApiRouter({ mode: 'local-store', store, allowIntegrationEndpointsForTests: true }),
+        store
+      );
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      if (prevNodeEnv === undefined) delete process.env['NODE_ENV'];
+      else process.env['NODE_ENV'] = prevNodeEnv;
+      if (prevAppMode === undefined) delete process.env['APP_MODE'];
+      else process.env['APP_MODE'] = prevAppMode;
+    }
   });
 });

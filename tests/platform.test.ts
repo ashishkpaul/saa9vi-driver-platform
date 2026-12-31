@@ -415,6 +415,48 @@ test('Cancel semantics, physical attempt separation, admin override, event dedup
       'late-cancel'
     );
     assert.equal(refused.outcome, 'CANCEL_REFUSED');
+    assert.equal(refused.idempotentReplay, false);
+
+    // Identical cancel retry replays without duplicating DELIVERY_CANCEL_REFUSED_V1 outbox event
+    const refusedReplay = executeCancelCommand(
+      store,
+      { schemaVersion: 1, dispatchRequestId: 'FUL-8421:1', reason: 'Late buyer cancel' },
+      'VALID',
+      'late-cancel'
+    );
+    assert.equal(refusedReplay.outcome, 'CANCEL_REFUSED');
+    assert.equal(refusedReplay.idempotentReplay, true);
+    const refusedOutbox = store
+      .read()
+      .outbox.filter((o) => o.deliveryId === 'del_1001' && o.envelope.event === 'DELIVERY_CANCEL_REFUSED_V1');
+    assert.equal(refusedOutbox.length, 1);
+    const cancelCmd = store
+      .read()
+      .commandInbox.find((c) => c.operation === 'cancel' && c.idempotencyKey === 'cancel:FUL-8421:1')!;
+    const originalCancelHash = cancelCmd.requestHashSha256;
+    assert.equal(cancelCmd.attempts, 2);
+
+    // Mismatched cancel payload with same key throws 409 IDEMPOTENCY_CONFLICT and preserves original hash
+    assert.throws(
+      () =>
+        executeCancelCommand(
+          store,
+          { schemaVersion: 1, dispatchRequestId: 'FUL-8421:1', reason: 'Different cancel reason' },
+          'VALID',
+          'late-cancel-different'
+        ),
+      (err: unknown) => {
+        const domainErr = err as { statusCode?: number; code?: string };
+        return domainErr.statusCode === 409 && domainErr.code === 'IDEMPOTENCY_CONFLICT';
+      }
+    );
+    const cancelCmdAfterConflict = store
+      .read()
+      .commandInbox.find((c) => c.operation === 'cancel' && c.idempotencyKey === 'cancel:FUL-8421:1')!;
+    assert.equal(cancelCmdAfterConflict.requestHashSha256, originalCancelHash);
+    assert.ok(
+      store.read().audit.some((a) => a.action === 'IDEMPOTENCY_CONFLICT' && a.targetId === 'cancel:FUL-8421:1')
+    );
 
     // Physical failed attempt increments physicalAttemptCount without changing wrongCodeAttemptCount
     const prevWrong = store.read().deliveries.find((d) => d.id === 'del_1001')!.wrongCodeAttemptCount;
