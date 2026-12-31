@@ -1,0 +1,2934 @@
+ashish@todo:/mnt/120G/prod/lcos
+$ git show bffcbece34aa019a3976cd8ca26064a5b574b2cb
+commit bffcbece34aa019a3976cd8ca26064a5b574b2cb
+Author: Claude <noreply@anthropic.com>
+Date:   Thu Dec 31 07:40:51 2026 +0530
+
+    feat(dispatch): PR C2a persistence and eligibility for local-hub dispatch
+    
+    Adds the DispatchRequest, DispatchSellerEnrolment and DispatchAuditEntry tables (one
+    generated migration), the local-hub eligibility guard that replaces PR B's unconditional
+    refusal, atomic creation of the request row in the Fulfillment's own transaction, and a
+    row-level conditional update that decides a cancel-versus-send race.
+    
+    Still inert in production: the global switch stays off, nothing can enrol a seller or
+    enable a zone, no drop-coordinate source exists, and there is no job, worker, provider
+    call, route, event subscriber, environment variable or Dashboard page (those are C2b
+    and later).
+    
+    The seller pickup point reaches dispatch through a dependency-free PICKUP_POINT_READER
+    seam in fulfilment-contracts, so neither plugin imports the other.
+    
+    Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+    Claude-Session: https://claude.ai/code/session_01YB4uRgywN3UwNdrRsAuPY6
+
+diff --git a/apps/server/src/migrations/1798664443648-dispatch-request-enrolment-audit.ts b/apps/server/src/migrations/1798664443648-dispatch-request-enrolment-audit.ts
+new file mode 100644
+index 0000000..2b4116f
+--- /dev/null
++++ b/apps/server/src/migrations/1798664443648-dispatch-request-enrolment-audit.ts
+@@ -0,0 +1,29 @@
++import {MigrationInterface, QueryRunner} from "typeorm";
++
++export class DispatchRequestEnrolmentAudit1798664443648 implements MigrationInterface {
++
++   public async up(queryRunner: QueryRunner): Promise<any> {
++        await queryRunner.query(`CREATE TABLE "dispatch_seller_enrolment" ("createdAt" TIMESTAMP NOT NULL DEFAULT now(), "updatedAt" TIMESTAMP NOT NULL DEFAULT now(), "optedInAt" TIMESTAMP, "approvedAt" TIMESTAMP, "suspendedAt" TIMESTAMP, "id" SERIAL NOT NULL, "channelId" integer NOT NULL, "optedInByUserId" integer, "approvedByUserId" integer, "suspendedByUserId" integer, CONSTRAINT "PK_09fd1a18b663b91f1020340a205" PRIMARY KEY ("id"))`, undefined);
++        await queryRunner.query(`CREATE UNIQUE INDEX "UQ_dispatch_seller_enrolment_channel" ON "dispatch_seller_enrolment" ("channelId") `, undefined);
++        await queryRunner.query(`CREATE TABLE "dispatch_audit_entry" ("createdAt" TIMESTAMP NOT NULL DEFAULT now(), "updatedAt" TIMESTAMP NOT NULL DEFAULT now(), "subject" character varying(32) NOT NULL, "action" character varying(32) NOT NULL, "previousValue" character varying(64), "newValue" character varying(64), "reason" character varying(500), "id" SERIAL NOT NULL, "channelId" integer NOT NULL, "actorUserId" integer, CONSTRAINT "PK_9cc90739324f1aa8ca4bcb39a82" PRIMARY KEY ("id"))`, undefined);
++        await queryRunner.query(`CREATE INDEX "IDX_dispatch_audit_entry_channel" ON "dispatch_audit_entry" ("channelId") `, undefined);
++        await queryRunner.query(`CREATE TABLE "dispatch_request" ("createdAt" TIMESTAMP NOT NULL DEFAULT now(), "updatedAt" TIMESTAMP NOT NULL DEFAULT now(), "dispatchRequestId" character varying(64) NOT NULL, "attempt" integer NOT NULL DEFAULT '1', "provider" character varying(64) NOT NULL, "state" character varying(16) NOT NULL DEFAULT 'QUEUED', "sendAttempts" integer NOT NULL DEFAULT '0', "lockedUntil" TIMESTAMP, "providerReference" character varying(128), "lastErrorCode" character varying(64), "zoneCode" character varying(64) NOT NULL, "maxDistanceKm" integer NOT NULL, "distanceMetres" integer NOT NULL, "acceptanceWindowMinutes" integer NOT NULL, "maxDeliveryAttempts" integer NOT NULL, "pincodeAllowlist" character varying(6) array NOT NULL DEFAULT '{}', "id" SERIAL NOT NULL, "fulfillmentId" integer NOT NULL, "channelId" integer NOT NULL, "orderId" integer NOT NULL, CONSTRAINT "PK_29811f02d455b1286b2b78debfe" PRIMARY KEY ("id"))`, undefined);
++        await queryRunner.query(`CREATE INDEX "IDX_dispatch_request_channel" ON "dispatch_request" ("channelId") `, undefined);
++        await queryRunner.query(`CREATE INDEX "IDX_dispatch_request_state" ON "dispatch_request" ("state") `, undefined);
++        await queryRunner.query(`CREATE UNIQUE INDEX "UQ_dispatch_request_fulfillment_attempt" ON "dispatch_request" ("fulfillmentId", "attempt") `, undefined);
++        await queryRunner.query(`CREATE UNIQUE INDEX "UQ_dispatch_request_dispatch_request_id" ON "dispatch_request" ("dispatchRequestId") `, undefined);
++   }
++
++   public async down(queryRunner: QueryRunner): Promise<any> {
++        await queryRunner.query(`DROP INDEX "public"."UQ_dispatch_request_dispatch_request_id"`, undefined);
++        await queryRunner.query(`DROP INDEX "public"."UQ_dispatch_request_fulfillment_attempt"`, undefined);
++        await queryRunner.query(`DROP INDEX "public"."IDX_dispatch_request_state"`, undefined);
++        await queryRunner.query(`DROP INDEX "public"."IDX_dispatch_request_channel"`, undefined);
++        await queryRunner.query(`DROP TABLE "dispatch_request"`, undefined);
++        await queryRunner.query(`DROP INDEX "public"."IDX_dispatch_audit_entry_channel"`, undefined);
++        await queryRunner.query(`DROP TABLE "dispatch_audit_entry"`, undefined);
++        await queryRunner.query(`DROP INDEX "public"."UQ_dispatch_seller_enrolment_channel"`, undefined);
++        await queryRunner.query(`DROP TABLE "dispatch_seller_enrolment"`, undefined);
++   }
++
++}
+diff --git a/apps/server/src/plugins/fulfilment-contracts/index.ts b/apps/server/src/plugins/fulfilment-contracts/index.ts
+index 3b4ccef..571dfa4 100644
+--- a/apps/server/src/plugins/fulfilment-contracts/index.ts
++++ b/apps/server/src/plugins/fulfilment-contracts/index.ts
+@@ -27,3 +27,4 @@ export {
+     DispatchRefusalCode,
+     ParseResult,
+ } from './dispatch-receipt';
++export { PICKUP_POINT_READER, PickupPointReader, PickupPointView } from './pickup-point-reader';
+diff --git a/apps/server/src/plugins/fulfilment-contracts/pickup-point-reader.ts b/apps/server/src/plugins/fulfilment-contracts/pickup-point-reader.ts
+new file mode 100644
+index 0000000..00652aa
+--- /dev/null
++++ b/apps/server/src/plugins/fulfilment-contracts/pickup-point-reader.ts
+@@ -0,0 +1,36 @@
++/**
++ * The seam through which `FulfilmentDispatchPlugin` reads a seller's pickup point without importing
++ * `SellerMarketplacePlugin` (ADR-020 section 3; an architecture spec forbids that import in both directions).
++ *
++ * `SellerMarketplacePlugin` provides an implementation under `PICKUP_POINT_READER`; the dispatch plugin looks it up
++ * by this token. Dependency-free on purpose (see `index.ts`): plain types only, no framework import.
++ *
++ * The view is a plain copy of what dispatch may use. It carries personal data (contact name, phone, address), so a
++ * caller must never log it or put it in an error message.
++ */
++export const PICKUP_POINT_READER = Symbol('fulfilment-contracts.pickup-point-reader');
++
++export interface PickupPointView {
++    /** Contact name shown to the rider. */
++    name: string;
++    /** E.164 phone number. */
++    phone: string;
++    /** One to five non-empty address lines. */
++    addressLines: string[];
++    /** Six-digit pincode. */
++    pincode: string;
++    latitude: number;
++    longitude: number;
++}
++
++export interface PickupPointReader {
++    /**
++     * The usable pickup point of the seller that owns `channelId`, or `null` when there is none: no profile, an
++     * incomplete one, no captured coordinates, or a seller who may not trade. `null` always means "not usable",
++     * never "unknown", so the caller fails closed.
++     *
++     * @param ctx the active request context (typed `unknown` to stay framework-free); an implementation reads
++     *            through it so the read joins the caller's transaction.
++     */
++    readPickupPoint(ctx: unknown, channelId: string | number): Promise<PickupPointView | null>;
++}
+diff --git a/apps/server/src/plugins/fulfilment-dispatch/constants.ts b/apps/server/src/plugins/fulfilment-dispatch/constants.ts
+index ca26b25..36b23ef 100644
+--- a/apps/server/src/plugins/fulfilment-dispatch/constants.ts
++++ b/apps/server/src/plugins/fulfilment-dispatch/constants.ts
+@@ -1,2 +1,5 @@
+ export const FULFILMENT_DISPATCH_PLUGIN_OPTIONS = Symbol('FULFILMENT_DISPATCH_PLUGIN_OPTIONS');
+ export const loggerCtx = 'FulfilmentDispatchPlugin';
++
++/** Provider (and Fulfillment handler) code of the Saa9vi local-hub lane (ADR-017 section 2). */
++export const LOCAL_HUB_PROVIDER = 'local-hub';
+diff --git a/apps/server/src/plugins/fulfilment-dispatch/dispatch-eligibility.service.ts b/apps/server/src/plugins/fulfilment-dispatch/dispatch-eligibility.service.ts
+new file mode 100644
+index 0000000..14da388
+--- /dev/null
++++ b/apps/server/src/plugins/fulfilment-dispatch/dispatch-eligibility.service.ts
+@@ -0,0 +1,110 @@
++import { Inject, Injectable } from '@nestjs/common';
++import { DEFAULT_CHANNEL_CODE } from '@vendure/common/lib/shared-constants';
++import { Order, RequestContext, TransactionalConnection } from '@vendure/core';
++import { ModuleRef } from '@nestjs/core';
++
++import { PICKUP_POINT_READER, PickupPointReader, PickupPointView } from '../fulfilment-contracts';
++import { FULFILMENT_DISPATCH_PLUGIN_OPTIONS, LOCAL_HUB_PROVIDER } from './constants';
++import { missingDropCoordinateResolver } from './drop-coordinate-resolver';
++import { DispatchSellerEnrolment } from './entities/dispatch-seller-enrolment.entity';
++import { DispatchZoneConfig } from './entities/dispatch-zone-config.entity';
++import { decideEligibility, EligibilityDecision, EligibilityReason } from './eligibility/eligibility';
++import { buildDispatchCreateRequest } from './eligibility/payload-builder';
++import { FulfilmentDispatchPluginOptions } from './types';
++
++export type EligibilityResult =
++    | (Extract<EligibilityDecision, { ok: true }> & { orderId: Order['id'] })
++    | { ok: false; reason: EligibilityReason; payloadErrors?: string[] };
++
++/** Placeholders used only to prove the payload is valid before the real ids exist (they never leave this service). */
++const VALIDATION_REQUEST_ID = 'dr_validation_only';
++const VALIDATION_FULFILLMENT_ID = 'pending';
++
++/**
++ * Gathers the facts for a dispatch eligibility decision and applies `decideEligibility`. Read-only: it never writes,
++ * never calls a provider, and never logs. The Channel is the active context's, which Vendure has already proved
++ * contains the Order (`getOrdersFromLines`), so a request cannot name another seller's Channel.
++ *
++ * Cheapest first: when the global switch is off, or the Channel is not a seller's, it stops before reading anything.
++ */
++@Injectable()
++export class DispatchEligibilityService {
++    constructor(
++        private readonly connection: TransactionalConnection,
++        private readonly moduleRef: ModuleRef,
++        @Inject(FULFILMENT_DISPATCH_PLUGIN_OPTIONS) private readonly options: FulfilmentDispatchPluginOptions,
++    ) {}
++
++    async evaluate(ctx: RequestContext, orders: Order[], itemCount: number): Promise<EligibilityResult> {
++        const dispatchEnabled = this.options.enabled === true;
++        const channel = ctx.channel;
++        const channelIsSeller = channel.code !== DEFAULT_CHANNEL_CODE && channel.sellerId != null;
++        const base = { dispatchEnabled, channelIsSeller, orderCount: orders.length };
++
++        if (!dispatchEnabled || !channelIsSeller || orders.length !== 1) {
++            return this.finish(decideEligibility({ ...base, enabledZones: [], enrolment: null, pickup: null, dropPincode: null, dropCoordinate: null }));
++        }
++        const order = orders[0];
++
++        const zones = await this.connection.getRepository(ctx, DispatchZoneConfig).find({
++            where: { channelId: ctx.channelId, provider: LOCAL_HUB_PROVIDER, enabled: true },
++            order: { zoneCode: 'ASC' },
++        });
++        const enrolment = await this.connection.getRepository(ctx, DispatchSellerEnrolment).findOne({ where: { channelId: ctx.channelId } });
++        const pickup = await this.readPickup(ctx);
++        const dropPincode = (order.shippingAddress?.postalCode ?? '').trim() || null;
++        const resolver = this.options.dropCoordinateResolver ?? missingDropCoordinateResolver;
++        const dropCoordinate = await resolver.resolve(ctx, order);
++
++        const decision = decideEligibility({
++            ...base,
++            enabledZones: zones.map(z => ({
++                zoneCode: z.zoneCode,
++                pincodeAllowlist: z.pincodeAllowlist,
++                maxDistanceKm: z.maxDistanceKm,
++                acceptanceWindowMinutes: z.acceptanceWindowMinutes,
++                maxDeliveryAttempts: z.maxDeliveryAttempts,
++            })),
++            enrolment: enrolment
++                ? { optedInAt: enrolment.optedInAt, approvedAt: enrolment.approvedAt, suspendedAt: enrolment.suspendedAt }
++                : null,
++            pickup,
++            dropPincode,
++            dropCoordinate,
++        });
++        if (!decision.ok) return this.finish(decision);
++
++        // Step 9: the payload must satisfy the C1 contract validator before anything is created.
++        const built = buildDispatchCreateRequest({
++            dispatchRequestId: VALIDATION_REQUEST_ID,
++            fulfillmentId: VALIDATION_FULFILLMENT_ID,
++            orderId: order.id as string | number,
++            pickup: pickup as PickupPointView,
++            drop: order.shippingAddress ?? {},
++            dropCoordinate: dropCoordinate as NonNullable<typeof dropCoordinate>,
++            itemCount,
++            acceptanceWindowMinutes: decision.zone.acceptanceWindowMinutes,
++            maxDeliveryAttempts: decision.zone.maxDeliveryAttempts,
++            requestedAt: new Date(),
++        });
++        if (!built.ok) return { ok: false, reason: 'PAYLOAD_INVALID', payloadErrors: built.errors };
++        return { ...decision, orderId: order.id };
++    }
++
++    /** Used only where no check can have passed yet, so the decision is always a refusal. */
++    private finish(decision: EligibilityDecision): EligibilityResult {
++        if (decision.ok) throw new Error('Unreachable: eligibility cannot pass before its facts are read.');
++        return decision;
++    }
++
++    /** The seller-marketplace implementation is found by token, never imported. No implementation means no pickup point. */
++    private async readPickup(ctx: RequestContext): Promise<PickupPointView | null> {
++        let reader: PickupPointReader;
++        try {
++            reader = this.moduleRef.get<PickupPointReader>(PICKUP_POINT_READER, { strict: false });
++        } catch {
++            return null;
++        }
++        return reader.readPickupPoint(ctx, ctx.channelId);
++    }
++}
+diff --git a/apps/server/src/plugins/fulfilment-dispatch/dispatch-enrolment.service.ts b/apps/server/src/plugins/fulfilment-dispatch/dispatch-enrolment.service.ts
+new file mode 100644
+index 0000000..098c6de
+--- /dev/null
++++ b/apps/server/src/plugins/fulfilment-dispatch/dispatch-enrolment.service.ts
+@@ -0,0 +1,96 @@
++import { Injectable } from '@nestjs/common';
++import { ID, RequestContext, TransactionalConnection } from '@vendure/core';
++
++import { DispatchAuditEntry } from './entities/dispatch-audit-entry.entity';
++import { DispatchSellerEnrolment } from './entities/dispatch-seller-enrolment.entity';
++
++export type EnrolmentAction = 'OPTED_IN' | 'APPROVED' | 'SUSPENDED' | 'REINSTATED';
++
++/**
++ * A seller Channel's standing in the dispatch pilot (ADR-017 section 8 item 2). Service level only: **no API,
++ * resolver or Dashboard calls it yet** (the seller and operator surfaces are a later, separately approved PR), so
++ * nothing can enrol a seller in production. Every change writes a `DispatchAuditEntry` in the same transaction;
++ * repeating a change that is already in force changes nothing and writes nothing.
++ */
++@Injectable()
++export class DispatchEnrolmentService {
++    constructor(private readonly connection: TransactionalConnection) {}
++
++    optIn(ctx: RequestContext, channelId: ID, reason?: string) {
++        return this.change(ctx, channelId, 'OPTED_IN', reason);
++    }
++    approve(ctx: RequestContext, channelId: ID, reason?: string) {
++        return this.change(ctx, channelId, 'APPROVED', reason);
++    }
++    suspend(ctx: RequestContext, channelId: ID, reason?: string) {
++        return this.change(ctx, channelId, 'SUSPENDED', reason);
++    }
++    reinstate(ctx: RequestContext, channelId: ID, reason?: string) {
++        return this.change(ctx, channelId, 'REINSTATED', reason);
++    }
++
++    private async change(ctx: RequestContext, channelId: ID, action: EnrolmentAction, reason?: string): Promise<DispatchSellerEnrolment> {
++        return this.connection.withTransaction(ctx, async txCtx => {
++            const repo = this.connection.getRepository(txCtx, DispatchSellerEnrolment);
++            let row = await repo.findOne({ where: { channelId } });
++            if (!row) {
++                row = new DispatchSellerEnrolment({
++                    channelId,
++                    optedInAt: null,
++                    optedInByUserId: null,
++                    approvedAt: null,
++                    approvedByUserId: null,
++                    suspendedAt: null,
++                    suspendedByUserId: null,
++                });
++            }
++            const actor = txCtx.activeUserId ?? null;
++            const now = new Date();
++            const before = describe(row);
++            switch (action) {
++                case 'OPTED_IN':
++                    if (row.optedInAt) return row;
++                    row.optedInAt = now;
++                    row.optedInByUserId = actor;
++                    break;
++                case 'APPROVED':
++                    if (row.approvedAt) return row;
++                    row.approvedAt = now;
++                    row.approvedByUserId = actor;
++                    break;
++                case 'SUSPENDED':
++                    if (row.suspendedAt) return row;
++                    row.suspendedAt = now;
++                    row.suspendedByUserId = actor;
++                    break;
++                case 'REINSTATED':
++                    if (!row.suspendedAt) return row;
++                    row.suspendedAt = null;
++                    row.suspendedByUserId = null;
++                    break;
++            }
++            const saved = await repo.save(row);
++            await this.connection.getRepository(txCtx, DispatchAuditEntry).save(
++                new DispatchAuditEntry({
++                    channelId,
++                    subject: 'ENROLMENT',
++                    action,
++                    actorUserId: actor,
++                    previousValue: before,
++                    newValue: describe(saved),
++                    reason: reason ? reason.slice(0, 500) : null,
++                }),
++            );
++            return saved;
++        });
++    }
++}
++
++/** A compact status word for the audit trail. Never a name or a free-text value. */
++function describe(row: DispatchSellerEnrolment): string {
++    if (row.suspendedAt) return 'SUSPENDED';
++    if (row.optedInAt && row.approvedAt) return 'ACTIVE';
++    if (row.optedInAt) return 'OPTED_IN';
++    if (row.approvedAt) return 'APPROVED_ONLY';
++    return 'NONE';
++}
+diff --git a/apps/server/src/plugins/fulfilment-dispatch/dispatch-request-state.ts b/apps/server/src/plugins/fulfilment-dispatch/dispatch-request-state.ts
+new file mode 100644
+index 0000000..41e916a
+--- /dev/null
++++ b/apps/server/src/plugins/fulfilment-dispatch/dispatch-request-state.ts
+@@ -0,0 +1,32 @@
++import { DispatchStatus } from './dispatch-status';
++
++/**
++ * Lifecycle of a `DispatchRequest` (ADR-017 section 8 item 8, DEC-106). This is the dispatch system's own record
++ * of one dispatch attempt; `Fulfillment.customFields.dispatchStatus` is the seller-visible summary of it.
++ *
++ * - `QUEUED`: waiting to be sent (also between retries). A person may still cancel it.
++ * - `SENDING`: a worker holds the claim and a provider call is (or may be) in flight. A person cannot cancel it.
++ * - `ACCEPTED`: the provider durably accepted the request (DEC-106). Rider acceptance never changes this.
++ * - `FAILED`: not accepted and will not be retried. An operator resolves it.
++ * - `CANCELLED`: cancelled while still `QUEUED`; nothing was or will be sent.
++ */
++export const DISPATCH_REQUEST_STATES = ['QUEUED', 'SENDING', 'ACCEPTED', 'FAILED', 'CANCELLED'] as const;
++export type DispatchRequestState = (typeof DISPATCH_REQUEST_STATES)[number];
++
++/**
++ * What the seller sees. `SENDING` is shown as `QUEUED`: from the seller's side the dispatch has not been accepted
++ * yet. `CANCELLED` keeps the last status (`QUEUED`), as PR B's consistency table already allows.
++ * `CANCEL_REQUESTED` has no request state of its own in C2a: it is recorded on the Fulfillment by PR D.
++ */
++export function dispatchStatusFor(state: DispatchRequestState): DispatchStatus {
++    switch (state) {
++        case 'QUEUED':
++        case 'SENDING':
++        case 'CANCELLED':
++            return 'QUEUED';
++        case 'ACCEPTED':
++            return 'ACCEPTED';
++        case 'FAILED':
++            return 'FAILED';
++    }
++}
+diff --git a/apps/server/src/plugins/fulfilment-dispatch/dispatch-request.repository.ts b/apps/server/src/plugins/fulfilment-dispatch/dispatch-request.repository.ts
+new file mode 100644
+index 0000000..aaa11b2
+--- /dev/null
++++ b/apps/server/src/plugins/fulfilment-dispatch/dispatch-request.repository.ts
+@@ -0,0 +1,35 @@
++import { ID } from '@vendure/core';
++import { EntityManager } from 'typeorm';
++
++import { DispatchRequest } from './entities/dispatch-request.entity';
++
++/**
++ * The two conditional updates that decide a cancel-versus-send race (PR C2a, owner-approved design D3).
++ *
++ * Both are a single `UPDATE ... WHERE state = 'QUEUED'` on the same row. PostgreSQL takes a row lock for the
++ * first one, the second waits for that transaction to finish, then re-checks its `WHERE` and finds the row no longer
++ * `QUEUED`. Exactly one of them changes the row, however the two interleave. They take an `EntityManager` so they
++ * run inside whatever transaction the caller holds, and so the race test can drive them from two real connections.
++ */
++
++export type CancelOutcome = 'CANCELLED' | 'NOT_QUEUED' | 'MISSING';
++
++/** A person cancels: `QUEUED -> CANCELLED`. `MISSING` (no row) is reported apart so the caller can fail closed. */
++export async function cancelIfQueued(manager: EntityManager, fulfillmentId: ID): Promise<CancelOutcome> {
++    const repo = manager.getRepository(DispatchRequest);
++    const result = await repo.update({ fulfillmentId, state: 'QUEUED' } as never, { state: 'CANCELLED' });
++    if ((result.affected ?? 0) > 0) return 'CANCELLED';
++    const exists = await repo.count({ where: { fulfillmentId } as never });
++    return exists > 0 ? 'NOT_QUEUED' : 'MISSING';
++}
++
++/** The worker claims a request to send it: `QUEUED -> SENDING`, taking a lease and counting the attempt. */
++export async function claimIfQueued(manager: EntityManager, dispatchRequestId: string, lockedUntil: Date): Promise<boolean> {
++    const result = await manager
++        .createQueryBuilder()
++        .update(DispatchRequest)
++        .set({ state: 'SENDING', lockedUntil, sendAttempts: () => '"sendAttempts" + 1' })
++        .where({ dispatchRequestId, state: 'QUEUED' })
++        .execute();
++    return (result.affected ?? 0) > 0;
++}
+diff --git a/apps/server/src/plugins/fulfilment-dispatch/dispatch-request.service.ts b/apps/server/src/plugins/fulfilment-dispatch/dispatch-request.service.ts
+new file mode 100644
+index 0000000..9fef442
+--- /dev/null
++++ b/apps/server/src/plugins/fulfilment-dispatch/dispatch-request.service.ts
+@@ -0,0 +1,97 @@
++import { Injectable } from '@nestjs/common';
++import { Fulfillment, ID, Order, RequestContext, TransactionalConnection } from '@vendure/core';
++import { randomUUID } from 'node:crypto';
++
++import { LOCAL_HUB_PROVIDER } from './constants';
++import { DispatchEligibilityService } from './dispatch-eligibility.service';
++import { cancelIfQueued, claimIfQueued } from './dispatch-request.repository';
++import { DispatchRequest } from './entities/dispatch-request.entity';
++import { ELIGIBILITY_MESSAGES } from './eligibility/eligibility';
++
++/** Shown to a person who cancels a Fulfillment whose request a worker is sending right now. */
++export const CANCEL_WHILE_SENDING_REFUSED =
++    'This delivery is being sent to the provider right now. Wait for it to be confirmed, then request cancellation.';
++
++/** Shown when a `local-hub` Fulfillment has no dispatch record. It fails closed: nothing is cancelled on a guess. */
++export const CANCEL_WITHOUT_RECORD_REFUSED =
++    'This delivery has no dispatch record, so it cannot be cancelled manually. Contact support.';
++
++/**
++ * Owns the `DispatchRequest` rows (PR C2a). It creates them atomically with the Fulfillment and decides the
++ * cancel-versus-send race. It never calls a provider and never enqueues a job; both arrive with the worker (PR C2b).
++ */
++@Injectable()
++export class DispatchRequestService {
++    constructor(
++        private readonly connection: TransactionalConnection,
++        private readonly eligibility: DispatchEligibilityService,
++    ) {}
++
++    /**
++     * Creates the request row inside the transaction that is creating the Fulfillment. The decision is made again
++     * here, from the same transaction's data, and a refusal **throws**: a thrown error rolls the whole mutation
++     * back, so a Fulfillment can never exist without its request row. The guard in `createFulfillment` has just
++     * accepted the same facts, so this refuses only if something changed in between.
++     */
++    async createForFulfillment(ctx: RequestContext, fulfillment: Fulfillment, orders: Order[]): Promise<DispatchRequest> {
++        const existing = await this.connection.getRepository(ctx, DispatchRequest).findOne({ where: { fulfillmentId: fulfillment.id, attempt: 1 } });
++        if (existing) return existing;
++
++        const withLines = await this.connection
++            .getRepository(ctx, Fulfillment)
++            .findOne({ where: { id: fulfillment.id }, relations: { lines: true } });
++        const itemCount = (withLines?.lines ?? []).reduce((n, l) => n + l.quantity, 0);
++
++        const result = await this.eligibility.evaluate(ctx, orders, itemCount);
++        if (!result.ok) {
++            throw new Error(ELIGIBILITY_MESSAGES[result.reason]);
++        }
++        return this.connection.getRepository(ctx, DispatchRequest).save(
++            new DispatchRequest({
++                dispatchRequestId: `dr_${randomUUID()}`,
++                fulfillmentId: fulfillment.id,
++                attempt: 1,
++                channelId: ctx.channelId,
++                orderId: result.orderId,
++                provider: LOCAL_HUB_PROVIDER,
++                state: 'QUEUED',
++                sendAttempts: 0,
++                lockedUntil: null,
++                providerReference: null,
++                lastErrorCode: null,
++                zoneCode: result.zone.zoneCode,
++                maxDistanceKm: result.effectiveMaxDistanceKm,
++                distanceMetres: result.distanceMetres,
++                acceptanceWindowMinutes: result.zone.acceptanceWindowMinutes,
++                maxDeliveryAttempts: result.zone.maxDeliveryAttempts,
++                pincodeAllowlist: [...result.zone.pincodeAllowlist].sort(),
++            }),
++        );
++    }
++
++    /**
++     * A person cancels a `QUEUED` Fulfillment: `true` to allow, or the reason to refuse. Runs inside the cancel
++     * transaction, so the row change commits or rolls back with the Fulfillment's.
++     */
++    async cancelQueuedForPerson(ctx: RequestContext, fulfillmentId: ID): Promise<true | string> {
++        const manager = this.connection.getRepository(ctx, DispatchRequest).manager;
++        const outcome = await cancelIfQueued(manager, fulfillmentId);
++        switch (outcome) {
++            case 'CANCELLED':
++                return true;
++            case 'NOT_QUEUED':
++                return CANCEL_WHILE_SENDING_REFUSED;
++            case 'MISSING':
++                return CANCEL_WITHOUT_RECORD_REFUSED;
++        }
++    }
++
++    /** The worker's claim (used by PR C2b; here so the exclusion is proved against the real SQL). */
++    async claimForSending(ctx: RequestContext, dispatchRequestId: string, lockedUntil: Date): Promise<boolean> {
++        return claimIfQueued(this.connection.getRepository(ctx, DispatchRequest).manager, dispatchRequestId, lockedUntil);
++    }
++
++    async findByFulfillment(ctx: RequestContext, fulfillmentId: ID): Promise<DispatchRequest | null> {
++        return this.connection.getRepository(ctx, DispatchRequest).findOne({ where: { fulfillmentId, attempt: 1 } });
++    }
++}
+diff --git a/apps/server/src/plugins/fulfilment-dispatch/drop-coordinate-resolver.ts b/apps/server/src/plugins/fulfilment-dispatch/drop-coordinate-resolver.ts
+new file mode 100644
+index 0000000..bd9bb94
+--- /dev/null
++++ b/apps/server/src/plugins/fulfilment-dispatch/drop-coordinate-resolver.ts
+@@ -0,0 +1,26 @@
++import type { DispatchCoordSource } from '../fulfilment-contracts';
++
++/**
++ * Where a buyer's drop coordinate comes from. **No source exists yet** (no buyer pin, no geocoder; the choice is an
++ * open Legal-gated decision), so the production default always answers "missing" and every real order fails closed
++ * with `COORDINATES_MISSING` (owner decision, 30 Dec 2026). The seam is here so that decision, when taken, is one
++ * implementation and not a rewrite of the guard, and so tests can supply fixture coordinates.
++ *
++ * It receives the active context and the Order as opaque values (`unknown`) so this file stays free of framework
++ * types; a real implementation narrows them.
++ */
++export interface ResolvedDropCoordinate {
++    latitude: number;
++    longitude: number;
++    coordSource: DispatchCoordSource;
++}
++
++export interface DropCoordinateResolver {
++    /** The drop coordinate for an Order, or `null` when there is none. `null` always fails closed. */
++    resolve(ctx: unknown, order: unknown): Promise<ResolvedDropCoordinate | null>;
++}
++
++/** Production default: there is no source, so there is never a coordinate. */
++export const missingDropCoordinateResolver: DropCoordinateResolver = {
++    resolve: async () => null,
++};
+diff --git a/apps/server/src/plugins/fulfilment-dispatch/eligibility/eligibility.ts b/apps/server/src/plugins/fulfilment-dispatch/eligibility/eligibility.ts
+new file mode 100644
+index 0000000..ebd182c
+--- /dev/null
++++ b/apps/server/src/plugins/fulfilment-dispatch/eligibility/eligibility.ts
+@@ -0,0 +1,155 @@
++import type { PickupPointView } from '../../fulfilment-contracts';
++
++/**
++ * The pure eligibility decision for a platform-dispatched Fulfillment (ADR-017 section 8 items 1 to 3, DEC-101
++ * Amendment 1). No database, no framework, no clock: the service gathers the facts and this function decides, so
++ * the whole decision table is unit-testable.
++ *
++ * Checks run cheapest first and stop at the first failure. The reasons are stable codes. A message built from one
++ * never contains a name, phone, address or coordinate.
++ */
++
++/** Platform-wide ceiling on a trip (ADR-017 section 8 item 1): a zone may lower it, never raise it. */
++export const HARD_MAX_DISTANCE_KM = 7;
++
++export const ELIGIBILITY_REASONS = [
++    'DISPATCH_DISABLED',
++    'NOT_A_SELLER_CHANNEL',
++    'SINGLE_ORDER_REQUIRED',
++    'NO_ENABLED_ZONE',
++    'NOT_OPTED_IN',
++    'NOT_APPROVED',
++    'SUSPENDED',
++    'PICKUP_INCOMPLETE',
++    'PICKUP_PINCODE_NOT_ALLOWED',
++    'DROP_PINCODE_NOT_ALLOWED',
++    'PINCODES_IN_DIFFERENT_ZONES',
++    'COORDINATES_MISSING',
++    'OUT_OF_RANGE',
++    'PAYLOAD_INVALID',
++] as const;
++export type EligibilityReason = (typeof ELIGIBILITY_REASONS)[number];
++
++/** Shown to the seller when creation is refused. Plain language, no personal data, no internal detail. */
++export const ELIGIBILITY_MESSAGES: Record<EligibilityReason, string> = {
++    DISPATCH_DISABLED: 'Local hub delivery is not available yet. Choose another fulfilment method.',
++    NOT_A_SELLER_CHANNEL: 'Local hub delivery can only be arranged from a seller shop. Switch to the seller Channel.',
++    SINGLE_ORDER_REQUIRED: 'Local hub delivery can only be arranged for the items of one order at a time.',
++    NO_ENABLED_ZONE: 'Local hub delivery is not switched on for your shop. Choose another fulfilment method.',
++    NOT_OPTED_IN: 'Your shop has not opted in to local hub delivery. Choose another fulfilment method.',
++    NOT_APPROVED: 'Your shop has not yet been approved for local hub delivery. Choose another fulfilment method.',
++    SUSPENDED: 'Local hub delivery is paused for your shop. Choose another fulfilment method.',
++    PICKUP_INCOMPLETE:
++        'Your pickup profile is incomplete for local hub delivery. Complete it, including the shop location, or choose another fulfilment method.',
++    PICKUP_PINCODE_NOT_ALLOWED: 'Your shop is outside the local hub delivery area. Choose another fulfilment method.',
++    DROP_PINCODE_NOT_ALLOWED: 'This delivery address is outside the local hub delivery area. Choose another fulfilment method.',
++    PINCODES_IN_DIFFERENT_ZONES: 'This delivery is outside the local hub delivery area. Choose another fulfilment method.',
++    COORDINATES_MISSING:
++        'The delivery location for this order is not available, so local hub delivery cannot be used. Choose another fulfilment method.',
++    OUT_OF_RANGE: 'This delivery is too far for local hub delivery. Choose another fulfilment method.',
++    PAYLOAD_INVALID:
++        'Some contact or address details for this order are not valid for local hub delivery. Choose another fulfilment method.',
++};
++
++export interface EligibilityZone {
++    zoneCode: string;
++    pincodeAllowlist: string[];
++    maxDistanceKm: number;
++    acceptanceWindowMinutes: number;
++    maxDeliveryAttempts: number;
++}
++
++export interface EligibilityEnrolment {
++    optedInAt: Date | null;
++    approvedAt: Date | null;
++    suspendedAt: Date | null;
++}
++
++export interface EligibilityDropCoordinate {
++    latitude: number;
++    longitude: number;
++}
++
++export interface EligibilityInput {
++    /** The global dispatch switch. */
++    dispatchEnabled: boolean;
++    /** True only for a seller Channel (not the default Channel). */
++    channelIsSeller: boolean;
++    orderCount: number;
++    /** The zones of this Channel and provider that are switched on, in a stable order. */
++    enabledZones: EligibilityZone[];
++    enrolment: EligibilityEnrolment | null;
++    pickup: PickupPointView | null;
++    dropPincode: string | null;
++    dropCoordinate: EligibilityDropCoordinate | null;
++}
++
++export type EligibilityDecision =
++    | {
++          ok: true;
++          zone: EligibilityZone;
++          /** The cap applied: the smaller of the zone's value and `HARD_MAX_DISTANCE_KM`. */
++          effectiveMaxDistanceKm: number;
++          distanceMetres: number;
++      }
++    | { ok: false; reason: EligibilityReason };
++
++function validCoordinate(c: EligibilityDropCoordinate | null): c is EligibilityDropCoordinate {
++    return (
++        c !== null &&
++        typeof c.latitude === 'number' &&
++        typeof c.longitude === 'number' &&
++        Number.isFinite(c.latitude) &&
++        Number.isFinite(c.longitude) &&
++        c.latitude >= -90 &&
++        c.latitude <= 90 &&
++        c.longitude >= -180 &&
++        c.longitude <= 180
++    );
++}
++
++/** Great-circle distance in metres (haversine). Straight-line, as ADR-017 section 8 item 1 specifies. */
++export function distanceMetres(a: EligibilityDropCoordinate, b: EligibilityDropCoordinate): number {
++    const R = 6_371_000;
++    const rad = (d: number) => (d * Math.PI) / 180;
++    const dLat = rad(b.latitude - a.latitude);
++    const dLng = rad(b.longitude - a.longitude);
++    const h =
++        Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.latitude)) * Math.cos(rad(b.latitude)) * Math.sin(dLng / 2) ** 2;
++    return Math.round(2 * R * Math.asin(Math.min(1, Math.sqrt(h))));
++}
++
++export function decideEligibility(input: EligibilityInput): EligibilityDecision {
++    const fail = (reason: EligibilityReason): EligibilityDecision => ({ ok: false, reason });
++
++    if (!input.dispatchEnabled) return fail('DISPATCH_DISABLED');
++    if (!input.channelIsSeller) return fail('NOT_A_SELLER_CHANNEL');
++    if (input.orderCount !== 1) return fail('SINGLE_ORDER_REQUIRED');
++    if (input.enabledZones.length === 0) return fail('NO_ENABLED_ZONE');
++
++    const enrolment = input.enrolment;
++    if (enrolment?.suspendedAt) return fail('SUSPENDED');
++    if (!enrolment || !enrolment.optedInAt) return fail('NOT_OPTED_IN');
++    if (!enrolment.approvedAt) return fail('NOT_APPROVED');
++
++    if (!input.pickup) return fail('PICKUP_INCOMPLETE');
++
++    const pickupPincode = input.pickup.pincode;
++    const dropPincode = input.dropPincode;
++    const pickupAnywhere = input.enabledZones.some(z => z.pincodeAllowlist.includes(pickupPincode));
++    const dropAnywhere = dropPincode !== null && input.enabledZones.some(z => z.pincodeAllowlist.includes(dropPincode));
++    if (!pickupAnywhere) return fail('PICKUP_PINCODE_NOT_ALLOWED');
++    if (!dropAnywhere) return fail('DROP_PINCODE_NOT_ALLOWED');
++    const zone = input.enabledZones.find(
++        z => z.pincodeAllowlist.includes(pickupPincode) && z.pincodeAllowlist.includes(dropPincode as string),
++    );
++    if (!zone) return fail('PINCODES_IN_DIFFERENT_ZONES');
++
++    if (!validCoordinate(input.dropCoordinate)) return fail('COORDINATES_MISSING');
++
++    const effectiveMaxDistanceKm = Math.min(zone.maxDistanceKm, HARD_MAX_DISTANCE_KM);
++    const metres = distanceMetres(input.pickup, input.dropCoordinate);
++    if (metres > effectiveMaxDistanceKm * 1000) return fail('OUT_OF_RANGE');
++
++    return { ok: true, zone, effectiveMaxDistanceKm, distanceMetres: metres };
++}
+diff --git a/apps/server/src/plugins/fulfilment-dispatch/eligibility/payload-builder.ts b/apps/server/src/plugins/fulfilment-dispatch/eligibility/payload-builder.ts
+new file mode 100644
+index 0000000..079a1fb
+--- /dev/null
++++ b/apps/server/src/plugins/fulfilment-dispatch/eligibility/payload-builder.ts
+@@ -0,0 +1,85 @@
++import {
++    DISPATCH_CREATE_CONTRACT_VERSION,
++    DispatchCoordSource,
++    DispatchCreateRequestV1,
++    PickupPointView,
++    validateDispatchCreateRequest,
++} from '../../fulfilment-contracts';
++
++/** The parts of a buyer's shipping address dispatch uses. Mirrors Vendure's `OrderAddress`, without the import. */
++export interface DropAddressInput {
++    fullName?: string | null;
++    streetLine1?: string | null;
++    streetLine2?: string | null;
++    city?: string | null;
++    province?: string | null;
++    postalCode?: string | null;
++    phoneNumber?: string | null;
++}
++
++export interface DropCoordinateInput {
++    latitude: number;
++    longitude: number;
++    coordSource: DispatchCoordSource;
++}
++
++export interface BuildCreateRequestInput {
++    dispatchRequestId: string;
++    fulfillmentId: string | number;
++    orderId: string | number;
++    pickup: PickupPointView;
++    drop: DropAddressInput;
++    dropCoordinate: DropCoordinateInput;
++    itemCount: number;
++    acceptanceWindowMinutes: number;
++    maxDeliveryAttempts: number;
++    requestedAt: Date;
++}
++
++export type BuildCreateRequestResult = { ok: true; value: DispatchCreateRequestV1 } | { ok: false; errors: string[] };
++
++const clean = (v: string | null | undefined) => (v ?? '').replace(/\s+/g, ' ').trim();
++
++/** Strips the separators people type in a phone number. Anything else non-numeric is left for the validator to refuse. */
++export function normalisePhone(phone: string | null | undefined): string {
++    return (phone ?? '').replace(/[\s\-().]/g, '');
++}
++
++/**
++ * Builds the provisional `DISPATCH_CREATE_V1` request (C1 contract) from already-trusted facts and runs it through
++ * the contract validator. The result holds only approved fields, and the errors name fields, never values.
++ * Pure: the same function builds the request at creation (to prove it is valid) and in the worker (PR C2b).
++ */
++export function buildDispatchCreateRequest(input: BuildCreateRequestInput): BuildCreateRequestResult {
++    const drop = input.drop;
++    const addressLines = [drop.streetLine1, drop.streetLine2, drop.city, drop.province].map(clean).filter(l => l.length > 0);
++    const candidate = {
++        contractVersion: DISPATCH_CREATE_CONTRACT_VERSION,
++        dispatchRequestId: input.dispatchRequestId,
++        fulfillmentId: String(input.fulfillmentId),
++        orderId: String(input.orderId),
++        pickup: {
++            name: input.pickup.name,
++            phone: input.pickup.phone,
++            addressLines: input.pickup.addressLines,
++            pincode: input.pickup.pincode,
++            latitude: input.pickup.latitude,
++            longitude: input.pickup.longitude,
++        },
++        drop: {
++            name: clean(drop.fullName),
++            phone: normalisePhone(drop.phoneNumber),
++            addressLines,
++            pincode: clean(drop.postalCode),
++            latitude: input.dropCoordinate.latitude,
++            longitude: input.dropCoordinate.longitude,
++            coordSource: input.dropCoordinate.coordSource,
++        },
++        itemCount: input.itemCount,
++        acceptanceWindowMinutes: input.acceptanceWindowMinutes,
++        maxDeliveryAttempts: input.maxDeliveryAttempts,
++        requestedAt: input.requestedAt.toISOString(),
++    };
++    const result = validateDispatchCreateRequest(candidate);
++    return result.ok ? { ok: true, value: result.value } : { ok: false, errors: result.errors };
++}
+diff --git a/apps/server/src/plugins/fulfilment-dispatch/entities/dispatch-audit-entry.entity.ts b/apps/server/src/plugins/fulfilment-dispatch/entities/dispatch-audit-entry.entity.ts
+new file mode 100644
+index 0000000..41c0ca9
+--- /dev/null
++++ b/apps/server/src/plugins/fulfilment-dispatch/entities/dispatch-audit-entry.entity.ts
+
+@@ -0,0 +1,39 @@
++import { DeepPartial, EntityId, ID, VendureEntity } from '@vendure/core';
++import { Column, Entity, Index } from 'typeorm';
++
++/**
++ * Append-only record of who changed what in dispatch settings (ADR-017 section 8 item 3: zone and enrolment
++ * changes are audited). Holds codes and ids only: no names, phones, addresses or free text from users beyond the
++ * bounded `reason`. Rows are never updated or deleted by application code.
++ */
++@Entity('dispatch_audit_entry')
++export class DispatchAuditEntry extends VendureEntity {
++    constructor(input?: DeepPartial<DispatchAuditEntry>) {
++        super(input);
++    }
++
++    @Index('IDX_dispatch_audit_entry_channel')
++    @EntityId()
++    channelId: ID;
++
++    /** What was changed, for example `ENROLMENT`. */
++    @Column({ type: 'varchar', length: 32 })
++    subject: string;
++
++    /** For example `OPTED_IN`, `APPROVED`, `SUSPENDED`, `REINSTATED`. */
++    @Column({ type: 'varchar', length: 32 })
++    action: string;
++
++    /** The administrator or seller user who made the change; null for a system actor. */
++    @EntityId({ nullable: true })
++    actorUserId: ID | null;
++
++    @Column({ type: 'varchar', length: 64, nullable: true })
++    previousValue: string | null;
++
++    @Column({ type: 'varchar', length: 64, nullable: true })
++    newValue: string | null;
++
++    @Column({ type: 'varchar', length: 500, nullable: true })
++    reason: string | null;
++}
+diff --git a/apps/server/src/plugins/fulfilment-dispatch/entities/dispatch-request.entity.ts b/apps/server/src/plugins/fulfilment-dispatch/entities/dispatch-request.entity.ts
+new file mode 100644
+index 0000000..603d14c
+--- /dev/null
++++ b/apps/server/src/plugins/fulfilment-dispatch/entities/dispatch-request.entity.ts
+@@ -0,0 +1,87 @@
++import { DeepPartial, EntityId, ID, VendureEntity } from '@vendure/core';
++import { Column, Entity, Index } from 'typeorm';
++
++import { DispatchRequestState } from '../dispatch-request-state';
++
++/**
++ * One dispatch attempt for one `local-hub` Fulfillment (ADR-017 section 8 item 1, ADR-020 section 1; PR C2a).
++ *
++ * Created in the same transaction as the Fulfillment (in the handler's `Created -> Pending` step), so a
++ * cancellation always has a row to lock. **Holds no addresses, names or phones**: the worker rebuilds the payload
++ * from live data when it sends. It stores identifiers, the state, and a copy of the zone settings in force at
++ * creation, so the effective rules are readable later (a dispute) and a later zone edit never rewrites history.
++ * Scalar id columns only (no TypeORM relations), declared with `@EntityId()` like the other plugin entities.
++ */
++@Entity('dispatch_request')
++@Index('UQ_dispatch_request_dispatch_request_id', ['dispatchRequestId'], { unique: true })
++@Index('UQ_dispatch_request_fulfillment_attempt', ['fulfillmentId', 'attempt'], { unique: true })
++export class DispatchRequest extends VendureEntity {
++    constructor(input?: DeepPartial<DispatchRequest>) {
++        super(input);
++    }
++
++    /** Opaque id generated by Saa9vi and sent to the provider as the idempotency key. One request per value. */
++    @Column({ type: 'varchar', length: 64 })
++    dispatchRequestId: string;
++
++    @EntityId()
++    fulfillmentId: ID;
++
++    /** 1 for the first dispatch of a Fulfillment; a later redispatch (a later PR) would use 2 and so on. */
++    @Column({ type: 'int', default: 1 })
++    attempt: number;
++
++    /** The seller Channel, taken from the active context when the row is created. */
++    @Index('IDX_dispatch_request_channel')
++    @EntityId()
++    channelId: ID;
++
++    @EntityId()
++    orderId: ID;
++
++    @Column({ type: 'varchar', length: 64 })
++    provider: string;
++
++    @Index('IDX_dispatch_request_state')
++    @Column({ type: 'varchar', length: 16, default: 'QUEUED' })
++    state: DispatchRequestState;
++
++    /** Provider calls started so far; the worker's own counter (PR C2b). */
++    @Column({ type: 'int', default: 0 })
++    sendAttempts: number;
++
++    /** Claim lease; a `SENDING` row whose lease has passed is recoverable (PR C2b). */
++    @Column({ type: Date, nullable: true })
++    lockedUntil: Date | null;
++
++    /** The provider's durable reference, set when the provider accepted the request. */
++    @Column({ type: 'varchar', length: 128, nullable: true })
++    providerReference: string | null;
++
++    /** A bounded reason code, never free text and never personal data. */
++    @Column({ type: 'varchar', length: 64, nullable: true })
++    lastErrorCode: string | null;
++
++    // --- Zone settings in force at creation (a copy, not a reference) -------------------------------------------
++
++    @Column({ type: 'varchar', length: 64 })
++    zoneCode: string;
++
++    /** The cap actually applied: the smaller of the zone's value and the platform hard cap. */
++    @Column({ type: 'int' })
++    maxDistanceKm: number;
++
++    /** Straight-line pickup to drop distance in metres at creation. */
++    @Column({ type: 'int' })
++    distanceMetres: number;
++
++    @Column({ type: 'int' })
++    acceptanceWindowMinutes: number;
++
++    @Column({ type: 'int' })
++    maxDeliveryAttempts: number;
++
++    /** The zone's pincode allowlist, sorted, as it was at creation. */
++    @Column({ type: 'varchar', length: 6, array: true, default: () => "'{}'" })
++    pincodeAllowlist: string[];
++}
+diff --git a/apps/server/src/plugins/fulfilment-dispatch/entities/dispatch-seller-enrolment.entity.ts b/apps/server/src/plugins/fulfilment-dispatch/entities/dispatch-seller-enrolment.entity.ts
+new file mode 100644
+index 0000000..f6d1ed0
+--- /dev/null
++++ b/apps/server/src/plugins/fulfilment-dispatch/entities/dispatch-seller-enrolment.entity.ts
+@@ -0,0 +1,43 @@
++import { DeepPartial, EntityId, ID, VendureEntity } from '@vendure/core';
++import { Column, Entity, Index } from 'typeorm';
++
++/**
++ * A seller Channel's standing in the platform-dispatch pilot (ADR-017 section 8 item 2: "a seller opts in; Super
++ * Admin enables the zone and lists pilot sellers. Neither alone is enough"). Dispatch-owned: it does not touch
++ * seller-owned tables. One row per Channel.
++ *
++ * A Channel is eligible only when it has opted in, has been approved, and is not suspended. Every change writes a
++ * `DispatchAuditEntry` in the same transaction (`DispatchEnrolmentService`). Nothing writes this table through an
++ * API yet; the seller and operator surfaces come in a later PR.
++ */
++@Entity('dispatch_seller_enrolment')
++export class DispatchSellerEnrolment extends VendureEntity {
++    constructor(input?: DeepPartial<DispatchSellerEnrolment>) {
++        super(input);
++    }
++
++    @Index('UQ_dispatch_seller_enrolment_channel', { unique: true })
++    @EntityId()
++    channelId: ID;
++
++    /** When the seller opted in. */
++    @Column({ type: Date, nullable: true })
++    optedInAt: Date | null;
++
++    @EntityId({ nullable: true })
++    optedInByUserId: ID | null;
++
++    /** When a Super Admin listed this seller as a pilot seller. */
++    @Column({ type: Date, nullable: true })
++    approvedAt: Date | null;
++
++    @EntityId({ nullable: true })
++    approvedByUserId: ID | null;
++
++    /** Set while the seller is suspended from dispatch; clears on reinstatement. */
++    @Column({ type: Date, nullable: true })
++    suspendedAt: Date | null;
++
++    @EntityId({ nullable: true })
++    suspendedByUserId: ID | null;
++}
+diff --git a/apps/server/src/plugins/fulfilment-dispatch/fulfilment-dispatch.plugin.ts b/apps/server/src/plugins/fulfilment-dispatch/fulfilment-dispatch.plugin.ts
+index 4a1a621..0fe289d 100644
+--- a/apps/server/src/plugins/fulfilment-dispatch/fulfilment-dispatch.plugin.ts
++++ b/apps/server/src/plugins/fulfilment-dispatch/fulfilment-dispatch.plugin.ts
+@@ -1,30 +1,44 @@
+ import { PluginCommonModule, Type, VendurePlugin } from '@vendure/core';
+ 
+ import { FULFILMENT_DISPATCH_PLUGIN_OPTIONS } from './constants';
++import { DispatchEligibilityService } from './dispatch-eligibility.service';
++import { DispatchEnrolmentService } from './dispatch-enrolment.service';
++import { DispatchRequestService } from './dispatch-request.service';
++import { DispatchAuditEntry } from './entities/dispatch-audit-entry.entity';
++import { DispatchRequest } from './entities/dispatch-request.entity';
++import { DispatchSellerEnrolment } from './entities/dispatch-seller-enrolment.entity';
+ import { DispatchZoneConfig } from './entities/dispatch-zone-config.entity';
+ import { fulfilmentDispatchFulfillmentFields } from './fields/fulfillment-custom-fields';
+ import { createLocalHubHandler, LOCAL_HUB_HANDLER_CODE } from './local-hub-handler';
+ import { FulfilmentDispatchPluginOptions } from './types';
+ 
+ /**
+- * Owns delivery dispatch (ADR-017, ADR-020). **PR B: Fulfillment safety.** On top of the PR A tables it adds:
+- * - the persisted, read-only `dispatchStatus` Fulfillment custom field (not in the Shop API);
+- * - the `local-hub` Fulfillment handler, whose `onFulfillmentTransition` runs the transition veto against that
+- *   status and the context. Creation through the handler is **refused** until PR C provides a dispatch path, so
+- *   selecting `local-hub` in a shipping method cannot start a dispatch.
+- * `manual-fulfillment` is kept and unchanged. There is still no job, worker, route, event subscriber, API,
+- * provider call, enabled zone or environment variable, and the system worker context is not exported.
+- * Each later stage needs its own owner approval (DEC-101 Amendment 1).
++ * Owns delivery dispatch (ADR-017, ADR-020). **PR C2a: persistence and eligibility.** On top of PR A and PR B it adds:
++ * - the `DispatchRequest`, `DispatchSellerEnrolment` and `DispatchAuditEntry` tables;
++ * - the `local-hub` eligibility guard (global switch, seller Channel, enabled zone, enrolment, pickup point, pincode
++ *   allowlist, drop coordinate, 7 km cap, valid payload) that replaces PR B's unconditional refusal;
++ * - the `DispatchRequest` row, created in the same transaction as the Fulfillment, and the conditional update that
++ *   decides a cancel-versus-send race.
++ * Still **inert in production**: the global switch is off, nothing can enrol a seller or enable a zone (no API yet),
++ * and no real order has a drop coordinate (no source exists), so every real attempt is refused. There is still no job,
++ * worker, provider call, route, event subscriber, environment variable or Dashboard page, and the system worker
++ * context is not exported. Each later stage needs its own owner approval (DEC-101 Amendment 1).
+  *
+- * Boundaries (ADR-020 section 3), enforced by an architecture spec: `SellerMarketplacePlugin` does not import
+- * this plugin; `fulfilment-contracts` imports neither plugin; this plugin does not touch seller-owned tables.
++ * Boundaries (ADR-020 section 3), enforced by an architecture spec: `SellerMarketplacePlugin` and this plugin never
++ * import each other (the pickup point arrives through the `PICKUP_POINT_READER` seam in `fulfilment-contracts`);
++ * `fulfilment-contracts` imports neither plugin; this plugin does not touch seller-owned tables.
+  *
+  * @category Plugin
+  */
+ @VendurePlugin({
+     imports: [PluginCommonModule],
+-    entities: [DispatchZoneConfig],
+-    providers: [{ provide: FULFILMENT_DISPATCH_PLUGIN_OPTIONS, useFactory: () => FulfilmentDispatchPlugin.options }],
++    entities: [DispatchZoneConfig, DispatchRequest, DispatchSellerEnrolment, DispatchAuditEntry],
++    providers: [
++        { provide: FULFILMENT_DISPATCH_PLUGIN_OPTIONS, useFactory: () => FulfilmentDispatchPlugin.options },
++        DispatchEligibilityService,
++        DispatchRequestService,
++        DispatchEnrolmentService,
++    ],
+     configuration: config => {
+         // Add, never replace: a plain assignment would drop `manual-fulfillment` (core's default handler).
+         config.shippingOptions.fulfillmentHandlers = [
+diff --git a/apps/server/src/plugins/fulfilment-dispatch/index.ts b/apps/server/src/plugins/fulfilment-dispatch/index.ts
+index c8359c5..fe6dde7 100644
+--- a/apps/server/src/plugins/fulfilment-dispatch/index.ts
++++ b/apps/server/src/plugins/fulfilment-dispatch/index.ts
+@@ -8,3 +8,9 @@ export { DispatchZoneConfig } from './entities/dispatch-zone-config.entity';
+ export { FulfilmentDispatchPluginOptions } from './types';
+ export { DISPATCH_STATUSES, DispatchStatus, isKnownDispatchStatus } from './dispatch-status';
+ export { LOCAL_HUB_HANDLER_CODE } from './local-hub-handler';
++export { DispatchRequest } from './entities/dispatch-request.entity';
++export { DispatchSellerEnrolment } from './entities/dispatch-seller-enrolment.entity';
++export { DispatchAuditEntry } from './entities/dispatch-audit-entry.entity';
++export { DispatchEnrolmentService } from './dispatch-enrolment.service';
++export { DISPATCH_REQUEST_STATES, DispatchRequestState } from './dispatch-request-state';
++export { DropCoordinateResolver, ResolvedDropCoordinate } from './drop-coordinate-resolver';
+diff --git a/apps/server/src/plugins/fulfilment-dispatch/local-hub-handler.ts b/apps/server/src/plugins/fulfilment-dispatch/local-hub-handler.ts
+index 6ef6418..10b3e29 100644
+--- a/apps/server/src/plugins/fulfilment-dispatch/local-hub-handler.ts
++++ b/apps/server/src/plugins/fulfilment-dispatch/local-hub-handler.ts
+@@ -1,45 +1,92 @@
+ import { FulfillmentHandler, LanguageCode } from '@vendure/core';
+ 
++import { LOCAL_HUB_PROVIDER } from './constants';
++import { DispatchEligibilityService } from './dispatch-eligibility.service';
++import { DispatchRequestService } from './dispatch-request.service';
++import { ELIGIBILITY_MESSAGES } from './eligibility/eligibility';
+ import { evaluateProviderTransition } from './provider-transition-veto';
++import { isSystemWorkerContext } from './worker-context';
+ 
+-export const LOCAL_HUB_HANDLER_CODE = 'local-hub';
++export const LOCAL_HUB_HANDLER_CODE = LOCAL_HUB_PROVIDER;
+ 
+ /**
+- * Shown to a person who tries to create a `local-hub` Fulfillment. PR B refuses **unconditionally**: nothing
+- * can enable a dispatch zone yet, and an enabled zone row inserted by hand must not make the handler usable.
+- * The zone check arrives with the dispatch worker in PR C (DEC-101 Amendment 1).
++ * Shown to a person who tries to create a `local-hub` Fulfillment while dispatch is switched off, and to anyone if
++ * the handler is somehow not initialised. Kept as the PR B text: with the global switch off (the default, and the
++ * only value `vendure-config.ts` sets) creation is refused exactly as before.
+  */
+-export const LOCAL_HUB_CREATION_REFUSED =
+-    'Local hub delivery is not available yet. Choose another fulfilment method.';
++export const LOCAL_HUB_CREATION_REFUSED = ELIGIBILITY_MESSAGES.DISPATCH_DISABLED;
+ 
+ /**
+- * Builds the `local-hub` Fulfillment handler (ADR-017, ADR-020). Registered so the transition veto runs through a
+- * real handler on Vendure's real Fulfillment process; **creation is refused** until the dispatch path exists (PR C).
+- * It reads the persisted `dispatchStatus`; it has no job, provider call or event.
++ * Builds the `local-hub` Fulfillment handler (ADR-017, ADR-020).
++ *
++ * **Creation (PR C2a)** runs the eligibility guard: global switch, seller Channel, enabled zone, enrolment, pickup
++ * point, pincode allowlist, drop coordinate, distance cap, valid payload. Any failure throws a plain message for the
++ * seller and creates nothing. Success saves the Fulfillment with `dispatchStatus = QUEUED`.
++ *
++ * **`Created -> Pending`** creates the `DispatchRequest` row in the same transaction (a thrown error rolls the whole
++ * Fulfillment creation back). **`Pending -> Cancelled` by a person** cancels the request with a conditional update
++ * that cannot succeed if a worker has already claimed it. Both go through the services found in `init`. Neither calls
++ * a provider, queues a job or reads the environment.
+  *
+  * A factory, not a module-level singleton: `FulfilmentDispatchPlugin` builds a fresh instance each time a
+- * configuration is assembled, so two applications in one process never share a handler instance and nothing that
+- * adjusts one application's handler (the e2e test lane does) can leak into another.
++ * configuration is assembled, so two applications in one process never share a handler or its services.
+  */
+ export function createLocalHubHandler(): FulfillmentHandler {
++    let eligibility: DispatchEligibilityService | undefined;
++    let requests: DispatchRequestService | undefined;
++
+     return new FulfillmentHandler({
+         code: LOCAL_HUB_HANDLER_CODE,
+         description: [
+             {
+                 languageCode: LanguageCode.en,
+-                value: 'Local hub delivery (Saa9vi dispatch). Not available yet: creation is refused.',
++                value: 'Local hub delivery (Saa9vi dispatch). Available only to enrolled sellers inside an enabled delivery zone.',
+             },
+         ],
+         args: {},
+-        createFulfillment: () => {
+-            throw new Error(LOCAL_HUB_CREATION_REFUSED);
++        init: injector => {
++            eligibility = injector.get(DispatchEligibilityService);
++            requests = injector.get(DispatchRequestService);
+         },
+-        onFulfillmentTransition: (fromState, toState, { ctx, fulfillment }) =>
+-            evaluateProviderTransition({
++        createFulfillment: async (ctx, orders, lines) => {
++            if (!eligibility) {
++                throw new Error(LOCAL_HUB_CREATION_REFUSED);
++            }
++            const itemCount = lines.reduce((n, l) => n + l.quantity, 0);
++            const result = await eligibility.evaluate(ctx, orders, itemCount);
++            if (!result.ok) {
++                throw new Error(ELIGIBILITY_MESSAGES[result.reason]);
++            }
++            return {
++                method: LOCAL_HUB_HANDLER_CODE,
++                trackingCode: '',
++                customFields: { dispatchStatus: 'QUEUED' },
++            };
++        },
++        onFulfillmentTransition: async (fromState, toState, { ctx, fulfillment, orders }) => {
++            const verdict = evaluateProviderTransition({
+                 from: fromState,
+                 to: toState,
+                 ctx,
+                 dispatchStatus: fulfillment.customFields?.dispatchStatus,
+-            }),
++            });
++            if (verdict !== true) {
++                return verdict;
++            }
++            if (fromState === 'Created' && toState === 'Pending') {
++                if (!requests) {
++                    throw new Error(LOCAL_HUB_CREATION_REFUSED);
++                }
++                await requests.createForFulfillment(ctx, fulfillment, orders);
++                return true;
++            }
++            if (fromState === 'Pending' && toState === 'Cancelled' && !isSystemWorkerContext(ctx)) {
++                if (!requests) {
++                    return 'This delivery cannot be cancelled manually right now.';
++                }
++                return requests.cancelQueuedForPerson(ctx, fulfillment.id);
++            }
++            return true;
++        },
+     });
+ }
+diff --git a/apps/server/src/plugins/fulfilment-dispatch/test/dispatch-architecture.spec.ts b/apps/server/src/plugins/fulfilment-dispatch/test/dispatch-architecture.spec.ts
+index e79ae75..4626bd5 100644
+--- a/apps/server/src/plugins/fulfilment-dispatch/test/dispatch-architecture.spec.ts
++++ b/apps/server/src/plugins/fulfilment-dispatch/test/dispatch-architecture.spec.ts
+@@ -3,6 +3,7 @@ import { join, relative } from 'path';
+ 
+ import { describe, expect, it } from 'vitest';
+ 
++import { missingDropCoordinateResolver } from '../drop-coordinate-resolver';
+ import * as publicApi from '../index';
+ 
+ /**
+@@ -127,3 +128,85 @@ describe('PR C1: provider client and signing are inert and clean', () => {
+         expect(offenders).toEqual([]);
+     });
+ });
++
++/**
++ * PR C2a boundary checks. The eligibility guard, the request rows and the cancel exclusion exist, but there is still
++ * nothing that talks to a provider, queues a job, answers an API call, or can enrol a seller or enable a zone.
++ */
++describe('PR C2a: persistence and eligibility are inert, private and free of personal data', () => {
++    const dispatchDir = join(SRC, 'plugins/fulfilment-dispatch');
++    const productionFiles = () => walk(dispatchDir).filter(f => !isTestCode(f));
++    const notProviderOrSigning = (f: string) => !/fulfilment-dispatch\/(provider|signing)\//.test(f);
++    const src = (f: string) => withoutComments(readFileSync(f, 'utf8'));
++
++    it('nothing in the plugin sends a request, queues a job, schedules a task or listens for events (that is PR C2b and later)', () => {
++        const offenders = productionFiles()
++            .filter(notProviderOrSigning)
++            .filter(f => /\b(JobQueue|JobQueueService|SchedulerService|ScheduledTask|EventBus|fetch\(|XMLHttpRequest|axios|node:https?|from ['"]https?['"])/.test(src(f)))
++            .map(f => relative(SRC, f));
++        expect(offenders).toEqual([]);
++    });
++
++    it('the plugin exposes no GraphQL API, route or controller (no way to enrol a seller or enable a zone yet)', () => {
++        const offenders = productionFiles()
++            .filter(f => /@(Resolver|Controller|Mutation|Query|Get|Post)\b|ApiExtensions|apiExtensions|\bgql`/.test(src(f)))
++            .map(f => relative(SRC, f));
++        expect(offenders).toEqual([]);
++    });
++
++    it('vendure-config.ts registers the plugin with the switch off, no coordinate source and no environment variable', () => {
++        const config = src(join(SRC, 'vendure-config.ts'));
++        const init = config.match(/FulfilmentDispatchPlugin\.init\(([\s\S]*?)\)/);
++        expect(init, 'FulfilmentDispatchPlugin.init must be registered').not.toBeNull();
++        expect(init![1].replace(/\s+/g, '')).toBe('{enabled:false}');
++        expect(config).not.toMatch(/dropCoordinateResolver|DISPATCH_/);
++    });
++
++    it('the production coordinate source is "none": every order fails closed until the owner chooses one', async () => {
++        expect(await missingDropCoordinateResolver.resolve({}, {})).toBeNull();
++        const service = src(join(dispatchDir, 'dispatch-eligibility.service.ts'));
++        expect(service).toMatch(/dropCoordinateResolver \?\? missingDropCoordinateResolver/);
++    });
++
++    it('only the enrolment service writes enrolment and audit rows, and only the request service and repository write request rows', () => {
++        const writesVia = (entity: string, allowed: RegExp) =>
++            productionFiles()
++                .filter(f => !/entities\//.test(f) && !allowed.test(f))
++                .filter(f => new RegExp(`\\b${entity}\\b`).test(src(f)))
++                .filter(f => !/(^|\/)(index|fulfilment-dispatch\.plugin)\.ts$/.test(f))
++                .map(f => relative(SRC, f));
++        expect(writesVia('DispatchSellerEnrolment', /dispatch-(enrolment|eligibility)\.service\.ts$/)).toEqual([]);
++        expect(writesVia('DispatchAuditEntry', /dispatch-enrolment\.service\.ts$/)).toEqual([]);
++        expect(writesVia('DispatchRequest', /dispatch-request\.(service|repository)\.ts$/)).toEqual([]);
++        // The eligibility service reads enrolment; it must not save anything.
++        expect(src(join(dispatchDir, 'dispatch-eligibility.service.ts'))).not.toMatch(/\.(save|insert|update|delete|remove)\(/);
++    });
++
++    it('the enrolment service is used by no resolver, handler or other production code', () => {
++        const offenders = productionFiles()
++            .filter(f => !/dispatch-enrolment\.service\.ts$|(^|\/)(index|fulfilment-dispatch\.plugin)\.ts$/.test(f))
++            .filter(f => /DispatchEnrolmentService/.test(src(f)))
++            .map(f => relative(SRC, f));
++        expect(offenders).toEqual([]);
++    });
++
++    it('the request entity has no column for a name, phone, address or email', () => {
++        const entity = src(join(dispatchDir, 'entities/dispatch-request.entity.ts'));
++        const columns = [...entity.matchAll(/^\s{4}(\w+)[?!]?:\s/gm)].map(m => m[1]);
++        expect(columns).toEqual(expect.arrayContaining(['dispatchRequestId', 'fulfillmentId', 'state']));
++        expect(columns.filter(c => /name|phone|address|street|email|contact/i.test(c) && c !== 'zoneCode')).toEqual([]);
++    });
++
++    it('the guard, request, payload and handler code never log, so personal data cannot reach a log', () => {
++        const offenders = productionFiles()
++            .filter(f => /\b(Logger|console)\b/.test(src(f)))
++            .map(f => relative(SRC, f));
++        expect(offenders).toEqual([]);
++    });
++
++    it('the pickup point is found by token, never by importing the seller plugin', () => {
++        const service = src(join(dispatchDir, 'dispatch-eligibility.service.ts'));
++        expect(service).toMatch(/PICKUP_POINT_READER/);
++        expect(service).not.toMatch(/seller-marketplace/);
++    });
++});
+diff --git a/apps/server/src/plugins/fulfilment-dispatch/test/dispatch-migration.integration.spec.ts b/apps/server/src/plugins/fulfilment-dispatch/test/dispatch-migration.integration.spec.ts
+index 6f99158..af8d33f 100644
+--- a/apps/server/src/plugins/fulfilment-dispatch/test/dispatch-migration.integration.spec.ts
++++ b/apps/server/src/plugins/fulfilment-dispatch/test/dispatch-migration.integration.spec.ts
+@@ -11,7 +11,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+ import { DispatchZoneConfig } from '../entities/dispatch-zone-config.entity';
+ 
+ /**
+- * PR A check A3 and PR B: the generated `dispatch-zone-config` and `dispatch-status` migrations, run as part of
++ * PR A check A3, PR B and PR C2a: the generated `dispatch-zone-config`, `dispatch-status` and
++ * `dispatch-request-enrolment-audit` migrations, run as part of
+  * the project's real migration chain on throwaway PostgreSQL databases, on (1) an empty database and (2) a
+  * database that already holds Channel, Seller, Order and Fulfillment rows from the chain before these
+  * migrations. It checks that `dispatch_zone_config` exists and `enabled` defaults to `false`, that the nullable
+@@ -25,7 +26,7 @@ import { DispatchZoneConfig } from '../entities/dispatch-zone-config.entity';
+ const adminUrl = process.env.DISPATCH_TEST_PG_ADMIN_URL;
+ const suffix = randomBytes(4).toString('hex');
+ const MIGRATIONS_DIR = join(__dirname, '../../../migrations');
+-const DISPATCH_FILE = /-dispatch-(zone-config|status)\.ts$/;
++const DISPATCH_FILE = /-dispatch-(zone-config|status|request-enrolment-audit)\.ts$/;
+ 
+ let admin: DataSource;
+ const created: string[] = [];
+@@ -66,6 +67,51 @@ async function expectStatusColumn(db: DataSource) {
+     expect(col).toEqual({ is_nullable: 'YES', data_type: 'character varying', character_maximum_length: 255, column_default: null });
+ }
+ 
++const dbError = (e: unknown) => (e as { driverError?: { code?: string } }).driverError?.code;
++
++/** PR C2a: the request, enrolment and audit tables, their defaults and the uniqueness the design relies on. */
++async function expectC2aTables(db: DataSource) {
++    const cols = async (table: string) =>
++        Object.fromEntries(
++            (await db.query(`select column_name, is_nullable, column_default from information_schema.columns where table_name = $1`, [table])).map((c: any) => [c.column_name, c]),
++        );
++    const request = await cols('dispatch_request');
++    expect(Object.keys(request)).toEqual(
++        expect.arrayContaining(['dispatchRequestId', 'fulfillmentId', 'attempt', 'channelId', 'orderId', 'provider', 'state', 'sendAttempts', 'lockedUntil', 'providerReference', 'lastErrorCode', 'zoneCode', 'maxDistanceKm', 'distanceMetres', 'acceptanceWindowMinutes', 'maxDeliveryAttempts', 'pincodeAllowlist']),
++    );
++    // No personal data is stored on a request: no name, phone or address column exists.
++    expect(Object.keys(request).filter(c => /name|phone|address(?!.*allow)|street|email/i.test(c) && c !== 'zoneCode')).toEqual([]);
++    expect(request.state.column_default).toContain('QUEUED');
++    expect(request.attempt.column_default).toContain('1');
++    expect(request.sendAttempts.column_default).toBe('0');
++    expect(request.lockedUntil.is_nullable).toBe('YES');
++    const insert = (id: string, fulfillmentId: number, attempt = 1) =>
++        db.query(
++            `INSERT INTO dispatch_request ("dispatchRequestId","fulfillmentId","attempt","channelId","orderId","provider","zoneCode","maxDistanceKm","distanceMetres","acceptanceWindowMinutes","maxDeliveryAttempts") VALUES ($1,$2,$3,1,1,'local-hub','z',7,1000,10,2) RETURNING state, "sendAttempts", "pincodeAllowlist"`,
++            [id, fulfillmentId, attempt],
++        );
++    expect((await insert('dr_aaaaaaaa', 1))[0]).toEqual({ state: 'QUEUED', sendAttempts: 0, pincodeAllowlist: [] });
++    // One request per idempotency key, and one per Fulfillment attempt.
++    await expect(insert('dr_aaaaaaaa', 2)).rejects.toSatisfy((e: unknown) => dbError(e) === '23505');
++    await expect(insert('dr_bbbbbbbb', 1)).rejects.toSatisfy((e: unknown) => dbError(e) === '23505');
++    await insert('dr_cccccccc', 1, 2);
++    await db.query(`DELETE FROM dispatch_request`);
++    // Enrolment: one row per Channel, and nothing is opted in or approved by creating one.
++    const [enrolment] = await db.query(`INSERT INTO dispatch_seller_enrolment ("channelId") VALUES (1) RETURNING "optedInAt","approvedAt","suspendedAt"`);
++    expect(enrolment).toEqual({ optedInAt: null, approvedAt: null, suspendedAt: null });
++    await expect(db.query(`INSERT INTO dispatch_seller_enrolment ("channelId") VALUES (1)`)).rejects.toSatisfy((e: unknown) => dbError(e) === '23505');
++    await db.query(`DELETE FROM dispatch_seller_enrolment`);
++    await db.query(`INSERT INTO dispatch_audit_entry ("channelId","subject","action") VALUES (1,'ENROLMENT','OPTED_IN')`);
++    expect(Number((await db.query(`select count(*) from dispatch_audit_entry`))[0].count)).toBe(1);
++    await db.query(`DELETE FROM dispatch_audit_entry`);
++}
++
++async function expectC2aTablesAbsent(db: DataSource) {
++    for (const t of ['dispatch_request', 'dispatch_seller_enrolment', 'dispatch_audit_entry']) {
++        expect((await db.query(`select to_regclass('${t}') as t`))[0].t, t).toBeNull();
++    }
++}
++
+ async function expectDispatchTable(db: DataSource) {
+     const cols = await db.query(
+         `select column_name, is_nullable, column_default from information_schema.columns where table_name = 'dispatch_zone_config' order by column_name`,
+@@ -105,6 +151,7 @@ describe.skipIf(!adminUrl)('dispatch_zone_config migration on PostgreSQL', () =>
+             await db.runMigrations({ transaction: 'each' });
+             await expectDispatchTable(db);
+             await expectStatusColumn(db);
++            await expectC2aTables(db);
+         } finally {
+             await db.destroy();
+         }
+@@ -127,13 +174,14 @@ describe.skipIf(!adminUrl)('dispatch_zone_config migration on PostgreSQL', () =>
+         } finally {
+             await db.destroy();
+         }
+-        // 2. The full chain, which runs only the two dispatch migrations.
++        // 2. The full chain, which runs only the three dispatch migrations.
+         db = await connect(dbName, () => true);
+         try {
+             const before = { seller: 1, channel: 1, order: 1 };
+             await db.runMigrations({ transaction: 'each' });
+             await expectDispatchTable(db);
+             await expectStatusColumn(db);
++            await expectC2aTables(db);
+             const count = async (t: string) => Number((await db.query(`select count(*) from ${t}`))[0].count);
+             expect({ seller: await count('seller'), order: await count('"order"') }).toEqual({ seller: before.seller, order: before.order });
+             expect(await count('channel')).toBeGreaterThanOrEqual(before.channel);
+@@ -144,6 +192,12 @@ describe.skipIf(!adminUrl)('dispatch_zone_config migration on PostgreSQL', () =>
+                 handlerCode: 'manual-fulfillment',
+                 status: null,
+             });
++            // down() of the C2a migration drops only its three tables; the status column and zone table stay.
++            await db.undoLastMigration({ transaction: 'each' });
++            await expectC2aTablesAbsent(db);
++            expect((await db.query(`select to_regclass('dispatch_zone_config') as t`))[0].t).toBe('dispatch_zone_config');
++            expect((await db.query(`select count(*) from information_schema.columns where table_name = 'fulfillment' and column_name = 'customFieldsDispatchstatus'`))[0].count).toBe('1');
++            expect(await count('fulfillment')).toBe(1);
+             // down() of the status migration drops only the column; the zone table stays.
+             await db.undoLastMigration({ transaction: 'each' });
+             expect((await db.query(`select count(*) from information_schema.columns where table_name = 'fulfillment' and column_name = 'customFieldsDispatchstatus'`))[0].count).toBe('0');
+diff --git a/apps/server/src/plugins/fulfilment-dispatch/test/dispatch-request-race.integration.spec.ts b/apps/server/src/plugins/fulfilment-dispatch/test/dispatch-request-race.integration.spec.ts
+new file mode 100644
+index 0000000..955b67e
+--- /dev/null
++++ b/apps/server/src/plugins/fulfilment-dispatch/test/dispatch-request-race.integration.spec.ts
+@@ -0,0 +1,219 @@
++import { randomBytes } from 'crypto';
++import { readdirSync } from 'fs';
++import { join } from 'path';
++
++import { AutoIncrementIdStrategy } from '@vendure/core';
++import { setEntityIdStrategy } from '@vendure/core/dist/entity/set-entity-id-strategy';
++import { DataSource, MigrationInterface, QueryRunner } from 'typeorm';
++import { afterAll, beforeAll, describe, expect, it } from 'vitest';
++
++import { cancelIfQueued, claimIfQueued } from '../dispatch-request.repository';
++import { DispatchRequest } from '../entities/dispatch-request.entity';
++
++/**
++ * PR C2a, the merge condition for the cancel-versus-send design: a person's cancellation and a worker's claim of the
++ * same request are two conditional updates, and PostgreSQL lets exactly one of them change the row. This drives the
++ * REAL repository functions from two REAL connections (two query runners, each in its own transaction) and proves the
++ * second one waits for the first one's transaction and then loses, both ways round, on rollback, and over many
++ * unordered races. Throwaway database, built by the repository's own migration chain.
++ *
++ * Set `DISPATCH_TEST_PG_ADMIN_URL` (a role that can create databases). Without it this file is SKIPPED, and a skip is
++ * not a pass.
++ */
++const adminUrl = process.env.DISPATCH_TEST_PG_ADMIN_URL;
++const suffix = randomBytes(4).toString('hex');
++const MIGRATIONS_DIR = join(__dirname, '../../../migrations');
++
++let admin: DataSource;
++let db: DataSource;
++let dbName: string;
++let seq = 0;
++
++async function loadMigrations(): Promise<(new () => MigrationInterface)[]> {
++    const files = readdirSync(MIGRATIONS_DIR).filter(f => /^\d+-.*\.ts$/.test(f)).sort();
++    const classes: (new () => MigrationInterface)[] = [];
++    for (const file of files) {
++        const mod = await import(/* @vite-ignore */ join(MIGRATIONS_DIR, file));
++        classes.push(...(Object.values(mod).filter(v => typeof v === 'function') as (new () => MigrationInterface)[]));
++    }
++    return classes;
++}
++
++const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
++const PENDING = Symbol('pending');
++/** Resolves to the promise's value, or to `PENDING` if it is still waiting after `ms`. */
++const settleWithin = <T>(p: Promise<T>, ms: number) => Promise.race([p, sleep(ms).then(() => PENDING as typeof PENDING)]);
++
++async function newRequest(): Promise<{ fulfillmentId: number; dispatchRequestId: string }> {
++    const n = ++seq;
++    const dispatchRequestId = `dr_race_${suffix}_${n}`;
++    await db.getRepository(DispatchRequest).save(
++        new DispatchRequest({
++            dispatchRequestId,
++            fulfillmentId: 1000 + n,
++            attempt: 1,
++            channelId: 1,
++            orderId: 1,
++            provider: 'local-hub',
++            state: 'QUEUED',
++            zoneCode: 'z',
++            maxDistanceKm: 7,
++            distanceMetres: 1000,
++            acceptanceWindowMinutes: 10,
++            maxDeliveryAttempts: 2,
++            pincodeAllowlist: ['110001'],
++        }),
++    );
++    return { fulfillmentId: 1000 + n, dispatchRequestId };
++}
++
++const rowOf = async (dispatchRequestId: string) => (await db.getRepository(DispatchRequest).findOneByOrFail({ dispatchRequestId }));
++
++async function inTransaction(): Promise<QueryRunner> {
++    const qr = db.createQueryRunner();
++    await qr.connect();
++    await qr.startTransaction();
++    return qr;
++}
++
++describe.skipIf(!adminUrl)('cancel versus send on PostgreSQL (PR C2a merge condition)', () => {
++    beforeAll(async () => {
++        setEntityIdStrategy(new AutoIncrementIdStrategy(), [DispatchRequest] as never);
++        admin = await new DataSource({ type: 'postgres', url: adminUrl }).initialize();
++        dbName = `dispatch_it_race_${suffix}`;
++        await admin.query(`CREATE DATABASE "${dbName}"`);
++        const url = new URL(adminUrl as string);
++        url.pathname = `/${dbName}`;
++        db = await new DataSource({
++            type: 'postgres',
++            url: url.toString(),
++            migrations: await loadMigrations(),
++            entities: [DispatchRequest],
++            extra: { max: 20 },
++        }).initialize();
++        await db.runMigrations({ transaction: 'each' });
++    }, 240_000);
++
++    afterAll(async () => {
++        if (db?.isInitialized) await db.destroy();
++        if (admin?.isInitialized) {
++            await admin.query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`);
++            await admin.destroy();
++        }
++    });
++
++    it('cancel first: the claim waits for the cancelling transaction, then finds nothing to claim', async () => {
++        const r = await newRequest();
++        const cancelTx = await inTransaction();
++        const claimTx = await inTransaction();
++        try {
++            expect(await cancelIfQueued(cancelTx.manager, r.fulfillmentId)).toBe('CANCELLED'); // row locked, not yet committed
++            const claim = claimIfQueued(claimTx.manager, r.dispatchRequestId, new Date(Date.now() + 60_000));
++            expect(await settleWithin(claim, 400), 'the claim must be waiting on the row lock').toBe(PENDING);
++            await cancelTx.commitTransaction();
++            expect(await claim).toBe(false);
++            await claimTx.commitTransaction();
++        } finally {
++            await cancelTx.release();
++            await claimTx.release();
++        }
++        const row = await rowOf(r.dispatchRequestId);
++        expect(row.state).toBe('CANCELLED');
++        expect(row.sendAttempts).toBe(0);
++        expect(row.lockedUntil).toBeNull();
++    });
++
++    it('claim first: the cancellation waits for the claiming transaction, then is refused as already sending', async () => {
++        const r = await newRequest();
++        const claimTx = await inTransaction();
++        const cancelTx = await inTransaction();
++        try {
++            expect(await claimIfQueued(claimTx.manager, r.dispatchRequestId, new Date(Date.now() + 60_000))).toBe(true);
++            const cancel = cancelIfQueued(cancelTx.manager, r.fulfillmentId);
++            expect(await settleWithin(cancel, 400), 'the cancellation must be waiting on the row lock').toBe(PENDING);
++            await claimTx.commitTransaction();
++            expect(await cancel).toBe('NOT_QUEUED');
++            await cancelTx.commitTransaction();
++        } finally {
++            await claimTx.release();
++            await cancelTx.release();
++        }
++        const row = await rowOf(r.dispatchRequestId);
++        expect(row.state).toBe('SENDING');
++        expect(row.sendAttempts).toBe(1);
++        expect(row.lockedUntil).not.toBeNull();
++    });
++
++    it('a cancellation that rolls back changes nothing: the claim then succeeds', async () => {
++        const r = await newRequest();
++        const cancelTx = await inTransaction();
++        const claimTx = await inTransaction();
++        try {
++            expect(await cancelIfQueued(cancelTx.manager, r.fulfillmentId)).toBe('CANCELLED');
++            const claim = claimIfQueued(claimTx.manager, r.dispatchRequestId, new Date(Date.now() + 60_000));
++            expect(await settleWithin(claim, 300)).toBe(PENDING);
++            await cancelTx.rollbackTransaction();
++            expect(await claim).toBe(true);
++            await claimTx.commitTransaction();
++        } finally {
++            await cancelTx.release();
++            await claimTx.release();
++        }
++        expect((await rowOf(r.dispatchRequestId)).state).toBe('SENDING');
++    });
++
++    it('a second claim of the same request loses, and a request that was cancelled or is sending cannot be cancelled again', async () => {
++        const r = await newRequest();
++        const lease = new Date(Date.now() + 60_000);
++        expect(await claimIfQueued(db.manager, r.dispatchRequestId, lease)).toBe(true);
++        expect(await claimIfQueued(db.manager, r.dispatchRequestId, lease)).toBe(false);
++        expect((await rowOf(r.dispatchRequestId)).sendAttempts).toBe(1);
++        expect(await cancelIfQueued(db.manager, r.fulfillmentId)).toBe('NOT_QUEUED');
++        const c = await newRequest();
++        expect(await cancelIfQueued(db.manager, c.fulfillmentId)).toBe('CANCELLED');
++        expect(await cancelIfQueued(db.manager, c.fulfillmentId)).toBe('NOT_QUEUED');
++    });
++
++    it('a Fulfillment with no request row reports MISSING, so the caller can fail closed', async () => {
++        expect(await cancelIfQueued(db.manager, 987_654_321)).toBe('MISSING');
++    });
++
++    it('60 unordered races: exactly one side wins each time, and the row always agrees with the winner', async () => {
++        let cancelWins = 0;
++        let claimWins = 0;
++        for (let i = 0; i < 60; i++) {
++            const r = await newRequest();
++            const run = async (side: 'cancel' | 'claim') => {
++                const qr = await inTransaction();
++                try {
++                    await sleep(Math.floor(Math.random() * 8));
++                    const won = side === 'cancel' ? (await cancelIfQueued(qr.manager, r.fulfillmentId)) === 'CANCELLED' : await claimIfQueued(qr.manager, r.dispatchRequestId, new Date(Date.now() + 60_000));
++                    await sleep(Math.floor(Math.random() * 8)); // hold the lock a moment before committing
++                    await qr.commitTransaction();
++                    return won;
++                } catch (e) {
++                    await qr.rollbackTransaction();
++                    throw e;
++                } finally {
++                    await qr.release();
++                }
++            };
++            const [cancelled, claimed] = await Promise.all([run('cancel'), run('claim')]);
++            expect(cancelled !== claimed, `race ${i}: cancelled=${cancelled} claimed=${claimed}`).toBe(true);
++            const row = await rowOf(r.dispatchRequestId);
++            if (cancelled) {
++                cancelWins++;
++                expect(row.state).toBe('CANCELLED');
++                expect(row.sendAttempts).toBe(0);
++            } else {
++                claimWins++;
++                expect(row.state).toBe('SENDING');
++                expect(row.sendAttempts).toBe(1);
++            }
++        }
++        // The jitter makes both outcomes occur; if one side never won, the test is not exercising the race.
++        expect(cancelWins + claimWins).toBe(60);
++        expect(cancelWins, 'cancel never won').toBeGreaterThan(0);
++        expect(claimWins, 'claim never won').toBeGreaterThan(0);
++    }, 120_000);
++});
+diff --git a/apps/server/src/plugins/fulfilment-dispatch/test/dispatch-request-state.spec.ts b/apps/server/src/plugins/fulfilment-dispatch/test/dispatch-request-state.spec.ts
+new file mode 100644
+index 0000000..38ac348
+--- /dev/null
++++ b/apps/server/src/plugins/fulfilment-dispatch/test/dispatch-request-state.spec.ts
+@@ -0,0 +1,31 @@
++import { describe, expect, it } from 'vitest';
++
++import { dispatchStatusFor, DISPATCH_REQUEST_STATES } from '../dispatch-request-state';
++import { isKnownDispatchStatus, isStatusConsistentWithState } from '../dispatch-status';
++
++describe('request state to seller-visible dispatchStatus (DEC-106)', () => {
++    it('maps every request state to a known status', () => {
++        for (const state of DISPATCH_REQUEST_STATES) expect(isKnownDispatchStatus(dispatchStatusFor(state)), state).toBe(true);
++    });
++
++    it('QUEUED and SENDING both show QUEUED: from the seller\'s side nothing has been accepted yet', () => {
++        expect(dispatchStatusFor('QUEUED')).toBe('QUEUED');
++        expect(dispatchStatusFor('SENDING')).toBe('QUEUED');
++    });
++
++    it('only a verified provider acceptance shows ACCEPTED, and a failure shows FAILED', () => {
++        expect(dispatchStatusFor('ACCEPTED')).toBe('ACCEPTED');
++        expect(dispatchStatusFor('FAILED')).toBe('FAILED');
++    });
++
++    it('CANCELLED keeps the last status (QUEUED), which PR B\'s consistency table allows on a Cancelled Fulfillment', () => {
++        expect(dispatchStatusFor('CANCELLED')).toBe('QUEUED');
++        expect(isStatusConsistentWithState('QUEUED', 'Cancelled')).toBe(true);
++    });
++
++    it('each status is consistent with a Pending Fulfillment, where every request starts', () => {
++        for (const state of DISPATCH_REQUEST_STATES.filter(s => s !== 'CANCELLED')) {
++            expect(isStatusConsistentWithState(dispatchStatusFor(state), 'Pending'), state).toBe(true);
++        }
++    });
++});
+diff --git a/apps/server/src/plugins/fulfilment-dispatch/test/e2e/local-hub-eligibility.e2e.spec.ts b/apps/server/src/plugins/fulfilment-dispatch/test/e2e/local-hub-eligibility.e2e.spec.ts
+new file mode 100644
+index 0000000..2f190ed
+--- /dev/null
++++ b/apps/server/src/plugins/fulfilment-dispatch/test/e2e/local-hub-eligibility.e2e.spec.ts
+@@ -0,0 +1,278 @@
++import { ChannelService, RequestContext } from '@vendure/core';
++import { createTestEnvironment } from '@vendure/testing';
++import gql from 'graphql-tag';
++import { afterAll, beforeAll, describe, expect, it } from 'vitest';
++
++import { checkoutUpToPayment, pay, readOrder, resetCart } from '../../../../test-harness/checkout-helpers';
++import {
++    DispatchTestLanePlugin,
++    DispatchTestLaneService,
++    DispatchTestToolsPlugin,
++    DispatchTestToolsService,
++    dispatchDropFixture,
++    fixtureDropCoordinateResolver,
++} from '../../../../test-harness/dispatch-test-lane.plugin';
++import { createMarketplaceE2eConfig, currentIdStrategy } from '../../../../test-harness/marketplace-e2e-config';
++import { buildMarketplaceFixture, INITIAL_DATA, MarketplaceFixture } from '../../../../test-harness/marketplace-fixture';
++import { readOrderAs, transitionFulfilment } from '../../../../test-harness/stock-helpers';
++import { FulfilmentDispatchPlugin } from '../../fulfilment-dispatch.plugin';
++
++/**
++ * PR C2a, end to end on PostgreSQL through the Admin API. The production `local-hub` handler is used unchanged; the
++ * only test additions are a fixture drop coordinate (no real source exists), zone and enrolment seeding through the
++ * production services (no API exists), and the shop-location capture the seller does through the real mutation.
++ * Proves: a Fulfillment is created only when every eligibility condition holds; every refusal creates neither a
++ * Fulfillment nor a request row; the request row is created with the Fulfillment; a person cancels what is still
++ * queued, and cannot cancel what a worker is sending; a missing request record fails closed.
++ * Run under both ID strategies (E2E_ID_STRATEGY=testing|default).
++ */
++describe(`PR C2a local-hub eligibility and request creation [ids=${currentIdStrategy()}]`, () => {
++    const config = createMarketplaceE2eConfig({}, 3050, [
++        FulfilmentDispatchPlugin.init({ enabled: true, dropCoordinateResolver: fixtureDropCoordinateResolver }),
++        DispatchTestToolsPlugin,
++        DispatchTestLanePlugin,
++    ]);
++    const { server } = createTestEnvironment(config);
++    let fx: MarketplaceFixture;
++    let tools: DispatchTestToolsService;
++    let lane: DispatchTestLaneService;
++    let ctx: RequestContext;
++    let channelA: any;
++    let channelB: any;
++    let lineA1: string; // seller A, buyer b1 (pincode 110001)
++    let lineB1: string; // seller B, buyer b1
++    let lineA2: string; // seller A, buyer b2 (pincode 400001)
++
++    const A = () => fx.sellers.A.admin;
++    const B = () => fx.sellers.B.admin;
++    const admin = () => fx.superAdmin;
++
++    const NEAR = { latitude: 28.6304, longitude: 77.2177, coordSource: 'BUYER_PIN' as const }; // about 2 km from the shop
++    const FAR = { latitude: 28.7041, longitude: 77.1025, coordSource: 'BUYER_PIN' as const }; // about 13 km
++
++    beforeAll(async () => {
++        await server.init({ initialData: INITIAL_DATA, customerCount: 0 });
++        fx = await buildMarketplaceFixture(config, server, { readiness: 'defer' });
++        tools = server.app.get(DispatchTestToolsService);
++        lane = server.app.get(DispatchTestLaneService);
++        const channels = server.app.get(ChannelService);
++        const channel = await channels.getDefaultChannel();
++        ctx = new RequestContext({ apiType: 'admin', channel, isAuthorized: true, authorizedAsOwnerOnly: false });
++        const all = (await channels.findAll(ctx)).items;
++        channelA = all.find(c => c.code === fx.sellers.A.channelCode)!;
++        channelB = all.find(c => c.code === fx.sellers.B.channelCode)!;
++
++        // Seller A: shop location captured through the real mutation. Seller B has a pickup profile but no location yet.
++        await A().query(
++            gql`mutation ($input: SetSellerPickupCoordinatesInput!) { setMySellerPickupCoordinates(input: $input) { hasPickupPoint } }`,
++            { input: { latitude: 28.6139, longitude: 77.209, accuracyM: 8 } },
++        );
++
++        const sellerLine = async (paid: any, sellerKey: 'A' | 'B', sku: string) => {
++            const agg = await readOrder(admin(), paid.id);
++            const so = agg.sellerOrders.find((o: any) => o.channels.some((c: any) => c.code === fx.sellers[sellerKey].channelCode));
++            const order = await readOrderAs(fx.sellers[sellerKey].admin, so.id);
++            return order.lines.find((l: any) => l.productVariant.sku === sku).id as string;
++        };
++        await resetCart(fx.buyers.b1.shop);
++        const one = await checkoutUpToPayment(fx, fx.buyers.b1, 'b1', [{ sku: 'A-PHYS-1', quantity: 8 }, { sku: 'B-PHYS-1', quantity: 2 }]);
++        expect(one.stoppedAt).toBeUndefined();
++        const paid1 = await pay(fx.buyers.b1.shop, fx.paymentMethodCode);
++        lineA1 = await sellerLine(paid1, 'A', 'A-PHYS-1');
++        lineB1 = await sellerLine(paid1, 'B', 'B-PHYS-1');
++        await resetCart(fx.buyers.b2.shop);
++        const two = await checkoutUpToPayment(fx, fx.buyers.b2, 'b2', [{ sku: 'A-PHYS-1', quantity: 1 }]);
++        expect(two.stoppedAt).toBeUndefined();
++        const paid2 = await pay(fx.buyers.b2.shop, fx.paymentMethodCode);
++        lineA2 = await sellerLine(paid2, 'A', 'A-PHYS-1');
++    }, 400_000);
++    afterAll(async () => {
++        dispatchDropFixture.coordinate = null;
++        await server.destroy();
++    });
++
++    /** Tries to create a `local-hub` Fulfillment for one unit of a line, as `client`. Returns the mutation result. */
++    const tryCreate = async (client: any, orderLineId: string) =>
++        (
++            await client.query(
++                gql`
++                    mutation ($input: FulfillOrderInput!) {
++                        addFulfillmentToOrder(input: $input) {
++                            __typename
++                            ... on Fulfillment { id state method }
++                            ... on CreateFulfillmentError { errorCode message fulfillmentHandlerError }
++                            ... on ErrorResult { errorCode message }
++                        }
++                    }
++                `,
++                { input: { lines: [{ orderLineId, quantity: 1 }], handler: { code: 'local-hub', arguments: [] } } },
++            )
++        ).addFulfillmentToOrder;
++
++    const counts = async () => ({ fulfilments: await tools.countLocalHubFulfillments(ctx), requests: await tools.countRequests(ctx) });
++    /** Asserts a refusal: a CreateFulfillmentError with the given text, and nothing created. */
++    async function expectRefused(client: any, line: string, text: RegExp) {
++        const before = await counts();
++        const r = await tryCreate(client, line);
++        expect(r.__typename, JSON.stringify(r)).toBe('CreateFulfillmentError');
++        expect(r.fulfillmentHandlerError).toMatch(text);
++        expect(await counts()).toEqual(before);
++    }
++
++    it('seeding: with no zone, no enrolment and no switch it is refused; each missing piece is reported in turn', async () => {
++        await expectRefused(A(), lineA1, /not switched on for your shop/); // no enabled zone
++        await tools.insertZone(ctx, channelA.id, 'zone-a', ['110001']);
++        await expectRefused(A(), lineA1, /has not opted in/);
++        await tools.optIn(ctx, channelA.id);
++        await expectRefused(A(), lineA1, /not yet been approved/);
++        await tools.approve(ctx, channelA.id);
++        dispatchDropFixture.coordinate = NEAR;
++    });
++
++    it('an eligible order creates the Fulfillment as QUEUED and its request row in the same step', async () => {
++        const r = await tryCreate(A(), lineA1);
++        expect(r, JSON.stringify(r)).toMatchObject({ __typename: 'Fulfillment', state: 'Pending', method: 'local-hub' });
++        const f = await lane.findLatest(ctx);
++        expect(f.customFields.dispatchStatus).toBe('QUEUED');
++        const row = await tools.findRequest(ctx, f.id);
++        expect(row).toMatchObject({
++            state: 'QUEUED',
++            attempt: 1,
++            provider: 'local-hub',
++            sendAttempts: 0,
++            providerReference: null,
++            lockedUntil: null,
++            zoneCode: 'zone-a',
++            maxDistanceKm: 7,
++            pincodeAllowlist: ['110001'],
++        });
++        expect(String(row!.channelId)).toBe(String(channelA.id));
++        expect(row!.dispatchRequestId).toMatch(/^dr_[0-9a-f-]{36}$/);
++        expect(row!.distanceMetres).toBeGreaterThan(1500);
++        expect(row!.distanceMetres).toBeLessThan(3000);
++        expect(await counts()).toEqual({ fulfilments: 1, requests: 1 });
++    });
++
++    it('the global switch is a live kill switch: off refuses at once, on resumes', async () => {
++        const options = (FulfilmentDispatchPlugin as unknown as { options: { enabled: boolean } }).options;
++        options.enabled = false;
++        try {
++            await expectRefused(A(), lineA1, /not available yet/);
++        } finally {
++            options.enabled = true;
++        }
++        const r = await tryCreate(A(), lineA1);
++        expect(r.__typename).toBe('Fulfillment');
++        expect((await counts()).requests).toBe(2);
++    });
++
++    it('a zone switched off, or another Channel\'s zone, does not serve this seller', async () => {
++        await tools.setZoneEnabled(ctx, channelA.id, 'zone-a', false);
++        await tools.insertZone(ctx, channelB.id, 'zone-b', ['110001']); // enabled, but for seller B
++        await expectRefused(A(), lineA1, /not switched on for your shop/);
++        await tools.setZoneEnabled(ctx, channelA.id, 'zone-a', true);
++    });
++
++    it('a suspended seller is refused, and is served again once reinstated; each change is audited', async () => {
++        await tools.suspend(ctx, channelA.id);
++        await expectRefused(A(), lineA1, /paused for your shop/);
++        await tools.reinstate(ctx, channelA.id);
++        expect((await tryCreate(A(), lineA1)).__typename).toBe('Fulfillment');
++        expect(await tools.auditActions(ctx, channelA.id)).toEqual(['OPTED_IN', 'APPROVED', 'SUSPENDED', 'REINSTATED']);
++    });
++
++    it('pincodes: the shop and the delivery address must both be on the allowlist', async () => {
++        await tools.setZonePincodes(ctx, channelA.id, 'zone-a', ['400001']);
++        await expectRefused(A(), lineA1, /Your shop is outside/); // pickup 110001 is not allowed
++        await tools.setZonePincodes(ctx, channelA.id, 'zone-a', ['110001']);
++        await expectRefused(A(), lineA2, /delivery address is outside/); // buyer b2 is in 400001
++    });
++
++    it('no drop coordinate fails closed, and so does a trip over the cap, even when the zone allows more', async () => {
++        dispatchDropFixture.coordinate = null;
++        await expectRefused(A(), lineA1, /delivery location for this order is not available/);
++        dispatchDropFixture.coordinate = FAR;
++        await expectRefused(A(), lineA1, /too far/);
++        await tools.setZoneMaxDistanceKm(ctx, channelA.id, 'zone-a', 50); // a zone may lower the cap, never raise it
++        await expectRefused(A(), lineA1, /too far/);
++        await tools.setZoneMaxDistanceKm(ctx, channelA.id, 'zone-a', 7);
++        dispatchDropFixture.coordinate = NEAR;
++    });
++
++    it('seller B: refused until it has a zone, has opted in, is approved and has a shop location; then served', async () => {
++        await tools.setZoneEnabled(ctx, channelB.id, 'zone-b', false);
++        await expectRefused(B(), lineB1, /not switched on for your shop/);
++        await tools.setZoneEnabled(ctx, channelB.id, 'zone-b', true);
++        await expectRefused(B(), lineB1, /has not opted in/);
++        await tools.optIn(ctx, channelB.id);
++        await expectRefused(B(), lineB1, /not yet been approved/);
++        await tools.approve(ctx, channelB.id);
++        await expectRefused(B(), lineB1, /pickup profile is incomplete/); // no captured shop location
++        await B().query(
++            gql`mutation ($input: SetSellerPickupCoordinatesInput!) { setMySellerPickupCoordinates(input: $input) { hasPickupPoint } }`,
++            { input: { latitude: 28.6139, longitude: 77.209, accuracyM: 10 } },
++        );
++        const ok = await tryCreate(B(), lineB1);
++        expect(ok.__typename, JSON.stringify(ok)).toBe('Fulfillment');
++        const f = await lane.findLatest(ctx);
++        expect(String((await tools.findRequest(ctx, f.id))!.channelId)).toBe(String(channelB.id));
++    });
++
++    it('a seller cannot dispatch another seller\'s order, and the Super Admin on the default Channel is not a seller shop', async () => {
++        const before = await counts();
++        await expect(tryCreate(B(), lineA1)).rejects.toThrow(); // the line is not in seller B's Channel
++        expect(await counts()).toEqual(before);
++        await expectRefused(admin(), lineA1, /from a seller shop/);
++    });
++
++    it('cancelling before it is sent: the request is cancelled with the Fulfillment and can never be claimed', async () => {
++        const created = await tryCreate(A(), lineA1);
++        expect(created.__typename).toBe('Fulfillment');
++        const f = await lane.findLatest(ctx);
++        const row = (await tools.findRequest(ctx, f.id))!;
++        expect(await transitionFulfilment(A(), created.id, 'Cancelled')).toMatchObject({ __typename: 'Fulfillment', state: 'Cancelled' });
++        expect((await tools.findRequest(ctx, f.id))!.state).toBe('CANCELLED');
++        expect(await tools.claimForSending(ctx, row.dispatchRequestId)).toBe(false);
++    });
++
++    it('cancelling while it is being sent is refused for seller and administrator, and nothing changes', async () => {
++        const created = await tryCreate(A(), lineA1);
++        expect(created.__typename).toBe('Fulfillment');
++        const f = await lane.findLatest(ctx);
++        const row = (await tools.findRequest(ctx, f.id))!;
++        expect(await tools.claimForSending(ctx, row.dispatchRequestId)).toBe(true); // a worker has taken it
++        const apiId = created.id as string;
++        for (const client of [A(), admin()]) {
++            const r = await transitionFulfilment(client, apiId, 'Cancelled');
++            expect(r.__typename).toBe('FulfillmentStateTransitionError');
++            expect(r.transitionError).toMatch(/being sent to the provider right now/);
++        }
++        const after = (await tools.findRequest(ctx, f.id))!;
++        expect(after.state).toBe('SENDING');
++        expect(after.sendAttempts).toBe(1);
++        expect((await lane.findById(ctx, f.id)).state).toBe('Pending');
++        expect((await lane.findById(ctx, f.id)).customFields.dispatchStatus).toBe('QUEUED'); // SENDING is shown as QUEUED
++    });
++
++    it('a local-hub Fulfillment with no request record cannot be cancelled by a person (fails closed)', async () => {
++        const created = await tryCreate(A(), lineA1);
++        expect(created.__typename).toBe('Fulfillment');
++        const f = await lane.findLatest(ctx);
++        await tools.deleteRequest(ctx, f.id);
++        const r = await transitionFulfilment(A(), created.id, 'Cancelled');
++        expect(r.__typename).toBe('FulfillmentStateTransitionError');
++        expect(r.transitionError).toMatch(/no dispatch record/);
++        expect((await lane.findById(ctx, f.id)).state).toBe('Pending');
++    });
++
++    it('a person still cannot ship or deliver a queued local-hub Fulfillment', async () => {
++        const created = await tryCreate(A(), lineA1);
++        expect(created.__typename).toBe('Fulfillment');
++        const apiId = created.id as string;
++        for (const state of ['Shipped', 'Delivered']) {
++            const r = await transitionFulfilment(A(), apiId, state);
++            expect(r.__typename).toBe('FulfillmentStateTransitionError');
++            expect(r.transitionError).toMatch(/managed by the delivery provider/);
++        }
++    });
++});
+diff --git a/apps/server/src/plugins/fulfilment-dispatch/test/e2e/local-hub-production-guard.e2e.spec.ts b/apps/server/src/plugins/fulfilment-dispatch/test/e2e/local-hub-production-guard.e2e.spec.ts
+index 9367fe6..bd13a23 100644
+--- a/apps/server/src/plugins/fulfilment-dispatch/test/e2e/local-hub-production-guard.e2e.spec.ts
++++ b/apps/server/src/plugins/fulfilment-dispatch/test/e2e/local-hub-production-guard.e2e.spec.ts
+@@ -11,15 +11,17 @@ import { DispatchTestToolsPlugin, DispatchTestToolsService } from '../../../../t
+ import { FulfilmentDispatchPlugin } from '../../fulfilment-dispatch.plugin';
+ 
+ /**
+- * PR B production-configuration guard (plan section 3.3 item 5). `FulfilmentDispatchPlugin` is registered as
+- * `vendure-config.ts` does, with NO test lane: the only addition is `DispatchTestToolsPlugin`, which has no handler
+- * override and exists because e2e specs may not import the database connection. Run under both ID strategies.
++ * Production-configuration guard (PR B plan section 3.3 item 5, kept and widened in PR C2a). `FulfilmentDispatchPlugin`
++ * is registered as `vendure-config.ts` does: the global switch is OFF and there is no drop-coordinate source. The only
++ * addition is `DispatchTestToolsPlugin`, which replaces nothing and exists because e2e specs may not import the
++ * database connection. Run under both ID strategies.
+  *
+- * Proves that registering the `local-hub` handler, and even selecting it on a shipping method (the Dashboard
+- * "Fulfillment handler" dropdown), cannot create a Fulfillment or start a dispatch, that `manual-fulfillment` is
+- * unaffected, and that `dispatchStatus` is read-only and not in the Shop API.
++ * Proves that registering the `local-hub` handler, selecting it on a shipping method (the Dashboard "Fulfillment
++ * handler" dropdown), and even seeding an enabled zone and an approved enrolment cannot create a Fulfillment or a
++ * dispatch request while the switch is off, that `manual-fulfillment` is unaffected, and that `dispatchStatus` is
++ * read-only and not in the Shop API.
+  */
+-describe(`PR B local-hub production guard [ids=${currentIdStrategy()}]`, () => {
++describe(`local-hub production guard, switch off [ids=${currentIdStrategy()}]`, () => {
+     const config = createMarketplaceE2eConfig({}, 3050, [FulfilmentDispatchPlugin.init({ enabled: false }), DispatchTestToolsPlugin]);
+     const { server } = createTestEnvironment(config);
+     let fx: MarketplaceFixture;
+@@ -106,15 +108,20 @@ describe(`PR B local-hub production guard [ids=${currentIdStrategy()}]`, () => {
+         expect(await fulfilmentCount()).toBe(0);
+     });
+ 
+-    it('an enabled zone row inserted at service level does not make the handler usable (PR B refuses unconditionally)', async () => {
+-        const channel = await server.app.get(ChannelService).getDefaultChannel();
++    it('with the global switch off, an enabled zone and an approved enrolment still do not make the handler usable', async () => {
++        const channels = server.app.get(ChannelService);
++        const channel = await channels.getDefaultChannel();
+         const ctx = new RequestContext({ apiType: 'admin', channel, isAuthorized: true, authorizedAsOwnerOnly: false });
+         const tools = server.app.get(DispatchTestToolsService);
+-        const sellerChannel = (await server.app.get(ChannelService).findAll(ctx)).items.find(c => c.code === fx.sellers.A.channelCode)!;
++        const sellerChannel = (await channels.findAll(ctx)).items.find(c => c.code === fx.sellers.A.channelCode)!;
+         await tools.insertEnabledZone(ctx, sellerChannel.id, 'guard-zone', ['110001']);
++        await tools.optIn(ctx, sellerChannel.id);
++        await tools.approve(ctx, sellerChannel.id);
+         const r = (await tryLocalHub(seller())).addFulfillmentToOrder;
+         expect(r.__typename).toBe('CreateFulfillmentError');
++        expect(r.fulfillmentHandlerError).toMatch(/not available yet/);
+         expect(await tools.countLocalHubFulfillments(ctx)).toBe(0);
++        expect(await tools.countRequests(ctx)).toBe(0);
+     });
+ 
+     it('manual-fulfillment is unchanged beside it: Pending, Shipped, Delivered', async () => {
+diff --git a/apps/server/src/plugins/fulfilment-dispatch/test/e2e/local-hub-transition-matrix.e2e.spec.ts b/apps/server/src/plugins/fulfilment-dispatch/test/e2e/local-hub-transition-matrix.e2e.spec.ts
+index 672a87e..42d1171 100644
+--- a/apps/server/src/plugins/fulfilment-dispatch/test/e2e/local-hub-transition-matrix.e2e.spec.ts
++++ b/apps/server/src/plugins/fulfilment-dispatch/test/e2e/local-hub-transition-matrix.e2e.spec.ts
+@@ -4,7 +4,14 @@ import gql from 'graphql-tag';
+ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+ 
+ import { checkoutUpToPayment, pay, readOrder, resetCart } from '../../../../test-harness/checkout-helpers';
+-import { DispatchTestLanePlugin, DispatchTestLaneService, DispatchTestToolsPlugin, DispatchTestToolsService, dispatchTestLane } from '../../../../test-harness/dispatch-test-lane.plugin';
++import {
++    DispatchTestLanePlugin,
++    DispatchTestLaneService,
++    DispatchTestToolsPlugin,
++    DispatchTestToolsService,
++    dispatchDropFixture,
++    fixtureDropCoordinateResolver,
++} from '../../../../test-harness/dispatch-test-lane.plugin';
+ import { createMarketplaceE2eConfig, currentIdStrategy } from '../../../../test-harness/marketplace-e2e-config';
+ import { buildMarketplaceFixture, INITIAL_DATA, MarketplaceFixture } from '../../../../test-harness/marketplace-fixture';
+ import { readOrderAs, transitionFulfilment } from '../../../../test-harness/stock-helpers';
+@@ -13,12 +20,15 @@ import { createSystemWorkerContext } from '../../worker-context';
+ 
+ /**
+  * PR B: the registered `local-hub` handler's real `onFulfillmentTransition` and veto, driven through Vendure's real
+- * Fulfillment pipeline on PostgreSQL (plan section 3.2 and 3.3). Only the handler's `createFulfillment` is replaced
+- * by the harness-only test lane; the veto, the state machine and the transition code are production code.
++ * Fulfillment pipeline on PostgreSQL (plan section 3.2 and 3.3). Since PR C2a nothing in the handler is replaced:
++ * every Fulfillment is created through the Admin API by an enrolled seller in an enabled zone, with a fixture drop
++ * coordinate, so the eligibility guard, the request row and the cancel exclusion are production code too. Statuses the
++ * real flow cannot reach yet (`ACCEPTED`, `FAILED`, null, unknown) are set afterwards through the entity repository,
++ * the way the worker will. The veto expectations are unchanged from PR B.
+  * Run under both ID strategies (E2E_ID_STRATEGY=testing|default).
+  */
+ describe(`PR B local-hub transition matrix [ids=${currentIdStrategy()}]`, () => {
+-    const config = createMarketplaceE2eConfig({}, 3050, [FulfilmentDispatchPlugin.init({ enabled: false }), DispatchTestToolsPlugin, DispatchTestLanePlugin]);
++    const config = createMarketplaceE2eConfig({}, 3050, [FulfilmentDispatchPlugin.init({ enabled: true, dropCoordinateResolver: fixtureDropCoordinateResolver }), DispatchTestToolsPlugin, DispatchTestLanePlugin]);
+     const { server } = createTestEnvironment(config);
+     let fx: MarketplaceFixture;
+     let lineId: string;
+@@ -27,7 +37,6 @@ describe(`PR B local-hub transition matrix [ids=${currentIdStrategy()}]`, () =>
+     let orders: OrderService;
+     let internalCtx: RequestContext;
+     let workerCtx: RequestContext;
+-    let seq = 0;
+ 
+     const seller = () => fx.sellers.A.admin;
+     const admin = () => fx.superAdmin;
+@@ -46,6 +55,17 @@ describe(`PR B local-hub transition matrix [ids=${currentIdStrategy()}]`, () =>
+         internalCtx = new RequestContext({ apiType: 'admin', channel, isAuthorized: true, authorizedAsOwnerOnly: false });
+         workerCtx = createSystemWorkerContext(channel);
+ 
++        // Seed what has no API yet: a pickup point, a drop coordinate, an enabled zone and an approved enrolment.
++        await seller().query(
++            gql`mutation ($input: SetSellerPickupCoordinatesInput!) { setMySellerPickupCoordinates(input: $input) { hasPickupPoint } }`,
++            { input: { latitude: 28.6139, longitude: 77.209, accuracyM: 8 } },
++        );
++        dispatchDropFixture.coordinate = { latitude: 28.6304, longitude: 77.2177, coordSource: 'BUYER_PIN' };
++        const sellerChannel = (await server.app.get(ChannelService).findAll(internalCtx)).items.find(c => c.code === fx.sellers.A.channelCode)!;
++        await tools.insertZone(internalCtx, sellerChannel.id, 'matrix-zone', ['110001']);
++        await tools.optIn(internalCtx, sellerChannel.id);
++        await tools.approve(internalCtx, sellerChannel.id);
++
+         await resetCart(fx.buyers.b1.shop);
+         const { stoppedAt } = await checkoutUpToPayment(fx, fx.buyers.b1, 'b1', [{ sku: 'A-PHYS-1', quantity: 10 }]);
+         expect(stoppedAt).toBeUndefined();
+@@ -57,15 +77,16 @@ describe(`PR B local-hub transition matrix [ids=${currentIdStrategy()}]`, () =>
+         lineId = order.lines.find((l: any) => l.productVariant.sku === 'A-PHYS-1').id;
+     }, 300_000);
+     afterAll(async () => {
+-        dispatchTestLane.nextStatus = null;
++        dispatchDropFixture.coordinate = null;
+         await server.destroy();
+     });
+ 
+-    /** Creates a real `local-hub` Fulfillment through the lane and returns its API id and DB row. */
++    /**
++     * Creates a real `local-hub` Fulfillment through the Admin API, then puts it into `status` the way the worker will.
++     * A Fulfillment is always created `QUEUED` with a request row; `ACCEPTED` and `FAILED` move the row too, while null
++     * and an unknown value are written to the field alone (they are error states the veto must refuse).
++     */
+     async function create(status: string | null) {
+-        const tag = `lane-${++seq}`;
+-        dispatchTestLane.nextStatus = status;
+-        dispatchTestLane.nextTag = tag;
+         const res = await seller().query(
+             gql`
+                 mutation ($input: FulfillOrderInput!) {
+@@ -80,23 +101,27 @@ describe(`PR B local-hub transition matrix [ids=${currentIdStrategy()}]`, () =>
+         );
+         const f = res.addFulfillmentToOrder;
+         expect(f, JSON.stringify(f)).toMatchObject({ __typename: 'Fulfillment', state: 'Pending', method: 'local-hub' });
+-        const row = await lane.findByTag(internalCtx, tag);
+-        // Created -> Pending ran through the veto and was allowed, whatever the status (even null or unknown).
++        const row = await lane.findLatest(internalCtx);
++        // Created -> Pending ran through the veto and was allowed; the guard made it QUEUED and created its request row.
+         expect(row.state).toBe('Pending');
+         expect(row.handlerCode).toBe('local-hub');
+-        expect(row.customFields.dispatchStatus ?? null).toBe(status);
+-        return { apiId: f.id as string, rawId: row.id, tag };
++        expect(row.customFields.dispatchStatus).toBe('QUEUED');
++        expect((await tools.findRequest(internalCtx, row.id))?.state).toBe('QUEUED');
++        if (status === 'ACCEPTED' || status === 'FAILED') await lane.setRequestState(internalCtx, row.id, status);
++        else if (status !== 'QUEUED') await lane.setStatus(internalCtx, row.id, status);
++        expect((await lane.findById(internalCtx, row.id)).customFields.dispatchStatus ?? null).toBe(status);
++        return { apiId: f.id as string, rawId: row.id };
+     }
+-    const stateOf = async (tag: string) => (await lane.findByTag(internalCtx, tag)).state;
++    const stateOf = async (f: { rawId: any }) => (await lane.findById(internalCtx, f.rawId)).state;
+ 
+-    async function expectVetoed(f: { apiId: string; tag: string }, state: string, reason: RegExp) {
+-        const before = await stateOf(f.tag);
++    async function expectVetoed(f: { apiId: string; rawId: any }, state: string, reason: RegExp) {
++        const before = await stateOf(f);
+         for (const [who, client] of actors()) {
+             const r = await transitionFulfilment(client, f.apiId, state);
+             expect(r.__typename, `${who}: ${before} -> ${state}: ${JSON.stringify(r)}`).toBe('FulfillmentStateTransitionError');
+             expect(r.transitionError, `${who}: ${before} -> ${state}`).toMatch(reason);
+         }
+-        expect(await stateOf(f.tag), `${before} -> ${state} must not change the state`).toBe(before);
++        expect(await stateOf(f), `${before} -> ${state} must not change the state`).toBe(before);
+     }
+ 
+     it('QUEUED: seller and administrator may each cancel a Pending Fulfillment; every other transition is refused for both', async () => {
+@@ -148,11 +173,11 @@ describe(`PR B local-hub transition matrix [ids=${currentIdStrategy()}]`, () =>
+         for (const [name, ctx] of [['internal context with no user', internalCtx], ['context rebuilt from job data', rebuilt]] as const) {
+             const r = await orders.transitionFulfillmentToState(ctx, f.rawId, 'Cancelled');
+             expect((r as any).transitionError, name).toMatch(/resolved by an operator|managed by the delivery provider/);
+-            expect(await stateOf(f.tag), name).toBe('Pending');
++            expect(await stateOf(f), name).toBe('Pending');
+         }
+         // The trusted worker context, copied inside a transaction, is allowed whatever the status (here FAILED).
+         const cancelled = await tools.transitionInTransaction(workerCtx, f.rawId, 'Cancelled');
+         expect(cancelled).toMatchObject({ state: 'Cancelled' });
+-        expect(await stateOf(f.tag)).toBe('Cancelled');
++        expect(await stateOf(f)).toBe('Cancelled');
+     });
+ });
+diff --git a/apps/server/src/plugins/fulfilment-dispatch/test/eligibility.spec.ts b/apps/server/src/plugins/fulfilment-dispatch/test/eligibility.spec.ts
+new file mode 100644
+index 0000000..7491876
+--- /dev/null
++++ b/apps/server/src/plugins/fulfilment-dispatch/test/eligibility.spec.ts
+@@ -0,0 +1,167 @@
++import { describe, expect, it } from 'vitest';
++
++import {
++    decideEligibility,
++    distanceMetres,
++    ELIGIBILITY_MESSAGES,
++    ELIGIBILITY_REASONS,
++    EligibilityInput,
++    EligibilityReason,
++    HARD_MAX_DISTANCE_KM,
++} from '../eligibility/eligibility';
++
++const SHOP = { latitude: 28.6139, longitude: 77.209 };
++const pickup = { name: 'Shop', phone: '+919876543210', addressLines: ['1 Test Street'], pincode: '110001', ...SHOP };
++const zone = { zoneCode: 'z1', pincodeAllowlist: ['110001', '110002'], maxDistanceKm: 7, acceptanceWindowMinutes: 10, maxDeliveryAttempts: 2 };
++const active = { optedInAt: new Date(), approvedAt: new Date(), suspendedAt: null };
++const NEAR = { latitude: 28.6304, longitude: 77.2177 }; // about 2 km
++const FAR = { latitude: 28.7041, longitude: 77.1025 }; // about 13 km
++
++/** An input that passes every check. Each test breaks exactly one thing. */
++const eligible = (over: Partial<EligibilityInput> = {}): EligibilityInput => ({
++    dispatchEnabled: true,
++    channelIsSeller: true,
++    orderCount: 1,
++    enabledZones: [zone],
++    enrolment: active,
++    pickup,
++    dropPincode: '110002',
++    dropCoordinate: NEAR,
++    ...over,
++});
++const reasonOf = (input: EligibilityInput) => {
++    const d = decideEligibility(input);
++    return d.ok ? 'OK' : d.reason;
++};
++
++describe('decideEligibility (PR C2a decision table)', () => {
++    it('passes an eligible request and reports the zone, the cap applied and the distance', () => {
++        const d = decideEligibility(eligible());
++        expect(d.ok).toBe(true);
++        if (d.ok) {
++            expect(d.zone.zoneCode).toBe('z1');
++            expect(d.effectiveMaxDistanceKm).toBe(7);
++            expect(d.distanceMetres).toBeGreaterThan(1500);
++            expect(d.distanceMetres).toBeLessThan(3000);
++        }
++    });
++
++    const refusals: Array<[string, Partial<EligibilityInput>, EligibilityReason]> = [
++        ['the global switch is off', { dispatchEnabled: false }, 'DISPATCH_DISABLED'],
++        ['the Channel is not a seller shop', { channelIsSeller: false }, 'NOT_A_SELLER_CHANNEL'],
++        ['no order', { orderCount: 0 }, 'SINGLE_ORDER_REQUIRED'],
++        ['two orders', { orderCount: 2 }, 'SINGLE_ORDER_REQUIRED'],
++        ['no enabled zone', { enabledZones: [] }, 'NO_ENABLED_ZONE'],
++        ['no enrolment row', { enrolment: null }, 'NOT_OPTED_IN'],
++        ['approved but never opted in', { enrolment: { optedInAt: null, approvedAt: new Date(), suspendedAt: null } }, 'NOT_OPTED_IN'],
++        ['opted in but not approved', { enrolment: { optedInAt: new Date(), approvedAt: null, suspendedAt: null } }, 'NOT_APPROVED'],
++        ['suspended', { enrolment: { ...active, suspendedAt: new Date() } }, 'SUSPENDED'],
++        ['no pickup point', { pickup: null }, 'PICKUP_INCOMPLETE'],
++        ['pickup pincode off the allowlist', { pickup: { ...pickup, pincode: '560001' } }, 'PICKUP_PINCODE_NOT_ALLOWED'],
++        ['drop pincode off the allowlist', { dropPincode: '400001' }, 'DROP_PINCODE_NOT_ALLOWED'],
++        ['no drop pincode', { dropPincode: null }, 'DROP_PINCODE_NOT_ALLOWED'],
++        [
++            'pincodes allowed only by different zones',
++            { enabledZones: [{ ...zone, zoneCode: 'a', pincodeAllowlist: ['110001'] }, { ...zone, zoneCode: 'b', pincodeAllowlist: ['110002'] }] },
++            'PINCODES_IN_DIFFERENT_ZONES',
++        ],
++        ['no drop coordinate', { dropCoordinate: null }, 'COORDINATES_MISSING'],
++        ['a NaN coordinate', { dropCoordinate: { latitude: Number.NaN, longitude: 77 } }, 'COORDINATES_MISSING'],
++        ['a latitude out of range', { dropCoordinate: { latitude: 91, longitude: 77 } }, 'COORDINATES_MISSING'],
++        ['a longitude out of range', { dropCoordinate: { latitude: 28, longitude: 181 } }, 'COORDINATES_MISSING'],
++        ['a trip over the cap', { dropCoordinate: FAR }, 'OUT_OF_RANGE'],
++    ];
++    for (const [name, over, reason] of refusals) {
++        it(`refuses with ${reason} when ${name}`, () => {
++            expect(reasonOf(eligible(over))).toBe(reason);
++        });
++    }
++
++    it('checks run cheapest first: with several problems the earliest check in the list is reported', () => {
++        const everythingWrong = eligible({
++            dispatchEnabled: false,
++            channelIsSeller: false,
++            orderCount: 3,
++            enabledZones: [],
++            enrolment: null,
++            pickup: null,
++            dropPincode: null,
++            dropCoordinate: null,
++        });
++        expect(reasonOf(everythingWrong)).toBe('DISPATCH_DISABLED');
++        expect(reasonOf({ ...everythingWrong, dispatchEnabled: true })).toBe('NOT_A_SELLER_CHANNEL');
++        expect(reasonOf({ ...everythingWrong, dispatchEnabled: true, channelIsSeller: true })).toBe('SINGLE_ORDER_REQUIRED');
++        expect(reasonOf({ ...everythingWrong, dispatchEnabled: true, channelIsSeller: true, orderCount: 1 })).toBe('NO_ENABLED_ZONE');
++        expect(reasonOf(eligible({ enrolment: null, pickup: null, dropCoordinate: null }))).toBe('NOT_OPTED_IN');
++        expect(reasonOf(eligible({ pickup: null, dropCoordinate: null }))).toBe('PICKUP_INCOMPLETE');
++        expect(reasonOf(eligible({ dropPincode: '400001', dropCoordinate: null }))).toBe('DROP_PINCODE_NOT_ALLOWED');
++        expect(reasonOf(eligible({ dropCoordinate: null }))).toBe('COORDINATES_MISSING');
++    });
++
++    it('a suspended seller is reported as suspended even if it never finished enrolling', () => {
++        expect(reasonOf(eligible({ enrolment: { optedInAt: null, approvedAt: null, suspendedAt: new Date() } }))).toBe('SUSPENDED');
++    });
++
++    describe('the distance cap', () => {
++        const at = (km: number) => ({ latitude: SHOP.latitude + km / 111.19, longitude: SHOP.longitude });
++        it('the platform ceiling is 7 km', () => {
++            expect(HARD_MAX_DISTANCE_KM).toBe(7);
++        });
++        it('allows a trip just inside the cap and refuses one just outside it', () => {
++            expect(reasonOf(eligible({ dropCoordinate: at(6.9) }))).toBe('OK');
++            expect(reasonOf(eligible({ dropCoordinate: at(7.1) }))).toBe('OUT_OF_RANGE');
++        });
++        it('a zone may lower the cap', () => {
++            const tight = [{ ...zone, maxDistanceKm: 1 }];
++            expect(reasonOf(eligible({ enabledZones: tight, dropCoordinate: at(0.9) }))).toBe('OK');
++            expect(reasonOf(eligible({ enabledZones: tight, dropCoordinate: at(1.1) }))).toBe('OUT_OF_RANGE');
++            const d = decideEligibility(eligible({ enabledZones: tight, dropCoordinate: at(0.5) }));
++            expect(d.ok && d.effectiveMaxDistanceKm).toBe(1);
++        });
++        it('a zone can never raise it above 7 km', () => {
++            const loose = [{ ...zone, maxDistanceKm: 50 }];
++            expect(reasonOf(eligible({ enabledZones: loose, dropCoordinate: at(7.5) }))).toBe('OUT_OF_RANGE');
++            const d = decideEligibility(eligible({ enabledZones: loose, dropCoordinate: at(5) }));
++            expect(d.ok && d.effectiveMaxDistanceKm).toBe(7);
++        });
++        it('the drop and the shop at the same point is a zero-distance trip, allowed', () => {
++            const d = decideEligibility(eligible({ dropCoordinate: SHOP }));
++            expect(d.ok && d.distanceMetres).toBe(0);
++        });
++    });
++
++    it('with several enabled zones the first one (in the order given) that allows both pincodes is used', () => {
++        const zones = [
++            { ...zone, zoneCode: 'a', pincodeAllowlist: ['999999'] },
++            { ...zone, zoneCode: 'b', pincodeAllowlist: ['110001', '110002'], acceptanceWindowMinutes: 15 },
++            { ...zone, zoneCode: 'c', pincodeAllowlist: ['110001', '110002'] },
++        ];
++        const d = decideEligibility(eligible({ enabledZones: zones }));
++        expect(d.ok && d.zone.zoneCode).toBe('b');
++    });
++});
++
++describe('distanceMetres', () => {
++    it('matches a known pair: one degree of latitude is about 111.2 km', () => {
++        const d = distanceMetres({ latitude: 10, longitude: 20 }, { latitude: 11, longitude: 20 });
++        expect(d).toBeGreaterThan(111_000);
++        expect(d).toBeLessThan(111_400);
++    });
++    it('is symmetric and zero for the same point', () => {
++        expect(distanceMetres(SHOP, NEAR)).toBe(distanceMetres(NEAR, SHOP));
++        expect(distanceMetres(SHOP, SHOP)).toBe(0);
++    });
++});
++
++describe('eligibility messages', () => {
++    it('has a message for every reason, and none carries personal or location data or an internal code', () => {
++        for (const reason of ELIGIBILITY_REASONS) {
++            const message = ELIGIBILITY_MESSAGES[reason];
++            expect(message, reason).toBeTruthy();
++            expect(message, reason).not.toMatch(/\d{4,}/); // no pincode, phone or coordinate
++            expect(message, reason).not.toMatch(/[A-Z]{3,}_[A-Z_]{3,}/); // no internal reason code
++            expect(message, reason).not.toMatch(/@/);
++        }
++        expect(Object.keys(ELIGIBILITY_MESSAGES).sort()).toEqual([...ELIGIBILITY_REASONS].sort());
++    });
++});
+diff --git a/apps/server/src/plugins/fulfilment-dispatch/test/import-boundaries.spec.ts b/apps/server/src/plugins/fulfilment-dispatch/test/import-boundaries.spec.ts
+index 93575cb..7f30061 100644
+--- a/apps/server/src/plugins/fulfilment-dispatch/test/import-boundaries.spec.ts
++++ b/apps/server/src/plugins/fulfilment-dispatch/test/import-boundaries.spec.ts
+@@ -40,6 +40,17 @@ describe('FulfilmentDispatchPlugin module boundaries (ADR-020 section 3)', () =>
+         expect(offenders).toEqual([]);
+     });
+ 
++    it('seller-marketplace takes only the pickup-point seam from fulfilment-contracts (PR C2a)', () => {
++        const taken = new Set<string>();
++        for (const f of walk(join(PLUGINS, 'seller-marketplace')).filter(f => !/\/test\//.test(f))) {
++            const src = readFileSync(f, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
++            for (const m of src.matchAll(/import\s*\{([^}]*)\}\s*from\s*['"][^'"]*fulfilment-contracts[^'"]*['"]/g)) {
++                m[1].split(',').map(n => n.trim()).filter(Boolean).forEach(n => taken.add(n));
++            }
++        }
++        expect([...taken].sort()).toEqual(['PICKUP_POINT_READER', 'PickupPointReader', 'PickupPointView']);
++    });
++
+     it('fulfilment-contracts imports only its own files, and neither plugin', () => {
+         const files = walk(join(PLUGINS, 'fulfilment-contracts'));
+         expect(files.length).toBeGreaterThan(0);
+diff --git a/apps/server/src/plugins/fulfilment-dispatch/test/local-hub-handler.spec.ts b/apps/server/src/plugins/fulfilment-dispatch/test/local-hub-handler.spec.ts
+index 1964542..29298d0 100644
+--- a/apps/server/src/plugins/fulfilment-dispatch/test/local-hub-handler.spec.ts
+@@ -1,5 +1,9 @@
+-import { Channel, CurrencyCode, getConfigurationFunction, LanguageCode, RequestContext } from '@vendure/core';
+-import { describe, expect, it } from 'vitest';
++import { Channel, CurrencyCode, getConfigurationFunction, Injector, LanguageCode, RequestContext } from '@vendure/core';
++import { describe, expect, it, vi } from 'vitest';
++
++import { DispatchEligibilityService } from '../dispatch-eligibility.service';
++import { CANCEL_WHILE_SENDING_REFUSED, DispatchRequestService } from '../dispatch-request.service';
++import { ELIGIBILITY_MESSAGES } from '../eligibility/eligibility';
+ 
+ import { LOCAL_HUB_CREATION_REFUSED, LOCAL_HUB_HANDLER_CODE, createLocalHubHandler } from '../local-hub-handler';
+ import { FulfilmentDispatchPlugin } from '../fulfilment-dispatch.plugin';
+@@ -23,6 +27,20 @@ const person = new RequestContext({
+ 
+ const handler = createLocalHubHandler();
+ 
++/** A handler wired to stub services, so the handler's own logic is tested without a database. */
++function wiredHandler(over: { evaluate?: (...a: unknown[]) => unknown; create?: () => unknown; cancel?: () => unknown } = {}) {
++    const evaluate = vi.fn(over.evaluate ?? (async () => ({ ok: true })));
++    const create = vi.fn(over.create ?? (async () => ({})));
++    const cancel = vi.fn(over.cancel ?? (async () => true));
++    const h = createLocalHubHandler();
++    const services = new Map<unknown, unknown>([
++        [DispatchEligibilityService, { evaluate }],
++        [DispatchRequestService, { createForFulfillment: create, cancelQueuedForPerson: cancel }],
++    ]);
++    void h.init({ get: (t: unknown) => services.get(t) } as unknown as Injector);
++    return { h, evaluate, create, cancel };
++}
++
+ describe('local-hub FulfillmentHandler (PR B)', () => {
+     it('has the code `local-hub` and no arguments', () => {
+         expect(handler.code).toBe(LOCAL_HUB_HANDLER_CODE);
+@@ -30,16 +48,32 @@ describe('local-hub FulfillmentHandler (PR B)', () => {
+         expect(handler.args).toEqual({});
+     });
+ 
+-    it('refuses creation for every caller, including a context marked as the system worker', async () => {
++    it('an uninitialised handler refuses creation for every caller, including a system worker context (fails closed)', async () => {
+         for (const ctx of [person, createSystemWorkerContext(channel)]) {
+             await expect(Promise.resolve().then(() => handler.createFulfillment(ctx, [], [], []))).rejects.toThrow(LOCAL_HUB_CREATION_REFUSED);
+         }
+     });
+ 
++    it('creation runs the eligibility guard with the total quantity, and creates a QUEUED Fulfillment only when it passes', async () => {
++        const { h, evaluate } = wiredHandler();
++        const lines = [{ orderLineId: 1, quantity: 2 }, { orderLineId: 2, quantity: 3 }];
++        const result = await h.createFulfillment(person, [{ id: 1 } as never], lines as never, []);
++        expect(evaluate).toHaveBeenCalledWith(person, [{ id: 1 }], 5);
++        expect(result).toEqual({ method: 'local-hub', trackingCode: '', customFields: { dispatchStatus: 'QUEUED' } });
++    });
++
++    it('a refused guard throws the seller-facing message for its reason and creates nothing', async () => {
++        for (const reason of Object.keys(ELIGIBILITY_MESSAGES) as Array<keyof typeof ELIGIBILITY_MESSAGES>) {
++            const { h } = wiredHandler({ evaluate: async () => ({ ok: false, reason }) });
++            await expect(Promise.resolve().then(() => h.createFulfillment(person, [], [], []))).rejects.toThrow(ELIGIBILITY_MESSAGES[reason]);
++        }
++    });
++
+     it('runs the veto on the persisted status through onFulfillmentTransition', async () => {
+-        const fulfillment = (status: unknown) => ({ customFields: { dispatchStatus: status } }) as never;
++        const { h } = wiredHandler();
++        const fulfillment = (status: unknown) => ({ id: 5, customFields: { dispatchStatus: status } }) as never;
+         const run = (from: string, to: string, ctx: RequestContext, status: unknown) =>
+-            Promise.resolve(handler.onFulfillmentTransition(from as never, to as never, { ctx, fulfillment: fulfillment(status), orders: [] } as never));
++            Promise.resolve(h.onFulfillmentTransition(from as never, to as never, { ctx, fulfillment: fulfillment(status), orders: [] } as never));
+         expect(await run('Created', 'Pending', person, null)).toBe(true);
+         expect(await run('Pending', 'Cancelled', person, 'QUEUED')).toBe(true);
+         expect(await run('Pending', 'Cancelled', person, 'ACCEPTED')).toEqual(expect.stringMatching(/Request cancellation/));
+@@ -47,6 +81,38 @@ describe('local-hub FulfillmentHandler (PR B)', () => {
+         expect(await run('Pending', 'Shipped', createSystemWorkerContext(channel), null)).toBe(true);
+     });
+ 
++    it('Created to Pending creates the request row, and a failure there is thrown so the whole creation rolls back', async () => {
++        const { h, create } = wiredHandler();
++        const data = { ctx: person, fulfillment: { id: 5, customFields: {} }, orders: [{ id: 1 }] } as never;
++        expect(await h.onFulfillmentTransition('Created', 'Pending', data)).toBe(true);
++        expect(create).toHaveBeenCalledTimes(1);
++        const failing = wiredHandler({ create: async () => { throw new Error('refused'); } });
++        await expect(Promise.resolve().then(() => failing.h.onFulfillmentTransition('Created', 'Pending', data))).rejects.toThrow('refused');
++        // An uninitialised handler never lets a Created -> Pending through without a request row.
++        await expect(Promise.resolve().then(() => handler.onFulfillmentTransition('Created', 'Pending', data))).rejects.toThrow(LOCAL_HUB_CREATION_REFUSED);
++    });
++
++    it('a person cancelling a QUEUED Fulfillment goes through the conditional update, and its refusal is the veto reason', async () => {
++        const allowed = wiredHandler();
++        const data = (ctx: RequestContext) => ({ ctx, fulfillment: { id: 5, customFields: { dispatchStatus: 'QUEUED' } }, orders: [] }) as never;
++        expect(await allowed.h.onFulfillmentTransition('Pending', 'Cancelled', data(person))).toBe(true);
++        expect(allowed.cancel).toHaveBeenCalledWith(person, 5);
++        const sending = wiredHandler({ cancel: async () => CANCEL_WHILE_SENDING_REFUSED });
++        expect(await sending.h.onFulfillmentTransition('Pending', 'Cancelled', data(person))).toBe(CANCEL_WHILE_SENDING_REFUSED);
++    });
++
++    it('the system worker cancelling does not use the person-cancel path', async () => {
++        const { h, cancel } = wiredHandler();
++        const data = { ctx: createSystemWorkerContext(channel), fulfillment: { id: 5, customFields: { dispatchStatus: 'FAILED' } }, orders: [] } as never;
++        expect(await h.onFulfillmentTransition('Pending', 'Cancelled', data)).toBe(true);
++        expect(cancel).not.toHaveBeenCalled();
++    });
++
++    it('an uninitialised handler refuses a person\'s cancel of a QUEUED Fulfillment', async () => {
++        const data = { ctx: person, fulfillment: { id: 5, customFields: { dispatchStatus: 'QUEUED' } }, orders: [] } as never;
++        expect(await handler.onFulfillmentTransition('Pending', 'Cancelled', data)).toEqual(expect.stringMatching(/cannot be cancelled manually/));
++    });
++
+     it('each assembled configuration gets its own handler instance, so adjusting one cannot affect another', async () => {
+         const configure = getConfigurationFunction(FulfilmentDispatchPlugin)!;
+         const assemble = async () =>
+diff --git a/apps/server/src/plugins/fulfilment-dispatch/test/payload-builder.spec.ts b/apps/server/src/plugins/fulfilment-dispatch/test/payload-builder.spec.ts
+new file mode 100644
+index 0000000..f51186e
+--- /dev/null
++++ b/apps/server/src/plugins/fulfilment-dispatch/test/payload-builder.spec.ts
+@@ -0,0 +1,76 @@
++import { describe, expect, it } from 'vitest';
++
++import { buildDispatchCreateRequest, BuildCreateRequestInput, normalisePhone } from '../eligibility/payload-builder';
++
++const input = (over: Partial<BuildCreateRequestInput> = {}): BuildCreateRequestInput => ({
++    dispatchRequestId: 'dr_0123456789abcdef',
++    fulfillmentId: 7,
++    orderId: 'T_12',
++    pickup: { name: 'Shop Contact', phone: '+919876543210', addressLines: ['1 Test Street', 'Delhi'], pincode: '110001', latitude: 28.6139, longitude: 77.209 },
++    drop: { fullName: 'Buyer One', streetLine1: '10 Buyer Road', streetLine2: 'Flat 4', city: 'Delhi', province: 'DL', postalCode: '110002', phoneNumber: '98765 00001' },
++    dropCoordinate: { latitude: 28.6304, longitude: 77.2177, coordSource: 'BUYER_PIN' },
++    itemCount: 3,
++    acceptanceWindowMinutes: 10,
++    maxDeliveryAttempts: 2,
++    requestedAt: new Date('2026-12-30T10:00:00.000Z'),
++    ...over,
++});
++
++describe('buildDispatchCreateRequest', () => {
++    it('builds a valid DISPATCH_CREATE_V1 request from trusted facts', () => {
++        const r = buildDispatchCreateRequest(input());
++        expect(r.ok).toBe(true);
++        if (!r.ok) return;
++        expect(r.value).toMatchObject({
++            contractVersion: 'DISPATCH_CREATE_V1',
++            dispatchRequestId: 'dr_0123456789abcdef',
++            fulfillmentId: '7',
++            orderId: 'T_12',
++            itemCount: 3,
++            requestedAt: '2026-12-30T10:00:00.000Z',
++            drop: { name: 'Buyer One', phone: '9876500001', pincode: '110002', coordSource: 'BUYER_PIN', addressLines: ['10 Buyer Road', 'Flat 4', 'Delhi', 'DL'] },
++        });
++    });
++
++    it('normalises the separators people type in a phone number, and nothing else', () => {
++        expect(normalisePhone('+91 98765-00001')).toBe('+919876500001');
++        expect(normalisePhone('(022) 1234.5678')).toBe('02212345678');
++        expect(normalisePhone(null)).toBe('');
++        expect(normalisePhone('12ab34')).toBe('12ab34'); // left for the contract validator to refuse
++    });
++
++    it('drops empty and whitespace-only address parts', () => {
++        const r = buildDispatchCreateRequest(input({ drop: { fullName: ' Buyer ', streetLine1: '10 Road', streetLine2: '   ', city: 'Delhi', province: null, postalCode: '110002', phoneNumber: '9876500001' } }));
++        expect(r.ok && r.value.drop.addressLines).toEqual(['10 Road', 'Delhi']);
++        expect(r.ok && r.value.drop.name).toBe('Buyer');
++    });
++
++    const bad: Array<[string, Partial<BuildCreateRequestInput>, string]> = [
++        ['no buyer name', { drop: { fullName: '', streetLine1: '10 Road', city: 'Delhi', postalCode: '110002', phoneNumber: '9876500001' } }, 'drop.name'],
++        ['no buyer phone', { drop: { fullName: 'B', streetLine1: '10 Road', city: 'Delhi', postalCode: '110002' } }, 'drop.phone'],
++        ['a malformed buyer phone', { drop: { fullName: 'B', streetLine1: '10 Road', city: 'Delhi', postalCode: '110002', phoneNumber: '12ab' } }, 'drop.phone'],
++        ['no address', { drop: { fullName: 'B', postalCode: '110002', phoneNumber: '9876500001' } }, 'drop.addressLines'],
++        ['a bad drop pincode', { drop: { fullName: 'B', streetLine1: '10 Road', postalCode: '12', phoneNumber: '9876500001' } }, 'drop.pincode'],
++        ['a zero item count', { itemCount: 0 }, 'itemCount'],
++        ['an out-of-range acceptance window', { acceptanceWindowMinutes: 0 }, 'acceptanceWindowMinutes'],
++        ['too many delivery attempts', { maxDeliveryAttempts: 9 }, 'maxDeliveryAttempts'],
++    ];
++    for (const [name, over, field] of bad) {
++        it(`refuses ${name}, naming the field and never the value`, () => {
++            const r = buildDispatchCreateRequest(input(over));
++            expect(r.ok).toBe(false);
++            if (r.ok) return;
++            expect(r.errors.some(e => e.startsWith(`${field}:`)), r.errors.join(' | ')).toBe(true);
++            expect(r.errors.join(' ')).not.toMatch(/Buyer|9876|12ab|110002|10 Road/);
++        });
++    }
++
++    it('forwards nothing outside the contract, even if the inputs carry extra properties', () => {
++        const extra = input() as unknown as Record<string, any>;
++        extra.drop = { ...extra.drop, email: 'b@example.invalid', company: 'Acme' };
++        extra.pickup = { ...extra.pickup, secret: 'x', landmark: 'near the temple' };
++        const r = buildDispatchCreateRequest(extra as never);
++        expect(r.ok).toBe(true);
++        expect(JSON.stringify(r.ok && r.value)).not.toMatch(/b@example|Acme|secret|near the temple/);
++    });
++});
+diff --git a/apps/server/src/plugins/fulfilment-dispatch/types.ts b/apps/server/src/plugins/fulfilment-dispatch/types.ts
+index eb139dc..620ecc4 100644
+--- a/apps/server/src/plugins/fulfilment-dispatch/types.ts
++++ b/apps/server/src/plugins/fulfilment-dispatch/types.ts
+@@ -1,14 +1,21 @@
++import type { DropCoordinateResolver } from './drop-coordinate-resolver';
++
+ /**
+- * Options are passed in code. There is no `process.env` in plugin runtime code (AGENTS.md), and PR A and PR B add no
+- * new environment variable.
++ * Options are passed in code. There is no `process.env` in plugin runtime code (AGENTS.md), and PR A, PR B and PR C2a
++ * add no new environment variable (the C2b worker will).
+  */
+ export interface FulfilmentDispatchPluginOptions {
+     /**
+-     * Global dispatch switch. Defaults to `false`. It changes nothing either way yet: the plugin has no worker,
+-     * route or job, and the `local-hub` handler refuses creation. Dispatch is switched on per zone with
+-     * `DispatchZoneConfig.enabled` (ADR-017 section 8) once those parts exist.
++     * Global dispatch switch (the kill switch). Defaults to `false`; `vendure-config.ts` sets `false`. While it is off
++     * the `local-hub` handler refuses creation. When on, a Fulfillment is still created only for an enrolled seller in
++     * an enabled `DispatchZoneConfig` (ADR-017 section 8). It does not start a worker: there is none yet.
+      */
+     enabled?: boolean;
++    /**
++     * Where a drop coordinate comes from. Omitted means "no source": every real order fails closed with
++     * `COORDINATES_MISSING`. Only tests pass one. The coordinate-source decision (buyer pin or geocoder) is open.
++     */
++    dropCoordinateResolver?: DropCoordinateResolver;
+ }
+ 
+ declare module '@vendure/core/dist/entity/custom-entity-fields' {
+diff --git a/apps/server/src/plugins/seller-marketplace/logistics/pickup-point-reader.service.ts b/apps/server/src/plugins/seller-marketplace/logistics/pickup-point-reader.service.ts
+new file mode 100644
+index 0000000..3866248
+--- /dev/null
++++ b/apps/server/src/plugins/seller-marketplace/logistics/pickup-point-reader.service.ts
+@@ -0,0 +1,67 @@
++import { Injectable } from "@nestjs/common";
++import {
++  RequestContext,
++  Seller,
++  TransactionalConnection,
++} from "@vendure/core";
++
++import {
++  PickupPointReader,
++  PickupPointView,
++} from "../../fulfilment-contracts";
++import { SellerStatus } from "../catalogue/service-classification";
++import { SellerPickupProfile } from "../entities/seller-pickup-profile.entity";
++
++const BLOCKED_STATUSES = new Set<string>([
++  SellerStatus.SUSPENDED,
++  SellerStatus.REJECTED,
++]);
++
++/**
++ * Gives the dispatch plugin a seller's pickup point through the dependency-free
++ * `PICKUP_POINT_READER` seam in `fulfilment-contracts` (ADR-020 §3), so neither plugin imports the other.
++ *
++ * Read-only. It returns a usable pickup point or `null`; `null` means "not usable" (no profile, no captured
++ * coordinates, or a seller who is suspended or rejected) and the dispatch guard then fails closed. The view holds
++ * the seller's contact and address, so callers must never log it.
++ */
++@Injectable()
++export class SellerPickupPointReader implements PickupPointReader {
++  constructor(private readonly connection: TransactionalConnection) {}
++
++  async readPickupPoint(
++    ctx: unknown,
++    channelId: string | number,
++  ): Promise<PickupPointView | null> {
++    const requestCtx = ctx as RequestContext;
++    const profile = await this.connection
++      .getRepository(requestCtx, SellerPickupProfile)
++      .findOne({ where: { channelId } });
++    if (!profile) return null;
++    if (profile.latitude == null || profile.longitude == null) return null;
++
++    const seller = await this.connection
++      .getRepository(requestCtx, Seller)
++      .findOne({ where: { id: profile.sellerId } });
++    const status = seller?.customFields?.status;
++    if (!seller || (status && BLOCKED_STATUSES.has(status))) return null;
++
++    const addressLines = [
++      profile.addressLine1,
++      profile.addressLine2,
++      profile.landmark,
++      profile.city,
++    ]
++      .map((line) => (line ?? "").trim())
++      .filter((line) => line.length > 0);
++
++    return {
++      name: profile.contactName,
++      phone: profile.contactPhone,
++      addressLines,
++      pincode: profile.postalCode,
++      latitude: profile.latitude,
++      longitude: profile.longitude,
++    };
++  }
++}
+diff --git a/apps/server/src/plugins/seller-marketplace/seller-marketplace.plugin.ts b/apps/server/src/plugins/seller-marketplace/seller-marketplace.plugin.ts
+index 25d93d2..cb3e4c1 100644
+--- a/apps/server/src/plugins/seller-marketplace/seller-marketplace.plugin.ts
++++ b/apps/server/src/plugins/seller-marketplace/seller-marketplace.plugin.ts
+@@ -51,7 +51,9 @@ import { reconcileSellerCategoriesScheduledTask } from './jobs/reconcile-seller-
+ import { expireConfirmationTokensScheduledTask } from './jobs/expire-confirmation-tokens.job';
+ import { verificationExpiryScheduledTask } from './jobs/verification-expiry.job';
+ import { singleChannelInvariantScheduledTask } from './jobs/single-channel-invariant.job';
++import { SellerPickupPointReader } from './logistics/pickup-point-reader.service';
+ import { SellerPickupProfileService } from './logistics/seller-pickup-profile.service';
++import { PICKUP_POINT_READER } from '../fulfilment-contracts';
+ import { ContactTokenService } from './onboarding/contact-token.service';
+ import { PhoneOtpService } from './onboarding/phone-otp.service';
+ import { SellerApplicationService } from './onboarding/seller-application.service';
+@@ -95,6 +97,8 @@ import { EmailDeliveryListener } from '../../email/configuration/email-delivery-
+         { provide: SELLER_READINESS_PORT, useExisting: SellerReadinessPortService },
+         SellerCategoryService,
+         SellerPickupProfileService,
++        SellerPickupPointReader,
++        { provide: PICKUP_POINT_READER, useExisting: SellerPickupPointReader },
+         SellerProvisioningService,
+         SellerVerificationService,
+         SellerApplicationService,
+diff --git a/apps/server/src/plugins/seller-marketplace/test/unit/pickup-point-reader.spec.ts b/apps/server/src/plugins/seller-marketplace/test/unit/pickup-point-reader.spec.ts
+new file mode 100644
+index 0000000..6c5bd7c
+--- /dev/null
++++ b/apps/server/src/plugins/seller-marketplace/test/unit/pickup-point-reader.spec.ts
+@@ -0,0 +1,58 @@
++import { describe, expect, it } from 'vitest';
++
++import { SellerPickupPointReader } from '../../logistics/pickup-point-reader.service';
++import { SellerPickupProfile } from '../../entities/seller-pickup-profile.entity';
++
++/** A connection stub whose repositories answer from the maps below. No database. */
++function readerWith(profile: Partial<SellerPickupProfile> | null, sellerStatus: string | undefined | 'no-seller') {
++    const connection = {
++        getRepository: (_ctx: unknown, entity: { name: string }) => ({
++            findOne: async () => {
++                if (entity === SellerPickupProfile) return profile;
++                return sellerStatus === 'no-seller' ? null : { id: 3, customFields: { status: sellerStatus } };
++            },
++        }),
++    };
++    return new SellerPickupPointReader(connection as never);
++}
++
++const complete: Partial<SellerPickupProfile> = {
++    sellerId: 3,
++    channelId: 9,
++    contactName: 'Shop Contact',
++    contactPhone: '+919876543210',
++    addressLine1: '1 Test Street',
++    addressLine2: null,
++    landmark: '  Near the temple ',
++    city: 'Delhi',
++    postalCode: '110001',
++    latitude: 28.6139,
++    longitude: 77.209,
++};
++
++describe('SellerPickupPointReader (the PICKUP_POINT_READER seam)', () => {
++    it('returns the usable pickup point as a plain view', async () => {
++        const view = await readerWith(complete, 'ACTIVE').readPickupPoint({}, 9);
++        expect(view).toEqual({
++            name: 'Shop Contact',
++            phone: '+919876543210',
++            addressLines: ['1 Test Street', 'Near the temple', 'Delhi'],
++            pincode: '110001',
++            latitude: 28.6139,
++            longitude: 77.209,
++        });
++    });
++
++    it('returns null for every unusable case, never a partial view', async () => {
++        expect(await readerWith(null, 'ACTIVE').readPickupPoint({}, 9)).toBeNull(); // no profile
++        expect(await readerWith({ ...complete, latitude: null }, 'ACTIVE').readPickupPoint({}, 9)).toBeNull(); // no location
++        expect(await readerWith({ ...complete, longitude: null }, 'ACTIVE').readPickupPoint({}, 9)).toBeNull();
++        expect(await readerWith(complete, 'SUSPENDED').readPickupPoint({}, 9)).toBeNull(); // may not trade
++        expect(await readerWith(complete, 'REJECTED').readPickupPoint({}, 9)).toBeNull();
++        expect(await readerWith(complete, 'no-seller').readPickupPoint({}, 9)).toBeNull();
++    });
++
++    it('a seller with no status yet is not blocked by the reader (eligibility is decided elsewhere)', async () => {
++        expect(await readerWith(complete, undefined).readPickupPoint({}, 9)).not.toBeNull();
++    });
++});
+diff --git a/apps/server/src/test-harness/checkout-helpers.ts b/apps/server/src/test-harness/checkout-helpers.ts
+index d7935bd..ebfe308 100644
+--- a/apps/server/src/test-harness/checkout-helpers.ts
++++ b/apps/server/src/test-harness/checkout-helpers.ts
+@@ -65,7 +65,7 @@ export async function setShippingAddress(shop: SimpleGraphQLClient, buyer: 'b1'
+                 }
+             }
+         `,
+-        { input: { fullName: 'Buyer', streetLine1: '10 Buyer Road', city, postalCode, countryCode: 'IN' } },
++        { input: { fullName: 'Buyer', streetLine1: '10 Buyer Road', city, postalCode, countryCode: 'IN', phoneNumber: '9876500001' } },
+     );
+     return res.setOrderShippingAddress;
+ }
+diff --git a/apps/server/src/test-harness/dispatch-test-lane.plugin.ts b/apps/server/src/test-harness/dispatch-test-lane.plugin.ts
+index 3d459d5..8605a9e 100644
+--- a/apps/server/src/test-harness/dispatch-test-lane.plugin.ts
++++ b/apps/server/src/test-harness/dispatch-test-lane.plugin.ts
+@@ -1,4 +1,5 @@
+ import { Injectable } from '@nestjs/common';
++import { ModuleRef } from '@nestjs/core';
+ import {
+     Fulfillment,
+     ID,
+@@ -8,69 +9,89 @@ import {
+     TransactionalConnection,
+     VendurePlugin,
+ } from '@vendure/core';
++import { DispatchEnrolmentService } from '../plugins/fulfilment-dispatch/dispatch-enrolment.service';
++import { DispatchRequestService } from '../plugins/fulfilment-dispatch/dispatch-request.service';
++import { DropCoordinateResolver, ResolvedDropCoordinate } from '../plugins/fulfilment-dispatch/drop-coordinate-resolver';
++import { DispatchAuditEntry } from '../plugins/fulfilment-dispatch/entities/dispatch-audit-entry.entity';
++import { DispatchRequest } from '../plugins/fulfilment-dispatch/entities/dispatch-request.entity';
+ import { DispatchZoneConfig } from '../plugins/fulfilment-dispatch/entities/dispatch-zone-config.entity';
++import { dispatchStatusFor, DispatchRequestState } from '../plugins/fulfilment-dispatch/dispatch-request-state';
+ 
+ /**
+- * Test-only lane for PR B (docs/implementation/FULFILMENT-DISPATCH-FOUNDATION-PLAN.md section 3.2). The registered
+- * `local-hub` handler refuses creation in production code, so a registered-handler veto test needs a way to get a
+- * real `local-hub` Fulfillment. This plugin replaces **only** the handler's `createFulfillment` on the instance
+- * registered in its own application's configuration (`FulfilmentDispatchPlugin` builds a fresh instance per
+- * configuration, so no other application, and no production module state, is touched). `onFulfillmentTransition`, the veto, the state machine and the transition pipeline stay the production
+- * ones, so every transition assertion goes through the real code.
++ * Test-only helpers for the dispatch e2e specs (PR B and C2a). Registered only through the e2e harness's
++ * `extraPlugins`; `vendure-config.ts` registers none of them and a default-suite scan enforces that no production
++ * source imports this file.
+  *
+- * - It must be registered after `FulfilmentDispatchPlugin` (the configuration hook fails loudly otherwise).
+- * - Registered only through the e2e harness's `extraPlugins`. `FulfilmentDispatchPlugin.init()` has no test gate;
+- *   `vendure-config.ts` registers only the production plugin; a default-suite scan enforces both and that no
+- *   production source imports this file.
+- * - `dispatchStatus` is set at creation from `dispatchTestLane.nextStatus` (the Fulfillment is saved with it) and
+- *   afterwards through `DispatchTestLaneService.setStatus`, which uses the repository, never direct SQL.
++ * Since PR C2a the production `local-hub` handler is the real one in every spec: **nothing here replaces its
++ * `createFulfillment` or its transition hook any more**. A `local-hub` Fulfillment is created through the Admin
++ * API like a seller would, and the veto, the request row and the cancel exclusion are all production code. What the
++ * helpers do:
++ * - supply a drop coordinate, because no real source exists (`fixtureDropCoordinateResolver`, passed to
++ *   `FulfilmentDispatchPlugin.init`);
++ * - seed what has no API yet (zone rows, enrolment) through the production services;
++ * - put a Fulfillment into a status the real flow cannot reach yet (`ACCEPTED`, `FAILED`...), through the entity
++ *   repository, the way the worker will.
+  */
+-export const dispatchTestLane = {
+-    /** The `dispatchStatus` the next created `local-hub` Fulfillment is saved with (null is a valid test value). */
+-    nextStatus: null as string | null,
+-    /** Stored as the Fulfillment's tracking code so a test can find the row without decoding API ids. */
+-    nextTag: '',
++
++/** The drop coordinate every order resolves to in a spec; `null` means "none" (the production behaviour). */
++export const dispatchDropFixture: { coordinate: ResolvedDropCoordinate | null } = { coordinate: null };
++
++export const fixtureDropCoordinateResolver: DropCoordinateResolver = {
++    resolve: async () => dispatchDropFixture.coordinate,
+ };
+ 
+ @Injectable()
+ export class DispatchTestLaneService {
+     constructor(private connection: TransactionalConnection) {}
+ 
+-    async findByTag(ctx: RequestContext, tag: string): Promise<Fulfillment> {
+-        return this.connection.getRepository(ctx, Fulfillment).findOneOrFail({ where: { trackingCode: tag } });
++    /** The most recently created `local-hub` Fulfillment (specs create them one at a time). */
++    async findLatest(ctx: RequestContext): Promise<Fulfillment> {
++        return this.connection
++            .getRepository(ctx, Fulfillment)
++            .findOneOrFail({ where: { handlerCode: 'local-hub' }, order: { id: 'DESC' } });
++    }
++
++    async findById(ctx: RequestContext, fulfillmentId: ID): Promise<Fulfillment> {
++        return this.connection.getRepository(ctx, Fulfillment).findOneOrFail({ where: { id: fulfillmentId } });
+     }
+ 
+     /** Sets the persisted status the way the dispatch worker will: through the entity repository. */
+     async setStatus(ctx: RequestContext, fulfillmentId: ID, status: string | null): Promise<void> {
+         await this.connection.getRepository(ctx, Fulfillment).update(fulfillmentId, { customFields: { dispatchStatus: status } } as never);
+     }
++
++    /** Moves the request row and the seller-visible status together, as a real worker will. */
++    async setRequestState(ctx: RequestContext, fulfillmentId: ID, state: DispatchRequestState): Promise<void> {
++        await this.connection.getRepository(ctx, DispatchRequest).update({ fulfillmentId } as never, { state });
++        await this.setStatus(ctx, fulfillmentId, dispatchStatusFor(state));
++    }
+ }
+ 
+ @VendurePlugin({
+     imports: [PluginCommonModule],
+     providers: [DispatchTestLaneService],
+-    configuration: config => {
+-        const handler = config.shippingOptions.fulfillmentHandlers.find(h => h.code === 'local-hub');
+-        if (!handler) {
+-            throw new Error('DispatchTestLanePlugin must be registered after FulfilmentDispatchPlugin (no local-hub handler found).');
+-        }
+-        (handler as unknown as Record<string, unknown>).createFulfillment = async () => ({
+-            method: 'local-hub',
+-            trackingCode: dispatchTestLane.nextTag,
+-            customFields: { dispatchStatus: dispatchTestLane.nextStatus },
+-        });
+-        return config;
+-    },
+ })
+ export class DispatchTestLanePlugin {}
+ 
+ /**
+  * Database and transaction helpers for e2e specs, which may not import TransactionalConnection themselves.
+- * Registered on its own, with no handler override, so a spec can use it while the production handler stays untouched.
++ * Registered on its own, so a spec can use it while the production handler stays untouched.
+  */
+ @Injectable()
+ export class DispatchTestToolsService {
+-    constructor(private connection: TransactionalConnection, private orders: OrderService) {}
++    constructor(
++        private connection: TransactionalConnection,
++        private orders: OrderService,
++        private moduleRef: ModuleRef,
++    ) {}
++
++    /** The dispatch services are not exported by their module, so they are looked up (as the production guard looks up the pickup reader). */
++    private get enrolment(): DispatchEnrolmentService {
++        return this.moduleRef.get(DispatchEnrolmentService, { strict: false });
++    }
++    private get requests(): DispatchRequestService {
++        return this.moduleRef.get(DispatchRequestService, { strict: false });
++    }
+ 
+     /** Runs a Fulfillment transition inside a transaction, as the dispatch worker will (the context is copied there). */
+     async transitionInTransaction(ctx: RequestContext, fulfillmentId: ID, state: string) {
+@@ -81,12 +102,71 @@ export class DispatchTestToolsService {
+         return this.connection.getRepository(ctx, Fulfillment).count({ where: { handlerCode: 'local-hub' } });
+     }
+ 
+-    /** Inserts an enabled zone row at service level, to prove PR B ignores it. */
+-    async insertEnabledZone(ctx: RequestContext, channelId: ID, zoneCode: string, pincodes: string[]): Promise<void> {
++    /** Inserts a zone row at service level (there is no zone API yet). */
++    async insertZone(
++        ctx: RequestContext,
++        channelId: ID,
++        zoneCode: string,
++        pincodes: string[],
++        extra: Partial<Pick<DispatchZoneConfig, 'enabled' | 'maxDistanceKm' | 'acceptanceWindowMinutes' | 'maxDeliveryAttempts'>> = {},
++    ): Promise<void> {
+         await this.connection.getRepository(ctx, DispatchZoneConfig).save(
+-            new DispatchZoneConfig({ channelId, zoneCode, enabled: true, pincodeAllowlist: pincodes }),
++            new DispatchZoneConfig({ channelId, zoneCode, enabled: true, pincodeAllowlist: pincodes, ...extra }),
+         );
+     }
++
++    /** Kept for PR B specs: an enabled zone row. */
++    async insertEnabledZone(ctx: RequestContext, channelId: ID, zoneCode: string, pincodes: string[]): Promise<void> {
++        await this.insertZone(ctx, channelId, zoneCode, pincodes);
++    }
++
++    async setZoneEnabled(ctx: RequestContext, channelId: ID, zoneCode: string, enabled: boolean): Promise<void> {
++        await this.connection.getRepository(ctx, DispatchZoneConfig).update({ channelId, zoneCode } as never, { enabled });
++    }
++
++    async setZonePincodes(ctx: RequestContext, channelId: ID, zoneCode: string, pincodes: string[]): Promise<void> {
++        await this.connection.getRepository(ctx, DispatchZoneConfig).update({ channelId, zoneCode } as never, { pincodeAllowlist: pincodes });
++    }
++
++    async setZoneMaxDistanceKm(ctx: RequestContext, channelId: ID, zoneCode: string, maxDistanceKm: number): Promise<void> {
++        await this.connection.getRepository(ctx, DispatchZoneConfig).update({ channelId, zoneCode } as never, { maxDistanceKm });
++    }
++
++    async optIn(ctx: RequestContext, channelId: ID) {
++        return this.enrolment.optIn(ctx, channelId);
++    }
++    async approve(ctx: RequestContext, channelId: ID) {
++        return this.enrolment.approve(ctx, channelId);
++    }
++    async suspend(ctx: RequestContext, channelId: ID) {
++        return this.enrolment.suspend(ctx, channelId);
++    }
++    async reinstate(ctx: RequestContext, channelId: ID) {
++        return this.enrolment.reinstate(ctx, channelId);
++    }
++
++    async auditActions(ctx: RequestContext, channelId: ID): Promise<string[]> {
++        const rows = await this.connection.getRepository(ctx, DispatchAuditEntry).find({ where: { channelId }, order: { id: 'ASC' } });
++        return rows.map(r => r.action);
++    }
++
++    async findRequest(ctx: RequestContext, fulfillmentId: ID): Promise<DispatchRequest | null> {
++        return this.connection.getRepository(ctx, DispatchRequest).findOne({ where: { fulfillmentId } });
++    }
++
++    async countRequests(ctx: RequestContext): Promise<number> {
++        return this.connection.getRepository(ctx, DispatchRequest).count();
++    }
++
++    /** What a worker's claim does (PR C2b); used to prove a person cannot cancel what is being sent. */
++    async claimForSending(ctx: RequestContext, dispatchRequestId: string): Promise<boolean> {
++        return this.requests.claimForSending(ctx, dispatchRequestId, new Date(Date.now() + 60_000));
++    }
++
++    /** Removes the request row of a Fulfillment, to prove a missing record fails closed. */
++    async deleteRequest(ctx: RequestContext, fulfillmentId: ID): Promise<void> {
++        await this.connection.getRepository(ctx, DispatchRequest).delete({ fulfillmentId } as never);
++    }
+ }
+ 
+ @VendurePlugin({ imports: [PluginCommonModule], providers: [DispatchTestToolsService] })
+ashish@todo:/mnt/120G/prod/lcos
+$ 
+
+
+
+
+

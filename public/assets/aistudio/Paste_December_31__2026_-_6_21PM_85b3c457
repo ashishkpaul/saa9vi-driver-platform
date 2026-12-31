@@ -1,0 +1,198 @@
+ashish@todo:/mnt/120G/prod/lcos
+$ git checkout pr-124
+Switched to branch 'pr-124'
+ashish@todo:/mnt/120G/prod/lcos
+$ git log -n 3
+commit 188876875793c5a944c16e7a85e68751aa9909f2 (HEAD -> pr-124)
+Author: Claude <noreply@anthropic.com>
+Date:   Thu Dec 31 17:54:26 2026 +0530
+
+    docs: record lane-versus-partner, quote-out-of-v1 and wire-naming decisions (DEC-107..109)
+    
+    Documentation only. Adds the dispatch / driver-platform contract alignment page
+    (ownership table, create-request field comparison, items to settle at the
+    freeze), DEC-107 to DEC-109, an ADR-024 section 3.2 amendment note, a roadmap
+    row and review-context-map entries. No code; PR #123 unaffected.
+    
+    Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+    Claude-Session: https://claude.ai/code/session_01YB4uRgywN3UwNdrRsAuPY6
+
+commit 41a16dc7a08a289f4f1d1b5032c462bd7d4e7961 (origin/main, origin/HEAD, main)
+Merge: 086355a 3c48de3
+Author: Ashish Khetarpal <ashish.kpaul@gmail.com>
+Date:   Wed Dec 30 21:30:06 2026 +0530
+
+    Merge pull request #122 from ashishkpaul/feat/dispatch-pr-c1
+    
+    feat(dispatch): PR C1 provider contracts, signing, client and fake driver
+
+commit 3c48de3c2cbf692bb9e54f99ddf48efa5187997d
+Author: Claude <noreply@anthropic.com>
+Date:   Wed Dec 30 21:27:50 2026 +0530
+
+    fix(contracts): send only approved fields in a dispatch-create request
+    
+    validateDispatchCreateRequest returned the caller's own object and the provider
+    serialised it as is, so a property outside the contract (including extra personal
+    data) would have been forwarded. The validator now returns a new object built from
+    the approved fields only, at the top level and inside pickup and drop. Tests prove
+    unknown properties are dropped from the validated value and never reach the wire.
+    
+    Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+    Claude-Session: https://claude.ai/code/session_01YB4uRgywN3UwNdrRsAuPY6
+ashish@todo:/mnt/120G/prod/lcos
+$ git show 188876875793c5a944c16e7a85e68751aa9909f2
+commit 188876875793c5a944c16e7a85e68751aa9909f2 (HEAD -> pr-124)
+Author: Claude <noreply@anthropic.com>
+Date:   Thu Dec 31 17:54:26 2026 +0530
+
+    docs: record lane-versus-partner, quote-out-of-v1 and wire-naming decisions (DEC-107..109)
+    
+    Documentation only. Adds the dispatch / driver-platform contract alignment page
+    (ownership table, create-request field comparison, items to settle at the
+    freeze), DEC-107 to DEC-109, an ADR-024 section 3.2 amendment note, a roadmap
+    row and review-context-map entries. No code; PR #123 unaffected.
+    
+    Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+    Claude-Session: https://claude.ai/code/session_01YB4uRgywN3UwNdrRsAuPY6
+
+diff --git a/docs/adr/ADR-024-saa9vi-shipping-strategy.md b/docs/adr/ADR-024-saa9vi-shipping-strategy.md
+index 9812653..e930cfe 100644
+--- a/docs/adr/ADR-024-saa9vi-shipping-strategy.md
++++ b/docs/adr/ADR-024-saa9vi-shipping-strategy.md
+@@ -46,6 +46,8 @@ A provider booking or tracking status is an operational fact. Saa9vi validates t
+ 
+ The Driver Platform is an independent, multi-marketplace local delivery-operations platform. For Saa9vi it serves the local-hub/direct-network and, where agreed, local fleet-partner lanes. It is not the national courier integration layer.
+ 
++*(Amended 31 Dec 2026, DEC-107, documentation only: Saa9vi Shipping picks the **lane or provider type** and sends one request per delivery; within the local lane the Driver Platform picks the fleet partner and driver. Drivers Saa9vi itself hires belong to a Saa9vi-owned fleet partner. See [the contract alignment](../implementation/DISPATCH-DRIVER-CONTRACT-ALIGNMENT.md).)*
++
+ The Driver Platform reports authenticated, versioned delivery facts. Saa9vi independently verifies those events and owns all Vendure Fulfillment transitions. Driver identity and operational data remain within the Driver Platform's access and marketplace-isolation rules.
+ 
+ ### 3.3 Courier adapter boundary
+diff --git a/docs/governance/DECISION-REGISTER.md b/docs/governance/DECISION-REGISTER.md
+index 83ba234..ab03fe9 100644
+--- a/docs/governance/DECISION-REGISTER.md
++++ b/docs/governance/DECISION-REGISTER.md
+@@ -115,6 +115,9 @@
+ | DEC-104 | *(Accepted by the owner, 28 Dec 2026)* **B0.5: `ownerChannelId` is retained for now.** The custom field stays as it is, with no new use, no repair and no removal. The read-only survey found it has one never-called writer and no runtime reader. A removal or repair needs its own later decision | [B0.5 survey](../implementation/LOGIN-BEFORE-CHECKOUT-PLAN.md) | 1.1+ |
+ | DEC-105 | *(Deferred by the owner, 28 Dec 2026)* **D2: moving the stock allocation point to the seller Orders (Option A) is deferred.** It needs a separate ADR-013 amendment and its own proof before any decision. The D3 test-only proof (PR #109) does not settle it, and the owner's D3.3 direction (defer-to-seller) does not authorise production implementation | [STOCK-INTEGRITY-DESIGN](../architecture/STOCK-INTEGRITY-DESIGN.md) | 1.1+ |
+ | DEC-106 | *(Accepted by the owner, 30 Dec 2026; documentation only, no code authorised)* **Meaning of `dispatchStatus = ACCEPTED`, and PR C direction.** (1) `ACCEPTED` means the provider has **durably accepted the dispatch request**: Saa9vi's job sets it on a verified create response, and `QUEUED` means not yet accepted by the provider. A driver or rider accepting the assignment is a separate, authenticated, idempotent assignment fact, recorded as evidence and tracking information, and **never changes `dispatchStatus` again**. This removes a contradiction inside ADR-017 (section 2 and section 8 item 8 against the section 4 table); section 2 and the section 4 row are reworded. The driver platform's current mapping of `DELIVERY_ASSIGNED_V1` to `dispatchStatus=ACCEPTED` (`shared/stateMachine.ts`, commit `2624f96`) is corrected at the contract freeze, in that repository, together with explicit create-response receipt semantics. (2) *PR C coordinates:* a valid drop coordinate is required before any provider call; without one the dispatch is refused with `COORDINATES_MISSING`, no provider call is made and manual fulfilment is unaffected. The pincode allowlist stays the serviceability gate and the 7 km cap stays a hard limit (`OUT_OF_RANGE`). **The coordinate source (buyer pin or geocoder) is not chosen**; both stay behind their Legal and terms gates. (3) *Parked:* the instant-delivery direction (a 30 to 45 minute promise, capacity-aware checkout offers, automatic reassignment, own riders and local fleet partners) is **not** part of PR C or PR D. It needs its own plan, Operations input and approval. (4) *Environment variable names for PR C2 confirmed (names only; nothing implemented):* `DISPATCH_ENABLED`, `DISPATCH_LOCAL_HUB_BASE_URL`, `DISPATCH_LOCAL_HUB_KEY_ID`, `DISPATCH_LOCAL_HUB_SIGNING_SECRET` and an optional `DISPATCH_LOCAL_HUB_SIGNING_SECRET_PREVIOUS`; read only in `vendure-config.ts`, declared in `environment.d.ts` and the RUNBOOK, validated only when `DISPATCH_ENABLED=true`, default off. **Not decided here:** whether an enabled Channel-owned zone counts as the pilot-seller opt-in, how the cancel-while-sending gap is parked, the slot of an operator zone API, and coding approval for PR C1 or C2. This entry is not permission to start PR C | [ADR-017](../adr/ADR-017-automated-fulfilment-integration.md), [ROADMAP](../implementation/FULFILMENT-DISPATCH-ROADMAP.md) | 1.1+ |
++| DEC-107 | *(Accepted by the owner, 31 Dec 2026; documentation only, no code authorised)* **Lane versus partner, and own drivers.** Saa9vi picks the **lane or provider type** (local hub, courier, aggregator) and sends **one request per delivery**; inside the local lane the Driver Platform picks the fleet partner and driver. Drivers Saa9vi itself would hire belong to a **Saa9vi-owned fleet partner** (a separate fleet company with an operations manager), so the Driver Platform needs no special hub-direct case and `providerLane` leaves the cross-repository contract. Saa9vi keeps `local-hub` as its own handler and provider code. ADR-001 (driver repository) and ADR-024 section 3.2 are read this way; the driver-side changes are made in that repository, not here. Nothing about partner selection policy, partner capacity use or partner-facing dashboards is decided or implemented here. This entry is not permission to start PR C2b | [ADR-024](../adr/ADR-024-saa9vi-shipping-strategy.md), [ALIGNMENT](../implementation/DISPATCH-DRIVER-CONTRACT-ALIGNMENT.md) | 1.1+ |
++| DEC-108 | *(Accepted by the owner, 31 Dec 2026; documentation only, no code authorised)* **A live checkout quote is out of v1.** The pilot keeps one Local Delivery ShippingMethod (never one per provider) priced by a flat zone-based Vendure calculator under ADR-018 section 3; the buyer pays nothing in the pilot lane until Finance approves otherwise. An optional nullable `quoteRef` is **reserved** in the contract and carries no meaning in v1. A later quote, if designed, is a read-only, versioned, time-limited serviceability and indicative-cost lookup whose failure means the option is not offered; the buyer charge stays a Vendure calculator under approved Finance policy. Fleet-partner cost and rider economics stay in the Driver Platform. A subsidy or cost-overrun cap needs Finance approval before any provider can charge more than the flat pilot fee. ADR-018 stays Proposed; no fee, payable, subsidy or payout is authorised | [ADR-018](../adr/ADR-018-platform-delivery-fees-and-settlement.md), [ALIGNMENT](../implementation/DISPATCH-DRIVER-CONTRACT-ALIGNMENT.md) | 1.1+ |
++| DEC-109 | *(Accepted by the owner, 31 Dec 2026; documentation only, no code authorised)* **Wire naming at the contract freeze.** The frozen contract uses the Driver Platform's names (`schemaVersion`, `saa9viFulfillmentRef`, flat `addressLine`, `location {lat, lng}`), because that platform serves several marketplaces and Saa9vi's C1 contract is provisional and unreleased. Saa9vi adapts C1 in a later, separately approved code PR; nothing changes now and PR #123 is unaffected. Still undecided: which side is authoritative for `maxDeliveryAttempts`, the unknown-field policy, and the other open items in the alignment document | [ALIGNMENT](../implementation/DISPATCH-DRIVER-CONTRACT-ALIGNMENT.md) | 1.1+ |
+ | DEC-099 | *(Proposed, 23 Dec 2026; not accepted, no ADR amended, no payment code authorised)* **Single-seller marketplace checkout with direct payment to the seller's own merchant account.** **Proposed direction.** (1) *Checkout and carts:* the marketplace storefront and checkout stay in the Default Channel. Proposed business rule: a checkout may contain several products from the same Seller; products from different Sellers are checked out separately; a buyer keeps **one active cart per Seller** and each cart has its own checkout; a mixed-seller cart is never accepted for payment. Vendure holds one active Order per buyer by default, so the multi-cart model needs design and validation. A custom `ActiveOrderStrategy` (an input that names the seller, `determineActiveOrder` and `createActiveOrder`) is a *candidate*, not a commitment; none is configured today, and `single-seller-order.interceptor.ts` guards a single cart. The storefront would need a cart switcher and a per-seller checkout. (2) *PaymentMethod:* one Default Channel marketplace `PaymentMethod` whose handler resolves the seller's merchant account from the Order's seller Channel on the server (never from a buyer-supplied seller id); no separate Default Channel `PaymentMethod` per seller. (3) *Order lifecycle:* the existing `OrderSplitter` step is not assumed away. *Preferred option, not decided:* the Default Channel aggregate Order owns the single `Payment`, matching Vendure 3.9.0, where `OrderSplitter` links each seller Order to the aggregate (`aggregateOrderId`) and does not copy the Payment onto seller Orders. Seller Orders would reference their share of that Payment through an explicit, durable relationship and would not each claim the same Payment, so one gateway transaction is never shown as several payments. Our `afterSellerOrdersCreated` only logs today, so that relationship does not exist yet. The plan must still prove it in tests covering settlement, seller-Order state, refunds and reconciliation, and state how webhooks and cancellations work. (4) *Fees:* the seller bears their own gateway and payment-processing fees; Saa9vi takes 0% commission and does not subsidise those fees. This would replace the platform-bears-fees pilot in DEC-063 / ADR-023 D1-D2, subject to review. (5) *Route:* the Route transfer code (`enableRouteTransfers`, off) stays in the repository, marked unused by this launch path; it is not removed by this decision. **Consequences if accepted.** It supersedes the multi-seller one-cart capability in DEC-007 and the aggregate settlement part of DEC-005; this is a deliberate product trade-off. The seller storefront stays optional and separate. **Building blocks that exist (checked in code 23 Dec 2026).** `RazorpayMerchantAccount` per seller Channel with `encryptedKeySecret` and `encryptedWebhookSecret`; `sellerPaymentHandler` (seller-Channel Orders only, rejects Default Channel Orders); `marketplacePaymentHandler` (platform account); a webhook inbox routed by opaque Channel token (ARCHITECTURE §6); `PaymentPurpose` has two values today. A handler for this model, and its payment purpose, do not exist yet. **Blocking production gate.** Razorpay must confirm in writing that this seller-credential model, and Saa9vi's role in it, is permitted under its merchant agreements and compliance rules; holding a seller's API keys does not by itself establish an approved marketplace integration. The question to put to Razorpay is whether Saa9vi may store and use sellers' own API keys, or must instead register as a Technology Partner, onboard sellers as sub-merchants and use OAuth (seller-authorised access, with no API key secrets collected), together with merchant-of-record, onboarding and KYC, webhook, refund and dispute responsibilities. If OAuth is required, DEC-099 is revised before acceptance, because `RazorpayMerchantAccount` currently stores an encrypted key secret per seller. Until the answer is in writing this payment path stays disabled. **Conditions the plan must meet.** Credential encryption, access isolation, rotation, revocation and audit, with credentials never exposed to the buyer or storefront; seller identity taken from the Order's seller Channel relationship; webhooks signature-verified against the correct seller's secret, idempotent, and tied to one seller and Order; refunds through the original seller merchant account; revoked or failed credentials handled safely. **Fee mode (ADR-014).** Under direct seller payment Saa9vi does not control the seller's settlement, so the `NETTED` mode (deducting the per-order fee from the seller's settlement) is incompatible with this model. `INVOICED` (a monthly `SellerInvoice` in arrears) is the proposed compatible mode. It stays subject to the DEC-090 monthly billing decision (charging starts only when subscription and payment collection is implemented, tested and approved) and to Finance/Legal approval (ADR-014 "Charging any seller"). `SHADOW` is unchanged. No fee is charged by this entry. **Checkout and ledger.** Until the CA gate in section 3 closes, checkout does not calculate, display or deduct any TCS amount. The records needed for later reconciliation are preserved for every Order: transaction reference, seller, amount, refund and cancellation records. This entry authorises no change to payment behaviour, fee collection or settlement. **Open consequence for ADR-023.** ADR-023 (Proposed, DEC-063) assumes the platform bears gateway and Route transfer fees. That conflicts with item (4) above. ADR-023 is left untouched; the conflict is recorded here and is resolved only if DEC-099 is accepted and ADR-023 is amended separately. **CA review brief:** [CA-REVIEW-BRIEF-DEC-099](CA-REVIEW-BRIEF-DEC-099.md) (questions only; no tax conclusions are recorded in this register). **Out of scope, separate decisions:** static UPI QR (manual confirmation only, a screenshot or typed UTR never settles a Vendure Payment), UPI intent, other seller-owned gateways, and mixed-seller checkout later. **Not decided here:** the handler and purpose naming, the cart model (see 1), the Payment record owner (preferred option above is not a decision), the Finance/Legal view of fee treatment (DEC-063/ADR-023 stay Proposed until this is decided), and the rollout (small number of verified sellers first). **Next steps:** owner review of this entry; if accepted, list the ADR amendments (ADR-002, ADR-003, ADR-013, ADR-023) and write a separate payment implementation plan for approval. | [ADR-003](../adr/ADR-003-service-commerce.md), [ADR-013](../adr/ADR-013-storefront-deployment-and-channel-resolution.md), [ADR-014](../adr/ADR-014-portal-revenue-services.md), [ADR-023](../adr/ADR-023-fee-bearer-decision.md) | 1.0 |
+ | DEC-062 | *(Accepted as a direction, 20 Dec 2026)* No order-level promotions or coupons on marketplace checkout in 1.0; fail-closed settlement invariant (Σ seller totals + netted fees = aggregate total) before any transfer; transfers derive from seller Order totals. **Accepting ADR-022 as a direction does not authorise marketplace checkout launch, payment routing, Route transfers, refunds or promotion funding.** Each stays behind its own gates (Route spike, ADR-023 Finance/Legal sign-off, the ADR-022 open gates, D5) and the owner's separate approval of payment implementation | [ADR-022](../adr/ADR-022-promotion-policy-across-split.md) | 1.0+ |
+ | DEC-063 | *(Proposed)* Platform bears Razorpay gateway and transfer fees during the pilot, with a Finance-set cap and review trigger; the per-order fee is separate; needs Finance/Legal sign-off | [ADR-023](../adr/ADR-023-fee-bearer-decision.md) | 1.0+ |
+@@ -240,6 +243,7 @@
+ | 2026-12-28 | DEC-101 Amendment 1 recorded (limited PR A and PR B scope approved in principle, FAILED dispatch resolved by an audited operator action only; no code authorised until the amended plan is approved); DEC-104 (B0.5 retained for now) and DEC-105 (D2 deferred) added. Documentation only | DEC-101, DEC-104, DEC-105 |
+ | 2026-12-29 | DEC-101 Amendment 1 completed: Q2 to Q5 of the dispatch foundation plan approved by the owner (paths, no global environment variable, `local-hub` registration with creation refused until PR C, operations UI deferred). Documentation only; PR A and PR B are authorised independently (PR B only after PR A is completed and reviewed); coding still needs explicit approval of the amended plan | DEC-101 |
+ | 2026-12-30 | Meaning of `dispatchStatus = ACCEPTED` clarified (provider durably accepted the request; rider acceptance is separate evidence); PR C coordinates fail closed, instant-delivery direction parked, env var names confirmed. Documentation only; no code authorised | DEC-106 |
++| 2026-12-31 | Lane versus partner (Saa9vi picks the lane, the Driver Platform picks partner and driver; Saa9vi-owned drivers are a Saa9vi-owned fleet partner), live checkout quote out of v1 with `quoteRef` reserved, and wire naming direction recorded; contract-alignment document added. Documentation only; no code authorised | DEC-107, DEC-108, DEC-109 |
+ | 2026-12-22 | Default Channel documented as the platform-wide administrative context; platform Pickup Profile view approved read-only, operator reads not separately audited | DEC-097 |
+ | 2026-12-23 | Custom list-query standard documented (ARCH-029, ARCHITECTURE §10); current-version statements corrected to Vendure 3.9.0 (README, AGENTS.md and the open gates in ADR-010, 011, 012, 013, 014); dated verification notes left as written | DEC-098 |
+ | 2026-12-23 | Single-seller direct-payment checkout recorded as Proposed (no ADR amended, no code); Razorpay approval added as a blocking gate; amended the same day: one active cart per seller, aggregate Order as preferred Payment owner, API keys versus Technology Partner/OAuth question | DEC-099 |
+diff --git a/docs/governance/review-context-map.json b/docs/governance/review-context-map.json
+index 2ea81b9..1aa377c 100644
+--- a/docs/governance/review-context-map.json
++++ b/docs/governance/review-context-map.json
+@@ -36,11 +36,15 @@
+         "docs/implementation/FULFILMENT-DISPATCH-FOUNDATION-PLAN.md",
+         "docs/implementation/FULFILMENT-DISPATCH-ROADMAP.md",
+         "docs/implementation/DRIVER-SERVICE-CONTRACT-AMENDMENT.md",
++        "docs/implementation/DISPATCH-DRIVER-CONTRACT-ALIGNMENT.md",
+         "DEC-101",
+         "DEC-103",
+         "DEC-104",
+         "DEC-105",
+-        "DEC-106"
++        "DEC-106",
++        "DEC-107",
++        "DEC-108",
++        "DEC-109"
+       ],
+       "agentsSections": ["Engineering direction and authorisation", "Money and gated work", "Migrations"],
+       "tests": [
+diff --git a/docs/implementation/DISPATCH-DRIVER-CONTRACT-ALIGNMENT.md b/docs/implementation/DISPATCH-DRIVER-CONTRACT-ALIGNMENT.md
+new file mode 100644
+index 0000000..231d25d
+--- /dev/null
++++ b/docs/implementation/DISPATCH-DRIVER-CONTRACT-ALIGNMENT.md
+@@ -0,0 +1,66 @@
++# Dispatch and driver-platform contract alignment
++
++**Status:** Owner directions recorded 31 December 2026 (DEC-107, DEC-108, DEC-109). Documentation only. No code is authorised by this document, no contract is frozen, and nothing here changes `saa9vi-driver-platform`, which Saa9vi cannot change from this repository.
++**Date:** 31 December 2026
++**Checked against:** `edu-commerce` `main` at `41a16dc` plus open draft PR #123 (C2a); `saa9vi-driver-platform` `main` at `921ec16` (read only). A reviewer working in the driver repository's own workspace reports unpushed local changes there; this document reflects only what is on GitHub.
++
++This page records the agreed split of responsibilities between Vendure checkout, Saa9vi Shipping (the dispatch plugin) and the Driver Platform, compares the two sides' create-request shapes, and lists what must be settled at the contract freeze. It sits beside [ADR-017](../adr/ADR-017-automated-fulfilment-integration.md), [ADR-018](../adr/ADR-018-platform-delivery-fees-and-settlement.md), [ADR-024](../adr/ADR-024-saa9vi-shipping-strategy.md) and the [dispatch roadmap](FULFILMENT-DISPATCH-ROADMAP.md).
++
++## 1. Who owns what
++
++| Layer | Owns | Does not own |
++|---|---|---|
++| **Vendure checkout** | Buyer-facing ShippingMethod, eligibility and charge (`ShippingEligibilityChecker`, `ShippingCalculator`, `ShippingLine`, Order totals) | Fleet-partner cost, rider economics, driver assignment |
++| **Saa9vi Shipping** (the dispatch plugin) | Commercial eligibility (seller opt-in and approval, zone allowlist, pickup point, distance cap), which lane or provider type serves an order, the dispatch request, mapping verified facts to Vendure Fulfillment state | Which partner or driver delivers inside the local lane |
++| **Driver Platform** | Fleet partners and their drivers, partner dashboards, availability, offers, assignment, tracking, evidence, the partner's own delivery records and cost terms | Buyer charges, Vendure state, payments, fees, payouts |
++
++Saa9vi is the e-commerce operator and provides the delivery application to registered fleet partners' drivers. A fleet partner sees its own records in the application. This holds even for drivers Saa9vi itself would hire: they belong to a separate Saa9vi-owned fleet company, with an operations manager overseeing fulfilments in the Driver Platform (DEC-107).
++
++**One request per delivery.** Saa9vi sends a single create request per delivery. Within the local lane the Driver Platform decides which fleet partner and driver take it. Saa9vi picks the lane (local hub, courier, aggregator) and never a specific partner or driver.
++
++**No ShippingMethod per provider.** Checkout offers one Local Delivery ShippingMethod; `local-hub` is a `FulfillmentHandler`. The dispatch guard checks that the order's ShippingMethod uses that handler (PR #123).
++
++## 2. Corrections to earlier descriptions
++
++- The Driver Platform is **not** only a demo. It has Cloud SQL PostgreSQL persistence (Drizzle schema, two migrations, an integration repository, a PostgreSQL worker, Firebase-verified sign-in with PostgreSQL authorisation, and PostgreSQL integration tests in its CI). What remains unapproved is **production cutover** and **live Saa9vi Shipping integration**, which is disabled pending the Stage 0 contract freeze. A local demo mode still exists and is refused in production mode.
++- The ADR-001 wording "provider selection belongs to Saa9vi Shipping" means selection of the **lane or provider type**. Selection of the partner and driver inside the local lane belongs to the Driver Platform (DEC-107). ADR-024 section 3.2 carries a matching note.
++
++## 3. Create-request comparison (provisional shapes on both sides)
++
++Driver side: `CreateDeliveryCommandSchema` in `shared/schemas.ts`. Saa9vi side: `fulfilment-contracts/dispatch-create-request.ts` (C1, provisional, unreleased).
++
++| Driver platform field | Saa9vi C1 field | Note |
++|---|---|---|
++| `schemaVersion` | `contractVersion` | Name differs. DEC-109: Saa9vi adopts the driver names. |
++| `dispatchRequestId` | `dispatchRequestId` | Same name. The Saa9vi value `dr_<uuid>` meets the driver's length rule. |
++| `saa9viFulfillmentRef` | `fulfillmentId` | Name differs. |
++| `channelId` (opaque routing context) | not sent | Saa9vi would send an opaque value, never seller business data. |
++| `saa9viZoneId` | not sent | The zone code is held on the Saa9vi request row. |
++| `pincode` (top level) | only inside `pickup` and `drop` | Derivable. |
++| `providerLane` | not sent | Removed from the cross-repo contract (DEC-107). |
++| `distanceKm` | computed at creation, not sent | Derivable. |
++| `acceptanceWindowMinutes` (default 15, range 1 to 120) | `acceptanceWindowMinutes` | Same meaning; the driver default and range apply. |
++| `constraintsNote`, `correlationId` (optional) | not sent | Optional; `correlationId` helps tracing. |
++| `pickup` and `drop`: `label`, `phone`, `addressLine`, `pincode`, `location {lat, lng, accuracyM?}` or null, `coordSource` | `name`, `phone`, `addressLines[]`, `pincode`, `latitude`, `longitude`, `coordSource` | Shape differs. `coordSource` values match (`BUYER_PIN`, `GEOCODED`, `MISSING`). `accuracyM` is the known `coordAccuracyM` gap. |
++| (none) | `orderId`, `itemCount`, `maxDeliveryAttempts`, `requestedAt` | The driver schema is non-strict, so these are dropped silently today. |
++
++## 4. To settle before the freeze
++
++1. **`providerLane` removal (DEC-107).** The Driver Platform treats Saa9vi-owned drivers as a Saa9vi-owned fleet partner. Its code that branches on `LOCAL_HUB` versus `LOCAL_FLEET_PARTNER` changes accordingly, in that repository. Saa9vi keeps `local-hub` as its own handler and provider code.
++2. **Naming (DEC-109).** One naming direction on the wire, with no permanent translation layer: the Driver Platform's names (`schemaVersion`, `saa9viFulfillmentRef`, flat `addressLine`, `location {lat, lng}`). Saa9vi changes the provisional C1 contract in a later approved code PR. `addressLines[]` becomes a single joined `addressLine`.
++3. **`maxDeliveryAttempts` ownership.** Saa9vi sends it; the Driver Platform currently ignores it and uses its zone setting. The owner must decide which side is authoritative (a sensible rule is the lower of the two, but this is not decided).
++4. **Unknown-field policy.** The driver schema silently strips unknown keys, which hides contract drift. At the freeze, document either a strict schema or an explicit versioned unknown-field rule, and add conformance fixtures shared by both repositories.
++5. **Selection inside the local lane.** Today offers go to every eligible driver and the first to accept wins. There is no ranking, no use of a partner's `dailyCapacity` in selection, and offers start from an operator action rather than automatically on create (the workers expire offers and time out assignment). That may suit a one-partner pilot; several competing partners need an approved selection policy first.
++6. **Two allowlists.** The Driver Platform re-checks pincode and the 7 km cap against its own zones (defense in depth). Saa9vi's commercial zone config stays authoritative; Operations must keep both in sync.
++7. **Already open elsewhere:** `DELIVERY_ASSIGNED_V1` must stop mapping to `ACCEPTED` (DEC-106); signing details; cancellation sequence; retention (see the roadmap).
++
++## 5. Delivery quote and buyer charge (DEC-108)
++
++- A live checkout quote from the Driver Platform is **out of v1**. The pilot keeps one Local Delivery ShippingMethod whose price comes from a flat zone-based Vendure calculator, as ADR-018 section 3 describes; the pilot lane charges the buyer nothing until Finance approves otherwise.
++- The contract reserves an optional, nullable `quoteRef` (create request and the stored shipping line) so that a later read-only quote can be added without a breaking change. It carries no meaning in v1 and must not be sent or stored until a quote contract is approved.
++- A future quote would return serviceability, an estimated window and indicative provider cost, with a version, a validity period and a timeout; if it fails, that option is simply not offered. The buyer charge stays a Vendure calculator applying approved Finance policy.
++- Fleet-partner cost, rider economics, platform subsidy and pilot exposure caps are not decided here. A written subsidy or cost-overrun cap needs Finance approval before any provider can charge more than the flat pilot fee. ADR-018 remains Proposed.
++
++## 6. What this document does not do
++
++It does not change PR #123, accept any ADR, freeze a contract, authorise PR C2b or any driver-platform integration, choose a coordinate source, or approve fees, payouts or subsidies.
+diff --git a/docs/implementation/FULFILMENT-DISPATCH-ROADMAP.md b/docs/implementation/FULFILMENT-DISPATCH-ROADMAP.md
+index 8a03b2d..3d60378 100644
+--- a/docs/implementation/FULFILMENT-DISPATCH-ROADMAP.md
++++ b/docs/implementation/FULFILMENT-DISPATCH-ROADMAP.md
+@@ -57,6 +57,7 @@ Nothing here can be changed from this repository. It runs in `ashishkpaul/saa9vi
+ | Handover verifier: freeze the production key-derivation and byte encoding (the current derivation is explicitly demo-only), no plaintext storage, lockout and proximity results | Pilot |
+ | Align the driver documents and operator UI with the Saa9vi direction already recorded for cancellation (`CANCEL_REQUESTED`, acknowledgement before Fulfillment cancellation; ADR-017 section 8): they still call it pending a formal amendment and present it as a proposed workflow. Returns stay evidence-only until ADR-011 defines the workflow. | Contract freeze |
+ | **Driver acceptance versus provider receipt (DEC-106).** The driver platform's event mapping currently says `DELIVERY_ASSIGNED_V1` records `dispatchStatus=ACCEPTED` (`shared/stateMachine.ts`, commit `2624f96`). Under DEC-106, `ACCEPTED` is set by the verified create response; driver assignment is separate evidence that never sets `dispatchStatus` again. Correct the mapping and give the create operation explicit "durably accepted" response semantics, in that repository. | Contract freeze, PR D mapping |
++| **Cross-repository contract alignment (DEC-107, DEC-108, DEC-109).** Field-by-field comparison of the create request, `providerLane` removal, driver wire names, `maxDeliveryAttempts` ownership, unknown-field policy and the reserved `quoteRef` are in [DISPATCH-DRIVER-CONTRACT-ALIGNMENT](DISPATCH-DRIVER-CONTRACT-ALIGNMENT.md). PR C2b's request shape follows the aligned contract, so C2b stays unapproved until the owner accepts the aligned shape. | Contract freeze |
+ | Retention and purge implementation (Legal confirms the periods) | Pilot |
+ 
+ The fake driver in PR C and PR D must be updated to match the published contract. When the real contract differs from the provisional shapes in `fulfilment-contracts`, the contracts folder is corrected in a small follow-up before PR D. The driver platform may prepare its side in parallel once the contract is agreed, but must not redefine the Saa9vi contract on its own, and live integration is not enabled without the owner's explicit approval in that repository.
