@@ -33,6 +33,11 @@ import { signPayloadHmacSha256, verifySignedRequest } from '../server/modules/si
 import { deliverEventToFakeSaa9viShipping } from '../server/adapters/fakeSaa9viShipping.ts';
 import { runWorkerCycle } from '../server/modules/worker/processor.ts';
 import {
+  computeOfferExpiryMs,
+  rankAndSelectEligibleDrivers,
+  type PresenceStore,
+} from '../server/modules/dispatch/policy.ts';
+import {
   buildCommandCentreSummary,
   createOrInviteUser,
   createRegion,
@@ -1414,5 +1419,243 @@ test('PR 4: dispatchOffersForDelivery ignores deprecated providerLane and still 
     assert.ok(!offeredDriverIds.has('drv_arjun'), 'partner-less driver must be excluded per DEC-107');
     assert.ok(!offeredDriverIds.has('drv_unapproved_partner'), 'unapproved partner driver must be excluded');
     assert.ok(!offeredDriverIds.has('drv_wrong_zone_partner'), 'wrong-zone partner driver must be excluded');
+  });
+});
+
+test('PR 5: Automated dispatch enforces BUSY/unknown presence, dailyCapacity ranking, supervised default, reassignment on expiry, and Ops escalation', () => {
+  withTempStore((store) => {
+    const nowMs = Date.now();
+    const freshIso = new Date(nowMs).toISOString();
+    const staleIso = new Date(nowMs - 20 * 60 * 1000).toISOString();
+    const presenceMap = new Map<string, ReturnType<PresenceStore['get']>>();
+    const presenceStore: PresenceStore = {
+      get: (id) => presenceMap.get(id) ?? null,
+      set: (p) => {
+        presenceMap.set(p.driverId, p);
+      },
+      list: () => Array.from(presenceMap.values()).filter((p): p is NonNullable<typeof p> => p !== null),
+    };
+
+    // Add two approved partners in zone_blr_ctr and four drivers to cover every policy gate
+    store.runTransaction((db) => {
+      db.partners.push(
+        {
+          id: 'prt_pr5_high_cap',
+          code: 'PR5-HIGH',
+          displayName: 'High Cap Partner',
+          legalName: 'High Cap Logistics Pvt Ltd',
+          verificationState: 'APPROVED',
+          zoneIds: ['zone_blr_ctr'],
+          dailyCapacity: 10,
+          contactRef: 'high@example.com',
+          complianceRef: 'CMP-HIGH',
+          createdAt: freshIso,
+          updatedAt: freshIso,
+        },
+        {
+          id: 'prt_pr5_low_cap',
+          code: 'PR5-LOW',
+          displayName: 'Low Cap Partner',
+          legalName: 'Low Cap Logistics Pvt Ltd',
+          verificationState: 'APPROVED',
+          zoneIds: ['zone_blr_ctr'],
+          dailyCapacity: 2,
+          contactRef: 'low@example.com',
+          complianceRef: 'CMP-LOW',
+          createdAt: freshIso,
+          updatedAt: freshIso,
+        },
+        {
+          id: 'prt_pr5_full',
+          code: 'PR5-FULL',
+          displayName: 'Full Cap Partner',
+          legalName: 'Full Cap Logistics Pvt Ltd',
+          verificationState: 'APPROVED',
+          zoneIds: ['zone_blr_ctr'],
+          dailyCapacity: 1,
+          contactRef: 'full@example.com',
+          complianceRef: 'CMP-FULL',
+          createdAt: freshIso,
+          updatedAt: freshIso,
+        }
+      );
+
+      const mkDriver = (id: string, partnerId: string) => ({
+        id,
+        code: id.toUpperCase(),
+        name: id,
+        phoneMasked: '+91 •••••• 1234',
+        vehicleLabel: 'Scooter',
+        partnerId,
+        zoneIds: ['zone_blr_ctr'],
+        verificationState: 'APPROVED' as const,
+        documents: [],
+        createdAt: freshIso,
+        updatedAt: freshIso,
+      });
+
+      db.drivers.push(
+        mkDriver('drv_pr5_high', 'prt_pr5_high_cap'),
+        mkDriver('drv_pr5_low', 'prt_pr5_low_cap'),
+        mkDriver('drv_pr5_full', 'prt_pr5_full'),
+        mkDriver('drv_pr5_busy', 'prt_pr5_high_cap'),
+        mkDriver('drv_pr5_unknown', 'prt_pr5_high_cap'),
+        mkDriver('drv_pr5_stale', 'prt_pr5_high_cap')
+      );
+
+      // Consume 1/1 capacity of prt_pr5_full and 1/2 capacity of prt_pr5_low_cap today
+      const baseDel = db.deliveries[0];
+      db.deliveries.push({
+        ...structuredClone(baseDel),
+        id: 'del_pr5_cap_used_full',
+        dispatchRequestId: 'FUL-PR5-CAP1:1',
+        assignedPartnerId: 'prt_pr5_full',
+        state: 'DELIVERED',
+        createdAt: freshIso,
+      });
+      db.deliveries.push({
+        ...structuredClone(baseDel),
+        id: 'del_pr5_cap_used_low',
+        dispatchRequestId: 'FUL-PR5-CAP2:1',
+        assignedPartnerId: 'prt_pr5_low_cap',
+        state: 'OUT_FOR_DELIVERY',
+        createdAt: freshIso,
+      });
+    });
+
+    const mkPresence = (driverId: string, availability: 'AVAILABLE' | 'BUSY' | 'OFFLINE', lastHeartbeatAt = freshIso) => ({
+      driverId,
+      availability,
+      lastHeartbeatAt,
+      location: { lat: 12.97, lng: 77.62, accuracyM: 12 },
+      locationUpdatedAt: lastHeartbeatAt,
+      source: 'DEMO_SIMULATOR' as const,
+    });
+
+    presenceStore.set(mkPresence('drv_pr5_high', 'AVAILABLE', freshIso));
+    presenceStore.set(mkPresence('drv_pr5_low', 'AVAILABLE', freshIso));
+    presenceStore.set(mkPresence('drv_pr5_full', 'AVAILABLE', freshIso));
+    presenceStore.set(mkPresence('drv_pr5_busy', 'BUSY', freshIso));
+    presenceStore.set(mkPresence('drv_pr5_stale', 'AVAILABLE', staleIso));
+    // drv_pr5_unknown intentionally omitted from presenceStore
+
+    const dbSnap = store.read();
+    const ranking = rankAndSelectEligibleDrivers(
+      {
+        delivery: { id: 'del_rank_check', operationalZoneId: 'zone_blr_ctr' },
+        drivers: dbSnap.drivers,
+        partners: dbSnap.partners,
+        partnerDailyAssignedCount: new Map([
+          ['prt_pr5_full', 1],
+          ['prt_pr5_low_cap', 1],
+          ['prt_pr5_high_cap', 0],
+        ]),
+        getPresence: (id) => presenceStore.get(id),
+      },
+      { nowMs, requireKnownPresence: true, excludeBusy: true }
+    );
+    assert.deepEqual(
+      ranking.selected.map((s) => s.driver.id),
+      ['drv_pr5_high', 'drv_pr5_low']
+    );
+    assert.equal(ranking.rejectedCounts.BUSY, 1);
+    assert.equal(ranking.rejectedCounts.UNKNOWN_PRESENCE >= 1, true);
+    assert.equal(ranking.rejectedCounts.STALE_HEARTBEAT, 1);
+    assert.equal(ranking.rejectedCounts.PARTNER_AT_CAPACITY, 1);
+
+    // Clamped offer expiry never exceeds the delivery acceptance window
+    const clampedMs = computeOfferExpiryMs(nowMs, new Date(nowMs + 90_000).toISOString(), 5 * 60_000);
+    assert.equal(clampedMs, nowMs + 90_000);
+
+    // Create a fresh QUEUED delivery
+    const payload = {
+      schemaVersion: 1 as const,
+      dispatchRequestId: 'FUL-PR5-AUTO:1',
+      saa9viFulfillmentRef: 'FUL-PR5-AUTO',
+      channelId: 'ch_test',
+      saa9viZoneId: 'sa9-dz-blr-central',
+      pincode: '560038',
+      distanceKm: 3.1,
+      pickup: {
+        label: 'Hub',
+        phone: '+919800001001',
+        addressLine: 'MG Road',
+        pincode: '560001',
+        location: { lat: 12.975, lng: 77.606, accuracyM: 15 },
+        coordSource: 'GEOCODED' as const,
+      },
+      drop: {
+        label: 'Recipient',
+        phone: '+919800002002',
+        addressLine: 'Indiranagar',
+        pincode: '560038',
+        location: { lat: 12.972, lng: 77.641, accuracyM: 12 },
+        coordSource: 'BUYER_PIN' as const,
+      },
+      acceptanceWindowMinutes: 20,
+    };
+    const created = executeCreateCommand(store, payload, 'VALID', JSON.stringify(payload));
+
+    // Default worker cycle (supervised mode) leaves QUEUED untouched
+    const supervisedSummary = runWorkerCycle(store, { presenceStore, nowMs });
+    assert.equal(supervisedSummary.offersAutoDispatched, 0);
+    assert.equal(store.read().deliveries.find((d) => d.id === created.deliveryId)!.state, 'QUEUED');
+
+    // Wave 1 (autoDispatch: true): sends exactly 1 offer to highest-ranked driver (drv_pr5_high)
+    const wave1 = runWorkerCycle(store, {
+      autoDispatch: true,
+      maxOffersPerWave: 1,
+      offerTimeoutMs: 60_000,
+      presenceStore,
+      nowMs,
+    });
+    assert.equal(wave1.offersAutoDispatched, 1);
+    let offers = store.read().offers.filter((o) => o.deliveryId === created.deliveryId);
+    assert.equal(offers.length, 1);
+    assert.equal(offers[0].driverId, 'drv_pr5_high');
+    assert.equal(offers[0].outcome, 'PENDING');
+
+    // Wave 2 (after offer 1 expires, still inside acceptance window): expires offer 1 & reassigns to drv_pr5_low
+    const t2 = nowMs + 61_000;
+    presenceStore.set(mkPresence('drv_pr5_high', 'AVAILABLE', new Date(t2).toISOString()));
+    presenceStore.set(mkPresence('drv_pr5_low', 'AVAILABLE', new Date(t2).toISOString()));
+    const wave2 = runWorkerCycle(store, {
+      autoDispatch: true,
+      maxOffersPerWave: 1,
+      offerTimeoutMs: 60_000,
+      presenceStore,
+      nowMs: t2,
+    });
+    assert.equal(wave2.offersExpired, 1);
+    assert.equal(wave2.deliveriesReassigned, 1);
+    offers = store.read().offers.filter((o) => o.deliveryId === created.deliveryId);
+    assert.equal(offers.length, 2);
+    assert.equal(offers.find((o) => o.driverId === 'drv_pr5_high')?.outcome, 'EXPIRED');
+    assert.equal(offers.find((o) => o.driverId === 'drv_pr5_low')?.outcome, 'PENDING');
+
+    // Wave 3 (after offer 2 expires, no eligible riders left): fails with NO_ELIGIBLE_RIDER + escalates to Ops
+    const t3 = t2 + 61_000;
+    presenceStore.set(mkPresence('drv_pr5_high', 'AVAILABLE', new Date(t3).toISOString()));
+    presenceStore.set(mkPresence('drv_pr5_low', 'AVAILABLE', new Date(t3).toISOString()));
+    const wave3 = runWorkerCycle(store, {
+      autoDispatch: true,
+      maxOffersPerWave: 1,
+      offerTimeoutMs: 60_000,
+      presenceStore,
+      nowMs: t3,
+    });
+    assert.equal(wave3.offersExpired, 1);
+    assert.equal(wave3.deliveriesEscalated, 1);
+    const finalDel = store.read().deliveries.find((d) => d.id === created.deliveryId)!;
+    assert.equal(finalDel.state, 'FAILED');
+    assert.equal(finalDel.failureReason, 'NO_ELIGIBLE_RIDER');
+    assert.ok(
+      store.read().audit.some((a) => a.targetId === created.deliveryId && a.action === 'ESCALATED_TO_OPS'),
+      'Expected ESCALATED_TO_OPS audit entry'
+    );
+    assert.ok(
+      store.read().outbox.some((e) => e.deliveryId === created.deliveryId && e.envelope.event === 'DELIVERY_FAILED_V1'),
+      'Expected DELIVERY_FAILED_V1 outbox event'
+    );
   });
 });

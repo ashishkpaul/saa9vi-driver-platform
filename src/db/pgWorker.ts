@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
-import { and, desc, eq, inArray, isNull, lte, or, sql } from 'drizzle-orm';
+import { and, desc, eq, gt, inArray, isNull, lte, or, sql } from 'drizzle-orm';
 import { db } from './index.ts';
 import {
+  auditRecords,
   commandInbox,
   deliveries,
   driverOffers,
@@ -11,11 +12,13 @@ import {
   reconciliationRuns,
   workerHeartbeats,
 } from './schema.ts';
-import type { ReconciliationIssue } from '../../shared/types.ts';
+import type { Delivery, DeliveryState, ReconciliationIssue } from '../../shared/types.ts';
 import { STATE_TRANSITION_RULES } from '../../shared/stateMachine.ts';
 import { deliverEventToFakeSaa9viShipping } from '../../server/adapters/fakeSaa9viShipping.ts';
 import { sha256Hex } from '../../server/modules/signing/hmac.ts';
 import { pgPruneExpiredSignatures } from './pgIntegrationRepository.ts';
+import { pgDispatchWaveForDeliveryTx } from './pgOperationalRepository.ts';
+import { DEFAULT_AUTOMATED_OFFER_TIMEOUT_MS, type PresenceStore } from '../../server/modules/dispatch/policy.ts';
 
 export const SIGNATURE_RETENTION_SECONDS = STATE_TRANSITION_RULES.timestampSkewLimitSeconds + 60;
 
@@ -28,6 +31,9 @@ export interface PgWorkerCycleSummary {
   outboxQuarantined: number;
   offersExpired: number;
   deliveriesTimedOut: number;
+  offersAutoDispatched: number;
+  deliveriesReassigned: number;
+  deliveriesEscalated: number;
   reconciliationIssuesFound: number;
   prunedSignatures: number;
   signatureCleanupStatus: 'OK' | 'ERROR';
@@ -85,6 +91,15 @@ export async function runPgWorkerCycle(
     simulateFailureEventIds?: Set<string>;
     pruneSignaturesFn?: (nowMs: number) => Promise<number>;
     nowMs?: number;
+    /** Default false: keeps supervised single-partner mode until automated dispatch is approved. */
+    autoDispatch?: boolean;
+    /** Optional filter so tests can scope automated dispatch strictly to their own delivery IDs. */
+    autoDispatchDeliveryIds?: string[];
+    maxOffersPerWave?: number;
+    offerTimeoutMs?: number;
+    requireKnownPresence?: boolean;
+    excludeBusy?: boolean;
+    presenceStore?: Pick<PresenceStore, 'get'>;
   }
 ): Promise<PgWorkerCycleSummary> {
   const nowMs = options?.nowMs ?? Date.now();
@@ -194,9 +209,116 @@ export async function runPgWorkerCycle(
           publishedAt: null,
           createdAt: now,
         });
+        await tx.insert(auditRecords).values({
+          id: `aud_${crypto.randomBytes(4).toString('hex')}`,
+          actorId: workerId,
+          actorRole: 'WORKER',
+          action: 'ESCALATED_TO_OPS',
+          targetType: 'DELIVERY',
+          targetId: d.id,
+          reason: 'NO_ELIGIBLE_RIDER_BEFORE_DEADLINE',
+          correlationId: `corr_${crypto.randomBytes(4).toString('hex')}`,
+          summary: `Escalated ${d.id} to Operations: acceptance window expired before rider acceptance.`,
+          isOverride: false,
+          timestamp: now,
+        });
         deliveriesTimedOut += 1;
       }
     });
+
+    // 3b. Optional automated dispatch wave (PR 5 / Section D; off by default for supervised pilot mode)
+    let offersAutoDispatched = 0;
+    let deliveriesReassigned = 0;
+    let deliveriesEscalated = deliveriesTimedOut;
+    if (options?.autoDispatch) {
+      await db.transaction(async (tx) => {
+        const filters = [
+          isNull(deliveries.assignedDriverId),
+          or(
+            eq(deliveries.state, 'QUEUED'),
+            and(eq(deliveries.state, 'ASSIGNING'), gt(deliveries.acceptanceWindowExpiresAt, now))
+          ),
+        ];
+        if (options.autoDispatchDeliveryIds && options.autoDispatchDeliveryIds.length > 0) {
+          filters.push(inArray(deliveries.id, options.autoDispatchDeliveryIds));
+        }
+
+        const candidateRows = await tx
+          .select()
+          .from(deliveries)
+          .where(and(...filters))
+          .for('update', { skipLocked: true });
+
+        for (const row of candidateRows) {
+          const isAssigning = row.state === 'ASSIGNING';
+          if (isAssigning) {
+            const pendingOffer = await tx
+              .select({ id: driverOffers.id })
+              .from(driverOffers)
+              .where(and(eq(driverOffers.deliveryId, row.id), eq(driverOffers.outcome, 'PENDING')))
+              .limit(1);
+            if (pendingOffer.length > 0) continue;
+          }
+
+          const mapped: Delivery = {
+            id: row.id,
+            dispatchRequestId: row.dispatchRequestId,
+            saa9viFulfillmentRef: row.saa9viFulfillmentRef,
+            channelId: row.channelId,
+            saa9viZoneId: row.saa9viZoneId,
+            operationalZoneId: row.operationalZoneId,
+            providerLane: (row.providerLane as Delivery['providerLane']) ?? null,
+            state: row.state as DeliveryState,
+            distanceKm: Number(row.distanceKm),
+            pickup: row.pickupJson,
+            drop: row.dropJson,
+            dropMaskedAt: row.dropMaskedAt ? row.dropMaskedAt.toISOString() : null,
+            dropPurgeScheduledAt: row.dropPurgeScheduledAt ? row.dropPurgeScheduledAt.toISOString() : null,
+            acceptanceWindowExpiresAt: row.acceptanceWindowExpiresAt.toISOString(),
+            constraintsNote: row.constraintsNote ?? undefined,
+            assignedDriverId: row.assignedDriverId,
+            assignedPartnerId: row.assignedPartnerId,
+            currentVerifierGeneration: row.currentVerifierGeneration,
+            physicalAttemptCount: row.physicalAttemptCount,
+            maxDeliveryAttempts: row.maxDeliveryAttempts,
+            wrongCodeAttemptCount: row.wrongCodeAttemptCount,
+            handoverLockedUntil: row.handoverLockedUntil ? row.handoverLockedUntil.toISOString() : null,
+            handoverVerifiedAt: row.handoverVerifiedAt ? row.handoverVerifiedAt.toISOString() : null,
+            lastProximityOutcome: (row.lastProximityOutcome as Delivery['lastProximityOutcome']) ?? null,
+            failureReason: row.failureReason ?? undefined,
+            cancelReason: row.cancelReason ?? undefined,
+            returnReason: row.returnReason ?? undefined,
+            overrideApplied: row.overrideApplied,
+            lifecycleCursor: row.lifecycleCursor,
+            stateHistory: row.stateHistoryJson ?? [],
+            createdAt: row.createdAt.toISOString(),
+            updatedAt: row.updatedAt.toISOString(),
+          };
+
+          const res = await pgDispatchWaveForDeliveryTx(
+            tx,
+            mapped,
+            { id: workerId, role: 'WORKER' },
+            {
+              mode: 'AUTOMATED',
+              maxOffersPerWave: options.maxOffersPerWave ?? 1,
+              offerTimeoutMs: options.offerTimeoutMs ?? DEFAULT_AUTOMATED_OFFER_TIMEOUT_MS,
+              requireKnownPresence: options.requireKnownPresence ?? true,
+              excludeBusy: options.excludeBusy ?? true,
+              presenceStore: options.presenceStore,
+              nowMs,
+            }
+          );
+
+          offersAutoDispatched += res.offersCreated;
+          if (res.escalated) {
+            deliveriesEscalated += 1;
+          } else if (isAssigning && res.offersCreated > 0) {
+            deliveriesReassigned += 1;
+          }
+        }
+      });
+    }
 
     // 4. Claim pending/retrying outbox events safely via FOR UPDATE SKIP LOCKED
     const claimed = await claimPendingOutboxEvents(workerId, {
@@ -410,6 +532,9 @@ export async function runPgWorkerCycle(
       outboxQuarantined,
       offersExpired: expiredOffers.length,
       deliveriesTimedOut,
+      offersAutoDispatched,
+      deliveriesReassigned,
+      deliveriesEscalated,
       reconciliationIssuesFound: issues.length,
       prunedSignatures,
       signatureCleanupStatus,

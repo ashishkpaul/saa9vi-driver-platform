@@ -3,6 +3,8 @@ import type { ReconciliationIssue, ReconciliationRun } from '../../../shared/typ
 import type { LocalDurableStore } from '../../store/db.ts';
 import { deliverEventToFakeSaa9viShipping } from '../../adapters/fakeSaa9viShipping.ts';
 import { pruneSeenSignatures, sha256Hex } from '../signing/hmac.ts';
+import { dispatchWaveForDeliveryInDb } from '../delivery/service.ts';
+import { DEFAULT_AUTOMATED_OFFER_TIMEOUT_MS, type PresenceStore } from '../dispatch/policy.ts';
 
 export interface WorkerCycleSummary {
   ranAt: string;
@@ -11,7 +13,22 @@ export interface WorkerCycleSummary {
   outboxQuarantined: number;
   offersExpired: number;
   deliveriesTimedOut: number;
+  offersAutoDispatched: number;
+  deliveriesReassigned: number;
+  deliveriesEscalated: number;
   reconciliationIssuesFound: number;
+}
+
+export interface RunWorkerCycleOptions {
+  /** Default false: keeps supervised single-partner mode until automated dispatch is approved. */
+  autoDispatch?: boolean;
+  /** Default 1 offer per automated wave (reassigned to next ranked driver on expiry/decline). */
+  maxOffersPerWave?: number;
+  offerTimeoutMs?: number;
+  requireKnownPresence?: boolean;
+  excludeBusy?: boolean;
+  presenceStore?: Pick<PresenceStore, 'get'>;
+  nowMs?: number;
 }
 
 /**
@@ -21,12 +38,13 @@ export interface WorkerCycleSummary {
  * Processes:
  * - Expired driver offers
  * - Expired acceptance windows for ASSIGNING deliveries -> FAILED + DELIVERY_FAILED_V1
+ * - Optional automated dispatch (auto-start QUEUED, reassign ASSIGNING with no pending offer, escalate if exhausted)
  * - Transactional outbox publication with bounded retries & DLQ/quarantine
  * - Signature replay cache pruning
  * - Reconciliation check comparing CommandInbox, Outbox, and Delivery state
  */
-export function runWorkerCycle(store: LocalDurableStore): WorkerCycleSummary {
-  const nowMs = Date.now();
+export function runWorkerCycle(store: LocalDurableStore, options?: RunWorkerCycleOptions): WorkerCycleSummary {
+  const nowMs = options?.nowMs ?? Date.now();
   const nowIso = new Date(nowMs).toISOString();
 
   return store.runTransaction((db) => {
@@ -35,6 +53,9 @@ export function runWorkerCycle(store: LocalDurableStore): WorkerCycleSummary {
     let outboxQuarantined = 0;
     let offersExpired = 0;
     let deliveriesTimedOut = 0;
+    let offersAutoDispatched = 0;
+    let deliveriesReassigned = 0;
+    let deliveriesEscalated = 0;
 
     pruneSeenSignatures(db.seenSignatures, nowMs);
 
@@ -88,7 +109,60 @@ export function runWorkerCycle(store: LocalDurableStore): WorkerCycleSummary {
         });
         // Keep envelope.eventId consistent with outbox record eventId
         db.outbox[0].envelope.eventId = db.outbox[0].eventId;
+        db.audit.unshift({
+          id: `aud_${crypto.randomBytes(4).toString('hex')}`,
+          actorId: 'worker_dispatch',
+          actorRole: 'WORKER',
+          action: 'ESCALATED_TO_OPS',
+          targetType: 'DELIVERY',
+          targetId: delivery.id,
+          reason: 'NO_ELIGIBLE_RIDER_BEFORE_DEADLINE',
+          correlationId: `corr_${crypto.randomBytes(4).toString('hex')}`,
+          summary: `Escalated ${delivery.id} to Operations: acceptance window expired before rider acceptance.`,
+          isOverride: false,
+          timestamp: nowIso,
+        });
         deliveriesTimedOut += 1;
+        deliveriesEscalated += 1;
+      }
+    }
+
+    // 2b. Optional automated dispatch wave (PR 5 / Section D; off by default for supervised pilot mode)
+    if (options?.autoDispatch) {
+      const presenceGetter = (driverId: string) =>
+        options.presenceStore ? options.presenceStore.get(driverId) : store.getPresence(driverId);
+
+      for (const delivery of db.deliveries) {
+        if (delivery.assignedDriverId !== null) continue;
+        const isQueued = delivery.state === 'QUEUED';
+        const isAssigningWithoutPending =
+          delivery.state === 'ASSIGNING' &&
+          Date.parse(delivery.acceptanceWindowExpiresAt) > nowMs &&
+          !db.offers.some((o) => o.deliveryId === delivery.id && o.outcome === 'PENDING');
+
+        if (!isQueued && !isAssigningWithoutPending) continue;
+
+        const res = dispatchWaveForDeliveryInDb(
+          db,
+          delivery,
+          { id: 'worker_dispatch', role: 'WORKER' },
+          presenceGetter,
+          {
+            mode: 'AUTOMATED',
+            maxOffersPerWave: options.maxOffersPerWave ?? 1,
+            offerTimeoutMs: options.offerTimeoutMs ?? DEFAULT_AUTOMATED_OFFER_TIMEOUT_MS,
+            requireKnownPresence: options.requireKnownPresence ?? true,
+            excludeBusy: options.excludeBusy ?? true,
+            nowMs,
+          }
+        );
+
+        offersAutoDispatched += res.offersCreated;
+        if (res.escalated) {
+          deliveriesEscalated += 1;
+        } else if (isAssigningWithoutPending && res.offersCreated > 0) {
+          deliveriesReassigned += 1;
+        }
       }
     }
 
@@ -196,6 +270,9 @@ export function runWorkerCycle(store: LocalDurableStore): WorkerCycleSummary {
       outboxQuarantined,
       offersExpired,
       deliveriesTimedOut,
+      offersAutoDispatched,
+      deliveriesReassigned,
+      deliveriesEscalated,
       reconciliationIssuesFound: issues.length,
     };
   });

@@ -1466,4 +1466,266 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
       await srv.close();
     }
   });
+
+  it('PR 5: Automated Postgres worker dispatch excludes BUSY/unknown presence, enforces dailyCapacity, reassigns on expiry, and escalates to Ops', async () => {
+    const nowMs = Date.now();
+    const nowDate = new Date(nowMs);
+    const freshIso = nowDate.toISOString();
+    const pr5 = {
+      partnerHigh: `${P}_pr5_pH`,
+      partnerLow: `${P}_pr5_pL`,
+      partnerFull: `${P}_pr5_pF`,
+      drvHigh: `${P}_pr5_dH`,
+      drvLow: `${P}_pr5_dL`,
+      drvFull: `${P}_pr5_dF`,
+      drvBusy: `${P}_pr5_dB`,
+      drvUnknown: `${P}_pr5_dU`,
+      delCapUsed: `${P}_pr5_cap`,
+      delAuto: `${P}_pr5_auto`,
+      workerId: `${P}_pr5_wk`,
+    };
+    const presenceMap = new Map<string, { driverId: string; availability: 'AVAILABLE' | 'BUSY' | 'OFFLINE'; lastHeartbeatAt: string; location: null; locationUpdatedAt: null; source: 'DEMO_SIMULATOR' }>();
+    const presenceStore = {
+      get: (id: string) => presenceMap.get(id) ?? null,
+    };
+
+    try {
+      await db.insert(fleetPartners).values([
+        {
+          id: pr5.partnerHigh,
+          code: `${P}_PH`,
+          displayName: 'PR5 High Cap',
+          legalName: 'PR5 High Cap Pvt Ltd',
+          verificationState: 'APPROVED',
+          zoneIds: [ids.zoneA],
+          dailyCapacity: 10,
+          contactRef: 'ph@example.com',
+          complianceRef: 'CMP-PH',
+        },
+        {
+          id: pr5.partnerLow,
+          code: `${P}_PL`,
+          displayName: 'PR5 Low Cap',
+          legalName: 'PR5 Low Cap Pvt Ltd',
+          verificationState: 'APPROVED',
+          zoneIds: [ids.zoneA],
+          dailyCapacity: 1,
+          contactRef: 'pl@example.com',
+          complianceRef: 'CMP-PL',
+        },
+        {
+          id: pr5.partnerFull,
+          code: `${P}_PF`,
+          displayName: 'PR5 Full Cap',
+          legalName: 'PR5 Full Cap Pvt Ltd',
+          verificationState: 'APPROVED',
+          zoneIds: [ids.zoneA],
+          dailyCapacity: 1,
+          contactRef: 'pf@example.com',
+          complianceRef: 'CMP-PF',
+        },
+      ]);
+
+      await db.insert(drivers).values([
+        {
+          id: pr5.drvHigh,
+          code: `${P}_DH`,
+          name: 'PR5 High Rider',
+          phoneMasked: '+91 •••••• 1111',
+          vehicleLabel: 'Scooter',
+          partnerId: pr5.partnerHigh,
+          zoneIds: [ids.zoneA],
+          verificationState: 'APPROVED',
+          documentsJson: [],
+        },
+        {
+          id: pr5.drvLow,
+          code: `${P}_DL`,
+          name: 'PR5 Low Rider',
+          phoneMasked: '+91 •••••• 2222',
+          vehicleLabel: 'Scooter',
+          partnerId: pr5.partnerLow,
+          zoneIds: [ids.zoneA],
+          verificationState: 'APPROVED',
+          documentsJson: [],
+        },
+        {
+          id: pr5.drvFull,
+          code: `${P}_DF`,
+          name: 'PR5 Full Rider',
+          phoneMasked: '+91 •••••• 3333',
+          vehicleLabel: 'Scooter',
+          partnerId: pr5.partnerFull,
+          zoneIds: [ids.zoneA],
+          verificationState: 'APPROVED',
+          documentsJson: [],
+        },
+        {
+          id: pr5.drvBusy,
+          code: `${P}_DB`,
+          name: 'PR5 Busy Rider',
+          phoneMasked: '+91 •••••• 4444',
+          vehicleLabel: 'Scooter',
+          partnerId: pr5.partnerHigh,
+          zoneIds: [ids.zoneA],
+          verificationState: 'APPROVED',
+          documentsJson: [],
+        },
+        {
+          id: pr5.drvUnknown,
+          code: `${P}_DU`,
+          name: 'PR5 Unknown Rider',
+          phoneMasked: '+91 •••••• 5555',
+          vehicleLabel: 'Scooter',
+          partnerId: pr5.partnerHigh,
+          zoneIds: [ids.zoneA],
+          verificationState: 'APPROVED',
+          documentsJson: [],
+        },
+      ]);
+
+      const baseContact = {
+        label: 'Test',
+        phone: '+919800001000',
+        addressLine: 'MG Road',
+        pincode: '560038',
+        location: { lat: 12.97, lng: 77.62, accuracyM: 12 },
+        coordSource: 'BUYER_PIN' as const,
+      };
+
+      // Exhaust pr5.partnerFull daily capacity (1/1)
+      await db.insert(deliveries).values([
+        {
+          id: pr5.delCapUsed,
+          dispatchRequestId: `${P}-PR5-CAP:1`,
+          saa9viFulfillmentRef: `${P}-PR5-CAP`,
+          channelId: 'ch_test',
+          saa9viZoneId: `sa9-${ids.zoneA}`,
+          operationalZoneId: ids.zoneA,
+          providerLane: 'LOCAL_FLEET_PARTNER',
+          state: 'DELIVERED',
+          distanceKm: '2.50',
+          pickupJson: baseContact,
+          dropJson: baseContact,
+          acceptanceWindowExpiresAt: new Date(nowMs + 20 * 60_000),
+          assignedPartnerId: pr5.partnerFull,
+          assignedDriverId: pr5.drvFull,
+          lifecycleCursor: 5,
+          stateHistoryJson: [],
+          createdAt: nowDate,
+          updatedAt: nowDate,
+        },
+        {
+          id: pr5.delAuto,
+          dispatchRequestId: `${P}-PR5-AUTO:1`,
+          saa9viFulfillmentRef: `${P}-PR5-AUTO`,
+          channelId: 'ch_test',
+          saa9viZoneId: `sa9-${ids.zoneA}`,
+          operationalZoneId: ids.zoneA,
+          providerLane: 'LOCAL_FLEET_PARTNER',
+          state: 'QUEUED',
+          distanceKm: '3.00',
+          pickupJson: baseContact,
+          dropJson: baseContact,
+          acceptanceWindowExpiresAt: new Date(nowMs + 20 * 60_000),
+          lifecycleCursor: 1,
+          stateHistoryJson: [],
+          createdAt: nowDate,
+          updatedAt: nowDate,
+        },
+      ]);
+
+      const setAvail = (id: string, availability: 'AVAILABLE' | 'BUSY', ts: string) =>
+        presenceMap.set(id, {
+          driverId: id,
+          availability,
+          lastHeartbeatAt: ts,
+          location: null,
+          locationUpdatedAt: null,
+          source: 'DEMO_SIMULATOR',
+        });
+
+      setAvail(pr5.drvHigh, 'AVAILABLE', freshIso);
+      setAvail(pr5.drvLow, 'AVAILABLE', freshIso);
+      setAvail(pr5.drvFull, 'AVAILABLE', freshIso);
+      setAvail(pr5.drvBusy, 'BUSY', freshIso);
+      // drvUnknown intentionally absent
+
+      // Wave 1: auto-dispatch picks drvHigh first (tie-broken deterministically by driver id)
+      const w1 = await runPgWorkerCycle(pr5.workerId, {
+        autoDispatch: true,
+        autoDispatchDeliveryIds: [pr5.delAuto],
+        maxOffersPerWave: 1,
+        offerTimeoutMs: 60_000,
+        presenceStore,
+        nowMs,
+      });
+      assert.equal(w1.offersAutoDispatched, 1);
+
+      let offerRows = await db.select().from(driverOffers).where(eq(driverOffers.deliveryId, pr5.delAuto));
+      assert.equal(offerRows.length, 1);
+      assert.equal(offerRows[0].driverId, pr5.drvHigh);
+      assert.equal(offerRows[0].outcome, 'PENDING');
+
+      // Wave 2: expire offer 1 & reassign to drvLow (BUSY, unknown, and full-capacity drivers stay excluded)
+      const t2 = nowMs + 61_000;
+      const t2Iso = new Date(t2).toISOString();
+      setAvail(pr5.drvHigh, 'AVAILABLE', t2Iso);
+      setAvail(pr5.drvLow, 'AVAILABLE', t2Iso);
+      setAvail(pr5.drvFull, 'AVAILABLE', t2Iso);
+      setAvail(pr5.drvBusy, 'BUSY', t2Iso);
+
+      const w2 = await runPgWorkerCycle(pr5.workerId, {
+        autoDispatch: true,
+        autoDispatchDeliveryIds: [pr5.delAuto],
+        maxOffersPerWave: 1,
+        offerTimeoutMs: 60_000,
+        presenceStore,
+        nowMs: t2,
+      });
+      assert.equal(w2.offersExpired, 1);
+      assert.equal(w2.deliveriesReassigned, 1);
+
+      offerRows = await db.select().from(driverOffers).where(eq(driverOffers.deliveryId, pr5.delAuto));
+      assert.equal(offerRows.length, 2);
+      assert.equal(offerRows.find((o) => o.driverId === pr5.drvHigh)?.outcome, 'EXPIRED');
+      assert.equal(offerRows.find((o) => o.driverId === pr5.drvLow)?.outcome, 'PENDING');
+
+      // Wave 3: expire offer 2 -> no eligible rider remains -> FAILED + ESCALATED_TO_OPS + DELIVERY_FAILED_V1
+      const t3 = t2 + 61_000;
+      const t3Iso = new Date(t3).toISOString();
+      setAvail(pr5.drvHigh, 'AVAILABLE', t3Iso);
+      setAvail(pr5.drvLow, 'AVAILABLE', t3Iso);
+      setAvail(pr5.drvFull, 'AVAILABLE', t3Iso);
+      setAvail(pr5.drvBusy, 'BUSY', t3Iso);
+
+      const w3 = await runPgWorkerCycle(pr5.workerId, {
+        autoDispatch: true,
+        autoDispatchDeliveryIds: [pr5.delAuto],
+        maxOffersPerWave: 1,
+        offerTimeoutMs: 60_000,
+        presenceStore,
+        nowMs: t3,
+      });
+      assert.equal(w3.deliveriesEscalated, 1);
+
+      const [finalDel] = await db.select().from(deliveries).where(eq(deliveries.id, pr5.delAuto));
+      assert.equal(finalDel.state, 'FAILED');
+      assert.equal(finalDel.failureReason, 'NO_ELIGIBLE_RIDER');
+
+      const escalations = await db.select().from(auditRecords).where(eq(auditRecords.targetId, pr5.delAuto));
+      assert.ok(escalations.some((a) => a.action === 'ESCALATED_TO_OPS'));
+
+      const failedEvents = await db.select().from(outboxEvents).where(eq(outboxEvents.deliveryId, pr5.delAuto));
+      assert.ok(failedEvents.some((e) => e.envelopeJson.event === 'DELIVERY_FAILED_V1'));
+    } finally {
+      await db.delete(driverOffers).where(eq(driverOffers.deliveryId, pr5.delAuto));
+      await db.delete(outboxEvents).where(eq(outboxEvents.deliveryId, pr5.delAuto));
+      await db.delete(auditRecords).where(eq(auditRecords.targetId, pr5.delAuto));
+      await db.delete(deliveries).where(inArray(deliveries.id, [pr5.delAuto, pr5.delCapUsed]));
+      await db.delete(drivers).where(inArray(drivers.id, [pr5.drvHigh, pr5.drvLow, pr5.drvFull, pr5.drvBusy, pr5.drvUnknown]));
+      await db.delete(fleetPartners).where(inArray(fleetPartners.id, [pr5.partnerHigh, pr5.partnerLow, pr5.partnerFull]));
+      await db.delete(workerHeartbeats).where(eq(workerHeartbeats.workerId, pr5.workerId));
+    }
+  });
 });

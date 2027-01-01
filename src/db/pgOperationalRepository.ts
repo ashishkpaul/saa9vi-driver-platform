@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { and, desc, eq, ne } from 'drizzle-orm';
+import { and, desc, eq, gte, isNotNull, ne, notInArray } from 'drizzle-orm';
 import { db } from './index.ts';
 import {
   assignments,
@@ -18,6 +18,15 @@ import {
   trackingSamples,
 } from './schema.ts';
 import { getEphemeralPresence, setEphemeralPresence } from './pgRepository.ts';
+import {
+  computeOfferExpiryMs,
+  DEFAULT_AUTOMATED_OFFER_TIMEOUT_MS,
+  DEFAULT_SUPERVISED_OFFER_TIMEOUT_MS,
+  rankAndSelectEligibleDrivers,
+  startOfUtcDay,
+  type DispatchMode,
+  type PresenceStore,
+} from '../../server/modules/dispatch/policy.ts';
 import type {
   Assignment,
   AuditRecord,
@@ -571,17 +580,206 @@ export async function pgRespondToOffer(
   return txResult.ok!;
 }
 
+export interface PgDispatchOfferOptions {
+  mode?: DispatchMode;
+  maxOffersPerWave?: number;
+  offerTimeoutMs?: number;
+  requireKnownPresence?: boolean;
+  excludeBusy?: boolean;
+  presenceStore?: Pick<PresenceStore, 'get'>;
+  nowMs?: number;
+}
+
+/**
+ * In-transaction offer wave selector shared by manual ops dispatch and
+ * automated Postgres worker dispatch / reassignment (PR 5 / Section D).
+ * Caller must already hold `FOR UPDATE` on the delivery row.
+ */
+export async function pgDispatchWaveForDeliveryTx(
+  tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
+  delivery: Delivery,
+  actor: { id: string; role: string },
+  options?: PgDispatchOfferOptions
+): Promise<{ delivery: Delivery; offersCreated: number; failed: boolean; escalated: boolean }> {
+  const nowMs = options?.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const nowDate = new Date(nowMs);
+  const mode = options?.mode ?? 'SUPERVISED';
+  const defaultTimeout = mode === 'AUTOMATED' ? DEFAULT_AUTOMATED_OFFER_TIMEOUT_MS : DEFAULT_SUPERVISED_OFFER_TIMEOUT_MS;
+
+  const candidateDriverRows = await tx
+    .select()
+    .from(drivers)
+    .where(eq(drivers.verificationState, 'APPROVED'));
+
+  const partnerRows = await tx
+    .select({
+      id: fleetPartners.id,
+      verificationState: fleetPartners.verificationState,
+      zoneIds: fleetPartners.zoneIds,
+      dailyCapacity: fleetPartners.dailyCapacity,
+    })
+    .from(fleetPartners);
+
+  const dayStart = startOfUtcDay(nowMs);
+  const assignedTodayRows = await tx
+    .select({ assignedPartnerId: deliveriesTable.assignedPartnerId })
+    .from(deliveriesTable)
+    .where(
+      and(
+        isNotNull(deliveriesTable.assignedPartnerId),
+        notInArray(deliveriesTable.state, ['FAILED', 'CANCELLED']),
+        gte(deliveriesTable.createdAt, dayStart)
+      )
+    );
+  const partnerDailyAssignedCount = new Map<string, number>();
+  for (const row of assignedTodayRows) {
+    if (!row.assignedPartnerId) continue;
+    partnerDailyAssignedCount.set(
+      row.assignedPartnerId,
+      (partnerDailyAssignedCount.get(row.assignedPartnerId) ?? 0) + 1
+    );
+  }
+
+  const priorOfferRows = await tx
+    .select({ driverId: driverOffers.driverId })
+    .from(driverOffers)
+    .where(eq(driverOffers.deliveryId, delivery.id));
+  const excludedDriverIds = new Set(priorOfferRows.map((r) => r.driverId));
+
+  const getPresence = (driverId: string) =>
+    options?.presenceStore ? options.presenceStore.get(driverId) : getEphemeralPresence(driverId);
+
+  const selection = rankAndSelectEligibleDrivers(
+    {
+      delivery,
+      drivers: candidateDriverRows.map((r) => ({
+        id: r.id,
+        code: r.code,
+        name: r.name,
+        phoneMasked: r.phoneMasked,
+        vehicleLabel: r.vehicleLabel,
+        partnerId: r.partnerId,
+        zoneIds: r.zoneIds ?? [],
+        verificationState: r.verificationState as Delivery['state'] extends never ? never : 'APPROVED',
+        documents: r.documentsJson ?? [],
+        statusReason: r.statusReason ?? undefined,
+        createdAt: r.createdAt.toISOString(),
+        updatedAt: r.updatedAt.toISOString(),
+      })),
+      partners: partnerRows.map((p) => ({
+        id: p.id,
+        verificationState: p.verificationState as 'PENDING_REVIEW' | 'APPROVED' | 'SUSPENDED' | 'REJECTED',
+        zoneIds: p.zoneIds ?? [],
+        dailyCapacity: p.dailyCapacity,
+      })),
+      partnerDailyAssignedCount,
+      getPresence,
+    },
+    {
+      nowMs,
+      requireKnownPresence: options?.requireKnownPresence ?? true,
+      excludeBusy: options?.excludeBusy ?? true,
+      excludedDriverIds,
+      maxOffersPerWave: options?.maxOffersPerWave,
+    }
+  );
+
+  if (selection.selected.length === 0) {
+    if (delivery.state === 'QUEUED') {
+      applyTransition(delivery, 'ASSIGNING', actor.id, actor.role, nowIso, 'Dispatch check started');
+    }
+    applyTransition(delivery, 'FAILED', actor.id, actor.role, nowIso, 'NO_ELIGIBLE_RIDER');
+    delivery.failureReason = 'NO_ELIGIBLE_RIDER';
+    await tx
+      .update(deliveriesTable)
+      .set({
+        state: delivery.state,
+        failureReason: delivery.failureReason,
+        lifecycleCursor: delivery.lifecycleCursor,
+        stateHistoryJson: delivery.stateHistory,
+        updatedAt: nowDate,
+      })
+      .where(eq(deliveriesTable.id, delivery.id));
+    await insertOutboxTx(tx, delivery, 'DELIVERY_FAILED_V1', { failureReason: 'NO_ELIGIBLE_RIDER' }, nowIso);
+    await insertAuditTx(tx, {
+      actorId: actor.id,
+      actorRole: actor.role,
+      action: 'ESCALATED_TO_OPS',
+      targetType: 'DELIVERY',
+      targetId: delivery.id,
+      reason: 'NO_ELIGIBLE_RIDER',
+      correlationId: genId('corr'),
+      summary: `Escalated ${delivery.id} to Operations: no eligible available partner rider remained.`,
+      isOverride: false,
+      timestamp: nowIso,
+    });
+    return { delivery, offersCreated: 0, failed: true, escalated: true };
+  }
+
+  if (delivery.state === 'QUEUED') {
+    applyTransition(
+      delivery,
+      'ASSIGNING',
+      actor.id,
+      actor.role,
+      nowIso,
+      mode === 'AUTOMATED' ? 'Auto-dispatching offer wave to ranked rider(s)' : 'Dispatching offers to eligible riders'
+    );
+    await tx
+      .update(deliveriesTable)
+      .set({
+        state: delivery.state,
+        lifecycleCursor: delivery.lifecycleCursor,
+        stateHistoryJson: delivery.stateHistory,
+        updatedAt: nowDate,
+      })
+      .where(eq(deliveriesTable.id, delivery.id));
+  }
+
+  const expiresAt = new Date(
+    computeOfferExpiryMs(nowMs, delivery.acceptanceWindowExpiresAt, options?.offerTimeoutMs ?? defaultTimeout)
+  );
+  let created = 0;
+  for (const candidate of selection.selected) {
+    await tx.insert(driverOffers).values({
+      id: genId('off'),
+      deliveryId: delivery.id,
+      driverId: candidate.driver.id,
+      zoneId: delivery.operationalZoneId,
+      offeredAt: nowDate,
+      expiresAt,
+      respondedAt: null,
+      outcome: 'PENDING',
+      declineReason: null,
+    });
+    created += 1;
+  }
+
+  await insertAuditTx(tx, {
+    actorId: actor.id,
+    actorRole: actor.role,
+    action: mode === 'AUTOMATED' ? 'OFFERS_AUTO_DISPATCHED' : 'OFFERS_DISPATCHED',
+    targetType: 'OFFER',
+    targetId: delivery.id,
+    reason: `Sent ${created} ranked offer(s) (mode=${mode})`,
+    correlationId: genId('corr'),
+    summary: `Created ${created} offer(s) for ${delivery.id} (${mode}).`,
+    isOverride: false,
+    timestamp: nowIso,
+  });
+
+  return { delivery, offersCreated: created, failed: false, escalated: false };
+}
+
 /**
  * Targeted row-level transaction for dispatching offers to eligible riders.
  */
 export async function pgDispatchOffersForDelivery(
   deliveryId: string,
-  actor: PlatformUser
+  actor: PlatformUser,
+  options?: PgDispatchOfferOptions
 ): Promise<{ delivery: Delivery; offersCreated: number; failed: boolean }> {
-  const nowMs = Date.now();
-  const nowIso = new Date(nowMs).toISOString();
-  const nowDate = new Date(nowMs);
-
   if (actor.role !== 'SUPER_ADMIN' && actor.role !== 'REGIONAL_ADMIN' && actor.role !== 'ZONE_ADMIN') {
     throw new DomainError(403, 'DISPATCH_DENIED', 'Only operations administrators can trigger dispatch offers.');
   }
@@ -614,106 +812,8 @@ export async function pgDispatchOffersForDelivery(
       throw new DomainError(409, 'INVALID_STATE', `Cannot dispatch offers when delivery is ${delivery.state}.`);
     }
 
-    const candidateDrivers = await tx
-      .select()
-      .from(drivers)
-      .where(eq(drivers.verificationState, 'APPROVED'));
-
-    const approvedPartnerIds = new Set<string>();
-    const partnerRows = await tx
-      .select({ id: fleetPartners.id, zoneIds: fleetPartners.zoneIds })
-      .from(fleetPartners)
-      .where(eq(fleetPartners.verificationState, 'APPROVED'));
-    for (const p of partnerRows) {
-      if ((p.zoneIds ?? []).includes(delivery.operationalZoneId)) {
-        approvedPartnerIds.add(p.id);
-      }
-    }
-
-    const eligible = candidateDrivers.filter((driver) => {
-      if (!(driver.zoneIds ?? []).includes(delivery.operationalZoneId)) return false;
-      const docs = driver.documentsJson ?? [];
-      if (docs.some((d) => Date.parse(d.expiresAt) < nowMs)) return false;
-      if (!driver.partnerId || !approvedPartnerIds.has(driver.partnerId)) return false;
-      const presence = getEphemeralPresence(driver.id);
-      if (presence) {
-        if (nowMs - Date.parse(presence.lastHeartbeatAt) > 10 * 60 * 1000) return false;
-        if (presence.availability === 'OFFLINE') return false;
-      }
-      return true;
-    });
-
-    if (eligible.length === 0) {
-      if (delivery.state === 'QUEUED') {
-        applyTransition(delivery, 'ASSIGNING', actor.id, actor.role, nowIso, 'Dispatch check started');
-      }
-      applyTransition(delivery, 'FAILED', actor.id, actor.role, nowIso, 'NO_ELIGIBLE_RIDER');
-      delivery.failureReason = 'NO_ELIGIBLE_RIDER';
-      await tx
-        .update(deliveriesTable)
-        .set({
-          state: delivery.state,
-          failureReason: delivery.failureReason,
-          lifecycleCursor: delivery.lifecycleCursor,
-          stateHistoryJson: delivery.stateHistory,
-          updatedAt: nowDate,
-        })
-        .where(eq(deliveriesTable.id, delivery.id));
-      await insertOutboxTx(tx, delivery, 'DELIVERY_FAILED_V1', { failureReason: 'NO_ELIGIBLE_RIDER' }, nowIso);
-      return { delivery, offersCreated: 0, failed: true };
-    }
-
-    if (delivery.state === 'QUEUED') {
-      applyTransition(delivery, 'ASSIGNING', actor.id, actor.role, nowIso, 'Dispatching offers to eligible riders');
-      await tx
-        .update(deliveriesTable)
-        .set({
-          state: delivery.state,
-          lifecycleCursor: delivery.lifecycleCursor,
-          stateHistoryJson: delivery.stateHistory,
-          updatedAt: nowDate,
-        })
-        .where(eq(deliveriesTable.id, delivery.id));
-    }
-
-    const existingPending = await tx
-      .select({ driverId: driverOffers.driverId })
-      .from(driverOffers)
-      .where(and(eq(driverOffers.deliveryId, delivery.id), eq(driverOffers.outcome, 'PENDING')));
-    const existingSet = new Set(existingPending.map((r) => r.driverId));
-
-    const expiresAt = new Date(nowMs + 10 * 60 * 1000);
-    let created = 0;
-    for (const driver of eligible) {
-      if (existingSet.has(driver.id)) continue;
-      await tx.insert(driverOffers).values({
-        id: genId('off'),
-        deliveryId: delivery.id,
-        driverId: driver.id,
-        zoneId: delivery.operationalZoneId,
-        offeredAt: nowDate,
-        expiresAt,
-        respondedAt: null,
-        outcome: 'PENDING',
-        declineReason: null,
-      });
-      created += 1;
-    }
-
-    await insertAuditTx(tx, {
-      actorId: actor.id,
-      actorRole: actor.role,
-      action: 'OFFERS_DISPATCHED',
-      targetType: 'OFFER',
-      targetId: delivery.id,
-      reason: `Sent ${created} offer(s) to eligible drivers`,
-      correlationId: genId('corr'),
-      summary: `Created ${created} offer(s) for ${delivery.id}.`,
-      isOverride: false,
-      timestamp: nowIso,
-    });
-
-    return { delivery, offersCreated: created, failed: false };
+    const res = await pgDispatchWaveForDeliveryTx(tx, delivery, { id: actor.id, role: actor.role }, options);
+    return { delivery: res.delivery, offersCreated: res.offersCreated, failed: res.failed };
   });
 }
 

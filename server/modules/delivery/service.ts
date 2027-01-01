@@ -43,6 +43,15 @@ import {
   verifyCodeConstantTime,
 } from '../handover/verifier.ts';
 import { sha256Hex } from '../signing/hmac.ts';
+import {
+  computeOfferExpiryMs,
+  DEFAULT_AUTOMATED_OFFER_TIMEOUT_MS,
+  DEFAULT_SUPERVISED_OFFER_TIMEOUT_MS,
+  rankAndSelectEligibleDrivers,
+  startOfUtcDay,
+  type DispatchMode,
+  type PresenceStore,
+} from '../dispatch/policy.ts';
 import type { LocalDurableStore } from '../../store/db.ts';
 
 function genId(prefix: string): string {
@@ -132,27 +141,131 @@ function transitionDelivery(
   });
 }
 
-function getEligibleDriversForDelivery(db: DemoDatabase, delivery: Delivery, store: LocalDurableStore) {
-  return db.drivers.filter((driver) => {
-    if (driver.verificationState !== 'APPROVED') return false;
-    if (!driver.zoneIds.includes(delivery.operationalZoneId)) return false;
+export interface DispatchOfferOptions {
+  mode?: DispatchMode;
+  maxOffersPerWave?: number;
+  offerTimeoutMs?: number;
+  requireKnownPresence?: boolean;
+  excludeBusy?: boolean;
+  presenceStore?: Pick<PresenceStore, 'get'>;
+  nowMs?: number;
+}
 
-    const hasExpiredDoc = driver.documents.some((d) => Date.parse(d.expiresAt) < Date.now());
-    if (hasExpiredDoc) return false;
+function countPartnerDailyAssigned(db: DemoDatabase, nowMs: number): Map<string, number> {
+  const dayStartMs = startOfUtcDay(nowMs).getTime();
+  const counts = new Map<string, number>();
+  for (const d of db.deliveries) {
+    if (!d.assignedPartnerId) continue;
+    if (d.state === 'FAILED' || d.state === 'CANCELLED') continue;
+    if (Date.parse(d.createdAt) < dayStartMs) continue;
+    counts.set(d.assignedPartnerId, (counts.get(d.assignedPartnerId) ?? 0) + 1);
+  }
+  return counts;
+}
 
-    if (!driver.partnerId) return false;
-    const partner = db.partners.find((p) => p.id === driver.partnerId);
-    if (!partner || partner.verificationState !== 'APPROVED') return false;
-    if (!partner.zoneIds.includes(delivery.operationalZoneId)) return false;
+/**
+ * Shared in-transaction offer wave selector used by both manual ops dispatch
+ * and automated worker dispatch / reassignment (PR 5 / Section D).
+ */
+export function dispatchWaveForDeliveryInDb(
+  db: DemoDatabase,
+  delivery: Delivery,
+  actor: { id: string; role: string },
+  getPresence: (driverId: string) => ReturnType<LocalDurableStore['getPresence']>,
+  options?: DispatchOfferOptions
+): { delivery: Delivery; offersCreated: number; failed: boolean; escalated: boolean; offeredDriverIds: string[] } {
+  const nowMs = options?.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const mode = options?.mode ?? 'SUPERVISED';
+  const defaultTimeout = mode === 'AUTOMATED' ? DEFAULT_AUTOMATED_OFFER_TIMEOUT_MS : DEFAULT_SUPERVISED_OFFER_TIMEOUT_MS;
 
-    const presence = store.getPresence(driver.id);
-    if (presence) {
-      const heartbeatAgeMs = Date.now() - Date.parse(presence.lastHeartbeatAt);
-      if (heartbeatAgeMs > 10 * 60 * 1000) return false;
-      if (presence.availability === 'OFFLINE') return false;
+  const excludedDriverIds = new Set<string>(
+    db.offers.filter((o) => o.deliveryId === delivery.id).map((o) => o.driverId)
+  );
+
+  const selection = rankAndSelectEligibleDrivers(
+    {
+      delivery,
+      drivers: db.drivers,
+      partners: db.partners,
+      partnerDailyAssignedCount: countPartnerDailyAssigned(db, nowMs),
+      getPresence,
+    },
+    {
+      nowMs,
+      requireKnownPresence: options?.requireKnownPresence ?? true,
+      excludeBusy: options?.excludeBusy ?? true,
+      excludedDriverIds,
+      maxOffersPerWave: options?.maxOffersPerWave,
     }
-    return true;
+  );
+
+  if (selection.selected.length === 0) {
+    if (delivery.state === 'QUEUED') {
+      transitionDelivery(delivery, 'ASSIGNING', actor.id, actor.role, nowIso, 'Dispatch check started');
+    }
+    transitionDelivery(delivery, 'FAILED', actor.id, actor.role, nowIso, 'NO_ELIGIBLE_RIDER');
+    delivery.failureReason = 'NO_ELIGIBLE_RIDER';
+    enqueueOutbox(db, delivery, 'DELIVERY_FAILED_V1', { failureReason: 'NO_ELIGIBLE_RIDER' }, nowIso);
+    appendAudit(db, {
+      actorId: actor.id,
+      actorRole: actor.role,
+      action: 'ESCALATED_TO_OPS',
+      targetType: 'DELIVERY',
+      targetId: delivery.id,
+      reason: 'NO_ELIGIBLE_RIDER',
+      correlationId: genId('corr'),
+      summary: `Escalated ${delivery.id} to Operations: no eligible available partner rider remained.`,
+      isOverride: false,
+      timestamp: nowIso,
+    });
+    return { delivery, offersCreated: 0, failed: true, escalated: true, offeredDriverIds: [] };
+  }
+
+  if (delivery.state === 'QUEUED') {
+    transitionDelivery(
+      delivery,
+      'ASSIGNING',
+      actor.id,
+      actor.role,
+      nowIso,
+      mode === 'AUTOMATED' ? 'Auto-dispatching offer wave to ranked rider(s)' : 'Dispatching offers to eligible riders'
+    );
+  }
+
+  const expiresAtIso = new Date(
+    computeOfferExpiryMs(nowMs, delivery.acceptanceWindowExpiresAt, options?.offerTimeoutMs ?? defaultTimeout)
+  ).toISOString();
+
+  const offeredDriverIds: string[] = [];
+  for (const candidate of selection.selected) {
+    db.offers.unshift({
+      id: genId('off'),
+      deliveryId: delivery.id,
+      driverId: candidate.driver.id,
+      zoneId: delivery.operationalZoneId,
+      offeredAt: nowIso,
+      expiresAt: expiresAtIso,
+      respondedAt: null,
+      outcome: 'PENDING',
+    });
+    offeredDriverIds.push(candidate.driver.id);
+  }
+
+  appendAudit(db, {
+    actorId: actor.id,
+    actorRole: actor.role,
+    action: mode === 'AUTOMATED' ? 'OFFERS_AUTO_DISPATCHED' : 'OFFERS_DISPATCHED',
+    targetType: 'OFFER',
+    targetId: delivery.id,
+    reason: `Sent ${offeredDriverIds.length} ranked offer(s) (mode=${mode})`,
+    correlationId: genId('corr'),
+    summary: `Created ${offeredDriverIds.length} offer(s) for ${delivery.id} (${mode}).`,
+    isOverride: false,
+    timestamp: nowIso,
   });
+
+  return { delivery, offersCreated: offeredDriverIds.length, failed: false, escalated: false, offeredDriverIds };
 }
 
 // ============================================================
@@ -775,8 +888,12 @@ export function executeReadCommand(store: LocalDurableStore, deliveryIdOrDispatc
 // Dispatch, Offer, Rider & Ops Workflows
 // ============================================================
 
-export function dispatchOffersForDelivery(store: LocalDurableStore, deliveryId: string, actor: PlatformUser) {
-  const nowIso = new Date().toISOString();
+export function dispatchOffersForDelivery(
+  store: LocalDurableStore,
+  deliveryId: string,
+  actor: PlatformUser,
+  options?: DispatchOfferOptions
+) {
   return store.runTransaction((db) => {
     const delivery = db.deliveries.find((d) => d.id === deliveryId);
     if (!delivery) throw new DomainError(404, 'DELIVERY_NOT_FOUND', 'Delivery not found.');
@@ -790,55 +907,17 @@ export function dispatchOffersForDelivery(store: LocalDurableStore, deliveryId: 
       throw new DomainError(409, 'INVALID_STATE', `Cannot dispatch offers when delivery is ${delivery.state}.`);
     }
 
-    const eligible = getEligibleDriversForDelivery(db, delivery, store);
-    if (eligible.length === 0) {
-      if (delivery.state === 'QUEUED') {
-        transitionDelivery(delivery, 'ASSIGNING', actor.id, actor.role, nowIso, 'Dispatch check started');
-      }
-      transitionDelivery(delivery, 'FAILED', actor.id, actor.role, nowIso, 'NO_ELIGIBLE_RIDER');
-      delivery.failureReason = 'NO_ELIGIBLE_RIDER';
-      enqueueOutbox(db, delivery, 'DELIVERY_FAILED_V1', { failureReason: 'NO_ELIGIBLE_RIDER' }, nowIso);
-      return { delivery, offersCreated: 0, failed: true };
-    }
+    const presenceGetter = (driverId: string) =>
+      options?.presenceStore ? options.presenceStore.get(driverId) : store.getPresence(driverId);
 
-    if (delivery.state === 'QUEUED') {
-      transitionDelivery(delivery, 'ASSIGNING', actor.id, actor.role, nowIso, 'Dispatching offers to eligible riders');
-    }
-
-    const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
-    let created = 0;
-    for (const driver of eligible) {
-      const alreadyPending = db.offers.some(
-        (o) => o.deliveryId === delivery.id && o.driverId === driver.id && o.outcome === 'PENDING'
-      );
-      if (alreadyPending) continue;
-      db.offers.unshift({
-        id: genId('off'),
-        deliveryId: delivery.id,
-        driverId: driver.id,
-        zoneId: delivery.operationalZoneId,
-        offeredAt: nowIso,
-        expiresAt,
-        respondedAt: null,
-        outcome: 'PENDING',
-      });
-      created += 1;
-    }
-
-    appendAudit(db, {
-      actorId: actor.id,
-      actorRole: actor.role,
-      action: 'OFFERS_DISPATCHED',
-      targetType: 'OFFER',
-      targetId: delivery.id,
-      reason: `Sent ${created} offer(s) to eligible drivers`,
-      correlationId: genId('corr'),
-      summary: `Created ${created} offer(s) for ${delivery.id}.`,
-      isOverride: false,
-      timestamp: nowIso,
-    });
-
-    return { delivery, offersCreated: created, failed: false };
+    const res = dispatchWaveForDeliveryInDb(
+      db,
+      delivery,
+      { id: actor.id, role: actor.role },
+      presenceGetter,
+      options
+    );
+    return { delivery: res.delivery, offersCreated: res.offersCreated, failed: res.failed };
   });
 }
 
