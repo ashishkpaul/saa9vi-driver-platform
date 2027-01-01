@@ -140,9 +140,7 @@ function getEligibleDriversForDelivery(db: DemoDatabase, delivery: Delivery, sto
     const hasExpiredDoc = driver.documents.some((d) => Date.parse(d.expiresAt) < Date.now());
     if (hasExpiredDoc) return false;
 
-    if (delivery.providerLane === 'LOCAL_HUB' && driver.partnerId !== null) return false;
-    if (delivery.providerLane === 'LOCAL_FLEET_PARTNER') {
-      if (!driver.partnerId) return false;
+    if (driver.partnerId) {
       const partner = db.partners.find((p) => p.id === driver.partnerId);
       if (!partner || partner.verificationState !== 'APPROVED') return false;
       if (!partner.zoneIds.includes(delivery.operationalZoneId)) return false;
@@ -284,8 +282,6 @@ export function executeCreateCommand(
       };
     }
 
-    // Temporary internal default for NOT NULL deliveries.provider_lane until PR 4 migrates the column nullable (DEC-107).
-    const internalProviderLane = 'LOCAL_FLEET_PARTNER' as const;
     const effectiveMaxDeliveryAttempts =
       input.maxDeliveryAttempts !== undefined
         ? Math.min(input.maxDeliveryAttempts, zone.maxDeliveryAttempts)
@@ -299,7 +295,7 @@ export function executeCreateCommand(
       channelId: input.channelId,
       saa9viZoneId: input.saa9viZoneId,
       operationalZoneId: zone.id,
-      providerLane: internalProviderLane,
+      providerLane: null,
       state: 'QUEUED',
       distanceKm: input.distanceKm,
       pickup: input.pickup,

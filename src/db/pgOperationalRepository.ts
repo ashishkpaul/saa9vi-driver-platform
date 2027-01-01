@@ -74,7 +74,7 @@ function mapDeliveryRow(r: typeof import('./schema.ts').deliveries.$inferSelect)
     channelId: r.channelId,
     saa9viZoneId: r.saa9viZoneId,
     operationalZoneId: r.operationalZoneId,
-    providerLane: r.providerLane as Delivery['providerLane'],
+    providerLane: (r.providerLane as Delivery['providerLane']) ?? null,
     state: r.state as DeliveryState,
     distanceKm: Number(r.distanceKm),
     pickup: r.pickupJson,
@@ -620,15 +620,13 @@ export async function pgDispatchOffersForDelivery(
       .where(eq(drivers.verificationState, 'APPROVED'));
 
     const approvedPartnerIds = new Set<string>();
-    if (delivery.providerLane === 'LOCAL_FLEET_PARTNER') {
-      const partnerRows = await tx
-        .select({ id: fleetPartners.id, zoneIds: fleetPartners.zoneIds })
-        .from(fleetPartners)
-        .where(eq(fleetPartners.verificationState, 'APPROVED'));
-      for (const p of partnerRows) {
-        if ((p.zoneIds ?? []).includes(delivery.operationalZoneId)) {
-          approvedPartnerIds.add(p.id);
-        }
+    const partnerRows = await tx
+      .select({ id: fleetPartners.id, zoneIds: fleetPartners.zoneIds })
+      .from(fleetPartners)
+      .where(eq(fleetPartners.verificationState, 'APPROVED'));
+    for (const p of partnerRows) {
+      if ((p.zoneIds ?? []).includes(delivery.operationalZoneId)) {
+        approvedPartnerIds.add(p.id);
       }
     }
 
@@ -636,10 +634,7 @@ export async function pgDispatchOffersForDelivery(
       if (!(driver.zoneIds ?? []).includes(delivery.operationalZoneId)) return false;
       const docs = driver.documentsJson ?? [];
       if (docs.some((d) => Date.parse(d.expiresAt) < nowMs)) return false;
-      if (delivery.providerLane === 'LOCAL_HUB' && driver.partnerId !== null) return false;
-      if (delivery.providerLane === 'LOCAL_FLEET_PARTNER') {
-        if (!driver.partnerId || !approvedPartnerIds.has(driver.partnerId)) return false;
-      }
+      if (driver.partnerId && !approvedPartnerIds.has(driver.partnerId)) return false;
       const presence = getEphemeralPresence(driver.id);
       if (presence) {
         if (nowMs - Date.parse(presence.lastHeartbeatAt) > 10 * 60 * 1000) return false;

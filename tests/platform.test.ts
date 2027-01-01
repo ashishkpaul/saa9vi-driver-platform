@@ -1248,7 +1248,6 @@ test('HTTP Express API enforces feature flags, override reason length, evidence 
     const simRes = await apiCall('POST', '/demo/shipping/create', superTok, {
       pincode: '560038',
       distanceKm: 3,
-      lane: 'LOCAL_HUB',
     });
     assert.equal(simRes.status, 403);
     assert.equal(simRes.json.error?.code, 'FEATURE_DISABLED');
@@ -1320,4 +1319,101 @@ test('HTTP Express API enforces feature flags, override reason length, evidence 
     await new Promise<void>((resolve) => server.close(() => resolve()));
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('PR 4: dispatchOffersForDelivery ignores deprecated providerLane and still enforces approved partner zone checks', () => {
+  withTempStore((store) => {
+    const superAdmin = store.read().users.find((u) => u.id === 'usr_super')!;
+
+    // Add an unapproved partner driver and a wrong-zone approved-partner driver in zone_blr_ctr
+    store.runTransaction((db) => {
+      const now = new Date().toISOString();
+      db.partners.push({
+        id: 'prt_pending_test',
+        code: 'PEND-TEST',
+        displayName: 'Pending Partner (Test)',
+        legalName: 'Pending Partner Pvt Ltd',
+        verificationState: 'PENDING_REVIEW',
+        zoneIds: ['zone_blr_ctr'],
+        dailyCapacity: 10,
+        contactRef: 'pending@example.com',
+        complianceRef: 'CMP-PEND-01',
+        createdAt: now,
+        updatedAt: now,
+      });
+      db.drivers.push({
+        id: 'drv_unapproved_partner',
+        code: 'DRV-PEND-1',
+        name: 'Pending Partner Rider',
+        phoneMasked: '+91 •••••• 9901',
+        vehicleLabel: 'Scooter',
+        partnerId: 'prt_pending_test',
+        zoneIds: ['zone_blr_ctr'],
+        verificationState: 'APPROVED',
+        documents: [],
+        createdAt: now,
+        updatedAt: now,
+      });
+      db.drivers.push({
+        id: 'drv_wrong_zone_partner',
+        code: 'DRV-WZ-1',
+        name: 'Wrong Zone Partner Rider',
+        phoneMasked: '+91 •••••• 9902',
+        vehicleLabel: 'Scooter',
+        partnerId: 'prt_deccan', // Approved only in Pune, not zone_blr_ctr
+        zoneIds: ['zone_blr_ctr'],
+        verificationState: 'APPROVED',
+        documents: [],
+        createdAt: now,
+        updatedAt: now,
+      });
+    });
+
+    const payload = {
+      schemaVersion: 1 as const,
+      dispatchRequestId: 'FUL-PR4-LANE:1',
+      saa9viFulfillmentRef: 'FUL-PR4-LANE',
+      channelId: 'ch_test',
+      saa9viZoneId: 'sa9-dz-blr-central',
+      pincode: '560038',
+      distanceKm: 3.1,
+      pickup: {
+        label: 'Hub',
+        phone: '+919800001001',
+        addressLine: 'MG Road',
+        pincode: '560001',
+        location: { lat: 12.975, lng: 77.606, accuracyM: 15 },
+        coordSource: 'GEOCODED' as const,
+      },
+      drop: {
+        label: 'Recipient',
+        phone: '+919800002002',
+        addressLine: 'Indiranagar',
+        pincode: '560038',
+        location: { lat: 12.972, lng: 77.641, accuracyM: 12 },
+        coordSource: 'BUYER_PIN' as const,
+      },
+      acceptanceWindowMinutes: 15,
+    };
+
+    const created = executeCreateCommand(store, payload, 'VALID', JSON.stringify(payload));
+    const storedDel = store.read().deliveries.find((d) => d.id === created.deliveryId)!;
+    assert.equal(storedDel.providerLane, null);
+
+    dispatchOffersForDelivery(store, created.deliveryId, superAdmin);
+
+    const offeredDriverIds = new Set(
+      store
+        .read()
+        .offers.filter((o) => o.deliveryId === created.deliveryId)
+        .map((o) => o.driverId)
+    );
+
+    // Both legacy partnerId: null approved driver and approved partner driver receive offers
+    assert.ok(offeredDriverIds.has('drv_arjun'), 'expected legacy partnerId:null approved driver to receive offer');
+    assert.ok(offeredDriverIds.has('drv_meera'), 'expected approved partner driver to receive offer');
+    // Unapproved partner and wrong-zone partner drivers are still excluded
+    assert.ok(!offeredDriverIds.has('drv_unapproved_partner'), 'unapproved partner driver must be excluded');
+    assert.ok(!offeredDriverIds.has('drv_wrong_zone_partner'), 'wrong-zone partner driver must be excluded');
+  });
 });

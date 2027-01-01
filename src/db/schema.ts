@@ -144,7 +144,8 @@ export const deliveries = pgTable(
     operationalZoneId: text('operational_zone_id')
       .notNull()
       .references(() => operationalZones.id),
-    providerLane: text('provider_lane').notNull(),
+    /** @deprecated Legacy pre-DEC-107 column; nullable via 0002_nullable_provider_lane.sql. */
+    providerLane: text('provider_lane'),
     state: text('state').notNull(),
     distanceKm: numeric('distance_km', { precision: 5, scale: 2 }).notNull(),
     pickupJson: jsonb('pickup_json').$type<DeliveryContactRef>().notNull(),

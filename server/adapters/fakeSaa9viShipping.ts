@@ -159,7 +159,7 @@ export function simulatePostShippedVerifierFromFakeShipping(store: LocalDurableS
   };
 }
 
-export function simulateCreateDispatchFromFakeShipping(store: LocalDurableStore, params?: { pincode?: string; distanceKm?: number; lane?: 'LOCAL_HUB' | 'LOCAL_FLEET_PARTNER' }) {
+export function simulateCreateDispatchFromFakeShipping(store: LocalDurableStore, params?: { pincode?: string; distanceKm?: number }) {
   const randomFul = `FUL-${Math.floor(8500 + Math.random() * 1400)}`;
   const pincode = params?.pincode ?? '560038';
   const distanceKm = params?.distanceKm ?? 3.6;

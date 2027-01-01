@@ -29,6 +29,7 @@ export type CanonicalEventName =
   | 'DELIVERY_CANCELLED_V1'
   | 'DELIVERY_CANCEL_REFUSED_V1';
 
+/** @deprecated Legacy pre-DEC-107 lane label retained only for historical rows and snapshots. */
 export type ProviderLane = 'LOCAL_HUB' | 'LOCAL_FLEET_PARTNER';
 
 export type PartnerVerificationState = 'PENDING_REVIEW' | 'APPROVED' | 'SUSPENDED' | 'REJECTED';
@@ -207,7 +208,8 @@ export interface Delivery {
   channelId: string;
   saa9viZoneId: string;
   operationalZoneId: string;
-  providerLane: ProviderLane;
+  /** @deprecated Legacy pre-DEC-107 field; no longer part of dispatch routing or cross-repo contract. */
+  providerLane?: ProviderLane | null;
   state: DeliveryState;
   distanceKm: number;
   pickup: DeliveryContactRef;

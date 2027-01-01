@@ -266,7 +266,7 @@ export const api = {
   // Worker & Demo Simulators
   runWorkerCycle: () => request<Record<string, unknown>>('/ops/run-worker-cycle', { method: 'POST' }),
   resetDemo: () => request<{ ok: boolean }>('/demo/reset', { method: 'POST' }),
-  simCreateDelivery: (body: { pincode: string; distanceKm: number; lane: 'LOCAL_HUB' | 'LOCAL_FLEET_PARTNER' }) =>
+  simCreateDelivery: (body: { pincode: string; distanceKm: number }) =>
     request<{ deliveryId: string; dispatchRequestId: string; state: string }>('/demo/shipping/create', {
       method: 'POST',
       body: JSON.stringify(body),

@@ -482,7 +482,7 @@ export function createSeedDatabase(): DemoDatabase {
         channelId: 'ch_seller_vidya_books',
         saa9viZoneId: 'sa9-dz-blr-central',
         operationalZoneId: 'zone_blr_ctr',
-        providerLane: 'LOCAL_HUB',
+        providerLane: null,
         state: 'OUT_FOR_DELIVERY',
         distanceKm: 3.4,
         pickup: {
@@ -533,7 +533,7 @@ export function createSeedDatabase(): DemoDatabase {
         channelId: 'ch_seller_kalam_supplies',
         saa9viZoneId: 'sa9-dz-blr-central',
         operationalZoneId: 'zone_blr_ctr',
-        providerLane: 'LOCAL_FLEET_PARTNER',
+        providerLane: null,
         state: 'ASSIGNING',
         distanceKm: 4.8,
         pickup: {
@@ -580,7 +580,7 @@ export function createSeedDatabase(): DemoDatabase {
         channelId: 'ch_seller_nalanda_kits',
         saa9viZoneId: 'sa9-dz-blr-central',
         operationalZoneId: 'zone_blr_ctr',
-        providerLane: 'LOCAL_FLEET_PARTNER',
+        providerLane: null,
         state: 'CANCEL_REQUESTED',
         distanceKm: 2.9,
         pickup: {
@@ -630,7 +630,7 @@ export function createSeedDatabase(): DemoDatabase {
         channelId: 'ch_seller_vidya_books',
         saa9viZoneId: 'sa9-dz-blr-east',
         operationalZoneId: 'zone_blr_est',
-        providerLane: 'LOCAL_FLEET_PARTNER',
+        providerLane: null,
         state: 'ATTEMPT_FAILED',
         distanceKm: 5.2,
         pickup: {
@@ -681,7 +681,7 @@ export function createSeedDatabase(): DemoDatabase {
         channelId: 'ch_seller_pune_press',
         saa9viZoneId: 'sa9-dz-pnq-west',
         operationalZoneId: 'zone_pnq_wst',
-        providerLane: 'LOCAL_FLEET_PARTNER',
+        providerLane: null,
         state: 'DELIVERED',
         distanceKm: 3.1,
         pickup: {
@@ -732,7 +732,7 @@ export function createSeedDatabase(): DemoDatabase {
         channelId: 'ch_seller_nalanda_kits',
         saa9viZoneId: 'sa9-dz-blr-central',
         operationalZoneId: 'zone_blr_ctr',
-        providerLane: 'LOCAL_HUB',
+        providerLane: null,
         state: 'RETURNED',
         distanceKm: 4.1,
         pickup: {
@@ -785,7 +785,7 @@ export function createSeedDatabase(): DemoDatabase {
         channelId: 'ch_seller_kalam_supplies',
         saa9viZoneId: 'sa9-dz-blr-east',
         operationalZoneId: 'zone_blr_est',
-        providerLane: 'LOCAL_FLEET_PARTNER',
+        providerLane: null,
         state: 'FAILED',
         distanceKm: 6.4,
         pickup: {

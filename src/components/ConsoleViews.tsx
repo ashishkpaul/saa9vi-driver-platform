@@ -104,7 +104,7 @@ export function OverviewPage({ data, onSelectDelivery }: SharedProps) {
                     <div className="min-w-0">
                       <p className="font-mono text-xs font-medium text-slate-900">{del.dispatchRequestId}</p>
                       <p className="mt-0.5 text-xs text-slate-500 truncate">
-                        {del.providerLane} · {del.drop.pincode} · {del.distanceKm} km
+                        {del.saa9viZoneId} · {del.drop.pincode} · {del.distanceKm} km
                       </p>
                     </div>
                     <span className={`text-xs whitespace-nowrap shrink-0 ${stateTextClass(del.state)}`}>
@@ -197,7 +197,7 @@ export function DeliveriesPage({ data, onSelectDelivery }: SharedProps) {
             <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
               <th className="px-4 py-3 font-medium">Dispatch / ID</th>
               <th className="px-4 py-3 font-medium">Zone</th>
-              <th className="px-4 py-3 font-medium">Lane</th>
+              <th className="px-4 py-3 font-medium">Zone Ref</th>
               <th className="px-4 py-3 font-medium">State</th>
               <th className="px-4 py-3 font-medium">Rider</th>
               <th className="px-4 py-3 text-right font-medium">Attempts</th>
@@ -227,7 +227,7 @@ export function DeliveriesPage({ data, onSelectDelivery }: SharedProps) {
                       <p className="font-mono text-[11px] text-slate-400">{del.id}</p>
                     </td>
                     <td className="px-4 py-3 text-slate-700">{z?.name ?? del.operationalZoneId}</td>
-                    <td className="px-4 py-3 text-slate-600">{del.providerLane}</td>
+                    <td className="px-4 py-3 font-mono text-slate-600">{del.saa9viZoneId}</td>
                     <td className={`px-4 py-3 ${stateTextClass(del.state as DeliveryState)}`}>
                       {STATE_LABELS[del.state]}
                     </td>
@@ -823,7 +823,6 @@ export function ExceptionsPage({ data, onRefresh, onError }: SharedProps) {
 export function IntegrationPage({ data, meta, onRefresh, onError }: SharedProps) {
   const [pincode, setPincode] = useState('560038');
   const [distanceKm, setDistanceKm] = useState('3.8');
-  const [lane, setLane] = useState<'LOCAL_HUB' | 'LOCAL_FLEET_PARTNER'>('LOCAL_HUB');
   const [busy, setBusy] = useState(false);
 
   return (
@@ -865,17 +864,6 @@ export function IntegrationPage({ data, meta, onRefresh, onError }: SharedProps)
                 className="w-28 rounded-md border border-slate-300 px-3 py-2 text-xs font-mono"
               />
             </div>
-            <div>
-              <label className="mb-1 block text-xs font-medium text-slate-700">Provider lane</label>
-              <select
-                value={lane}
-                onChange={(e) => setLane(e.target.value as 'LOCAL_HUB' | 'LOCAL_FLEET_PARTNER')}
-                className="rounded-md border border-slate-300 px-3 py-2 text-xs"
-              >
-                <option value="LOCAL_HUB">LOCAL_HUB</option>
-                <option value="LOCAL_FLEET_PARTNER">LOCAL_FLEET_PARTNER</option>
-              </select>
-            </div>
             <button
               type="button"
               disabled={busy}
@@ -885,7 +873,6 @@ export function IntegrationPage({ data, meta, onRefresh, onError }: SharedProps)
                   const res = await api.simCreateDelivery({
                     pincode: pincode.trim(),
                     distanceKm: Number(distanceKm),
-                    lane,
                   });
                   await onRefresh(`Accepted simulated create command: ${res.dispatchRequestId} (${res.deliveryId}).`);
                 } catch (err) {

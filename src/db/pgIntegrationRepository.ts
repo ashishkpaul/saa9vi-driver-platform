@@ -46,7 +46,7 @@ function mapDeliveryRow(r: typeof deliveriesTable.$inferSelect): Delivery {
     channelId: r.channelId,
     saa9viZoneId: r.saa9viZoneId,
     operationalZoneId: r.operationalZoneId,
-    providerLane: r.providerLane as Delivery['providerLane'],
+    providerLane: (r.providerLane as Delivery['providerLane']) ?? null,
     state: r.state as DeliveryState,
     distanceKm: Number(r.distanceKm),
     pickup: r.pickupJson,
@@ -433,7 +433,7 @@ export async function pgExecuteCreateCommand(
       };
     }
 
-    // Temporary internal default for NOT NULL deliveries.provider_lane until PR 4 migrates the column nullable (DEC-107).
+    // Legacy column fallback kept non-null until an authorized admin applies 0002_nullable_provider_lane.sql to live Cloud SQL (DEC-107).
     const internalProviderLane = 'LOCAL_FLEET_PARTNER';
     const effectiveMaxDeliveryAttempts =
       input.maxDeliveryAttempts !== undefined

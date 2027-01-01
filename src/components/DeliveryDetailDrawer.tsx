@@ -80,7 +80,7 @@ export function DeliveryDetailDrawer({
               {STATE_LABELS[delivery.state]}
             </h2>
             <p className="mt-0.5 text-xs text-slate-500">
-              {zone ? `${zone.name} (${zone.code})` : delivery.operationalZoneId} · {delivery.providerLane} ·{' '}
+              {zone ? `${zone.name} (${zone.code})` : delivery.operationalZoneId} ·{' '}
               <span className="font-mono tabular-nums">{delivery.distanceKm} km</span> · Cursor{' '}
               <span className="font-mono tabular-nums">#{delivery.lifecycleCursor}</span>
             </p>

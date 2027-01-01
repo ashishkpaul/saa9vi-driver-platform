@@ -465,7 +465,7 @@ const SnapshotDeliverySchema = z.object({
   channelId: z.string().min(1),
   saa9viZoneId: z.string().min(1),
   operationalZoneId: z.string().min(1),
-  providerLane: z.enum(['LOCAL_HUB', 'LOCAL_FLEET_PARTNER']),
+  providerLane: z.enum(['LOCAL_HUB', 'LOCAL_FLEET_PARTNER']).nullable().optional(),
   state: DeliveryStateEnum,
   distanceKm: z.number().positive().max(7, 'Local operational delivery distance cannot exceed 7 km'),
   pickup: ContactRefSchema,

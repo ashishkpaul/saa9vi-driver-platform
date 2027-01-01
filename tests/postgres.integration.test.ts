@@ -63,11 +63,13 @@ const SKIP_PG = !isPostgresConfigured();
 describe('Versioned migration journal & Firebase non-secret config checks', () => {
   it('Migration journal contains baseline and tracking index SQL with SHA-256 hashes', () => {
     const entries = readMigrationJournal();
-    assert.ok(entries.length >= 2);
+    assert.ok(entries.length >= 3);
     assert.equal(entries[0].tag, '0000_initial_postgres_cutover');
     assert.match(entries[0].hash, /^[0-9a-f]{64}$/);
     assert.equal(entries[1].tag, '0001_tracking_samples_idx');
     assert.match(entries[1].hash, /^[0-9a-f]{64}$/);
+    assert.equal(entries[2].tag, '0002_nullable_provider_lane');
+    assert.match(entries[2].hash, /^[0-9a-f]{64}$/);
 
     // Schema parser captures all 24 tables and 8 non-PK indexes from migrations
     const expected = parseExpectedSchemaFromMigrations();

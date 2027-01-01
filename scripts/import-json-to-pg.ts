@@ -373,7 +373,8 @@ export async function runJsonImportToPostgres(options: {
         channelId: del.channelId,
         saa9viZoneId: del.saa9viZoneId,
         operationalZoneId: del.operationalZoneId,
-        providerLane: del.providerLane,
+        // Coalesce for pre-0002 DB compatibility until an admin applies 0002_nullable_provider_lane.sql.
+        providerLane: del.providerLane ?? 'LOCAL_FLEET_PARTNER',
         state: del.state,
         distanceKm: String(del.distanceKm),
         pickupJson: del.pickup,
