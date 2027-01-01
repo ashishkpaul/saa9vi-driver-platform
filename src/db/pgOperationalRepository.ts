@@ -634,7 +634,7 @@ export async function pgDispatchOffersForDelivery(
       if (!(driver.zoneIds ?? []).includes(delivery.operationalZoneId)) return false;
       const docs = driver.documentsJson ?? [];
       if (docs.some((d) => Date.parse(d.expiresAt) < nowMs)) return false;
-      if (driver.partnerId && !approvedPartnerIds.has(driver.partnerId)) return false;
+      if (!driver.partnerId || !approvedPartnerIds.has(driver.partnerId)) return false;
       const presence = getEphemeralPresence(driver.id);
       if (presence) {
         if (nowMs - Date.parse(presence.lastHeartbeatAt) > 10 * 60 * 1000) return false;

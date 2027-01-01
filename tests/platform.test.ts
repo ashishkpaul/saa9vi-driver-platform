@@ -1409,10 +1409,9 @@ test('PR 4: dispatchOffersForDelivery ignores deprecated providerLane and still 
         .map((o) => o.driverId)
     );
 
-    // Both legacy partnerId: null approved driver and approved partner driver receive offers
-    assert.ok(offeredDriverIds.has('drv_arjun'), 'expected legacy partnerId:null approved driver to receive offer');
+    // Approved partner driver receives offer; partner-less, unapproved-partner, and wrong-zone-partner drivers are excluded (DEC-107)
     assert.ok(offeredDriverIds.has('drv_meera'), 'expected approved partner driver to receive offer');
-    // Unapproved partner and wrong-zone partner drivers are still excluded
+    assert.ok(!offeredDriverIds.has('drv_arjun'), 'partner-less driver must be excluded per DEC-107');
     assert.ok(!offeredDriverIds.has('drv_unapproved_partner'), 'unapproved partner driver must be excluded');
     assert.ok(!offeredDriverIds.has('drv_wrong_zone_partner'), 'wrong-zone partner driver must be excluded');
   });

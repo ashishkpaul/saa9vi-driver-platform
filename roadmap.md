@@ -39,7 +39,7 @@
 1. **[x] PR 1 — Docs (done, commit `4bdaecb` on `main`; branch protection still pending):** `docs/api/CONTRACT-v1-CANDIDATE.md` (draft, **not frozen**), `docs/api/CONTRACT-PENDING.md` cross-link, `docs/adr/ADR-001-boundary.md` wording aligned to `DEC-107` / `DEC-113` / `ADR-017 §8 item 8` (remains **`Proposed`** for owner ratification), and `roadmap.md`. Follow-up PR 1 review refinements (key custody & plaintext wording, exact-body retry & one-shot cancel, excluded legacy fields, `saa9viZoneId` = `saa9viDispatchZoneRef`, route path verification note) folded in alongside PR 2.
 2. **[x] PR 2 — Schema, state-machine text, and `setHandoverVerifier` replay (implemented locally; awaiting PR/branch review):** `shared/stateMachine.ts` (`DELIVERY_ASSIGNED_V1` evidence-only, `DELIVERY_CANCEL_REFUSED_V1` canonical baseline); `shared/schemas.ts` (remove `providerLane` from `CreateDeliveryCommandSchema`, `.strict()` on `CreateDeliveryCommandSchema` + `CancelDeliveryCommandSchema` + `SetHandoverVerifierCommandSchema` + `ContactRefSchema` + `GeoPointSchema`, optional `maxDeliveryAttempts`, optional nullable `quoteRef`, E.164 regex only on `ContactRefSchema.phone`); `min(request, zone)` enforcement; post-30-day permanent-unique `409 IDEMPOTENCY_CONFLICT` guard on `create`; `setHandoverVerifier` `200` replay / `409 IDEMPOTENCY_CONFLICT` / `409 STALE_VERIFIER_GENERATION`; temporary internal `'LOCAL_FLEET_PARTNER'` default for `NOT NULL` DB column until PR 4; `docs/api/fixtures/`; updated tests (keeping `503 LIVE_INTEGRATION_DISABLED` enforced).
 3. **[ ] PR 3 — Handover verifier (gated on Security key-custody/rotation/byte-layout sign-off + Partner #1 OTP answer):** Server-side **pepper/shared secret** held outside the database (HMAC + optional `scrypt`), byte encoding, rotation, lockout/expiry tests, and replacing the `DEMO_ONLY_PENDING_APPROVED_KDF` literal in `shared/schemas.ts` + `docs/api/fixtures/set-handover-verifier.request.json` before freeze.
-4. **[x] PR 4 — `providerLane` data migration (implemented locally; awaiting PR/branch review + admin apply of `0002` after `DP-11a`):** Forward Drizzle migration `drizzle/0002_nullable_provider_lane.sql` + journal entry making `deliveries.provider_lane` nullable/deprecated; nullable/optional `Delivery.providerLane` and `SnapshotDeliverySchema.providerLane`; `LOCAL_HUB` partner-null filtering removed across repo/service/seed/adapter/UI files. Pre-`0002` Postgres write fallback (`'LOCAL_FLEET_PARTNER'`) stays in `pgIntegrationRepository.ts`, `pgRepository.ts`, and `import-json-to-pg.ts` until an authorized DB admin applies `0002` after `DP-11a`.
+4. **[x] PR 4 — `providerLane` data migration (`c7be830` + partner-required follow-up; admin apply of `0002` pending on shared DBs under `DP-11a`):** Forward Drizzle migration `drizzle/0002_nullable_provider_lane.sql` + journal entry making `deliveries.provider_lane` nullable/deprecated; nullable/optional `Delivery.providerLane` and `SnapshotDeliverySchema.providerLane`; `LOCAL_HUB` special case removed and offer eligibility now requires every driver to belong to an `APPROVED` fleet partner covering the delivery zone per `DEC-107` (partner-less drivers excluded). Pre-`0002` Postgres write fallback (`'LOCAL_FLEET_PARTNER'`) stays in `pgIntegrationRepository.ts`, `pgRepository.ts`, and `import-json-to-pg.ts` until an authorized DB admin applies `0002` after `DP-11a`.
 5. **[ ] PR 5 — Section D automated dispatch:** Auto-start offers on create, shared Redis presence (`unknown` unavailable, exclude `BUSY`), partner ranking/`dailyCapacity`, reassignment on expiry, escalation to Operations.
 
 ---
@@ -56,7 +56,7 @@
   - Confirm formal alignment with `edu-commerce`'s accepted `ADR-017 §8 item 8` cancellation direction on this side.
 
 - [ ] **DP-03 — Freeze the API contract (`docs/api/CONTRACT-v1.md`)** *(promote from `CONTRACT-v1-CANDIDATE.md` only after freeze gates close)*
-  - **Accepted cross-repo decisions (`DEC-107`–`DEC-113`, `edu-commerce` PR #124 merged + PR #125 merged; `DEC-114` in draft PR #126):**
+  - **Accepted cross-repo decisions (`DEC-107`–`DEC-114`, `edu-commerce` PR #124, PR #125, and PR #126 merged):**
     - **`DEC-107`:** Saa9vi picks the lane; Driver Platform picks partner and driver; Saa9vi-owned drivers are a Saa9vi-owned fleet partner; `providerLane` leaves the cross-repo contract.
     - **`DEC-108`:** Live checkout quote out of v1; optional nullable `quoteRef` reserved and unused.
     - **`DEC-109`:** Driver Platform wire names adopted (`schemaVersion`, `saa9viFulfillmentRef`, flat `addressLine`, `location {lat, lng}`).
@@ -64,10 +64,10 @@
     - **`DEC-111` (strictness & semantics):** v1 rejects unknown fields (top-level & nested) with `quoteRef` explicitly declared; `create` response means durably accepted (`202` new, `200` replay); `DELIVERY_ASSIGNED_V1` is evidence only; `DELIVERY_CANCEL_REFUSED_V1` fires once per refused cancel; reused idempotency key with a different payload returns `409 IDEMPOTENCY_CONFLICT` on `create`, `cancel`, and `setHandoverVerifier` (with `200` replay on identical `(deliveryId, verifierGeneration)`).
     - **`DEC-112` (allowlist):** Saa9vi's commercial zone config is authoritative; Driver Platform operational zone is defense in depth; Operations checklist recorded in `docs/api/CONTRACT-v1-CANDIDATE.md` §8.
     - **`DEC-113` (accepted via merged PR #125):** Direct single-leg local delivery is the only v1 workflow; two-leg hub and courier shipping are separate gated designs; automated dispatch is a milestone before scaling past one supervised partner.
-    - **`DEC-114` (recorded in open draft PR #126):** Saa9vi converts bare 10-digit Indian mobiles (`^[6-9]\d{9}$`) to `+91...` before sending and passes valid E.164 unchanged; leading-`0` and bare `91`-prefix forms stay undecided and refused with `PAYLOAD_INVALID`. Driver Platform validates E.164 only.
+    - **`DEC-114` (accepted via merged PR #126):** Saa9vi converts bare 10-digit Indian mobiles (`^[6-9]\d{9}$`) to `+91...` before sending and passes valid E.164 unchanged; leading-`0` and bare `91`-prefix forms stay undecided and refused with `PAYLOAD_INVALID`. Driver Platform validates E.164 only.
   - **Still open before freezing `CONTRACT-v1.md`:**
     - Pilot Partner #1 call (Rider PWA vs. API, OTP ownership, live GPS/webhooks, rate card/SLA/distance/cancel cutoff).
-    - Merge of `edu-commerce` PR #126 (`DEC-114`) and eventual decision on leading-`0` / bare `91`-prefix phone forms.
+    - Owner decision on leading-`0` and bare `91`-prefix phone forms (left undecided and refused by `DEC-114`).
     - Security confirmation on HMAC-SHA256 canonical signing string (query string + SHA-256 body digest + `timingSafeEqual` + separate outbound/inbound keys) and peppered handover-verifier construction + replacing `DEMO_ONLY_PENDING_APPROVED_KDF` fixture/schema literal.
     - Operations staffing sign-off for `SUPERVISED_SINGLE_PARTNER` mode vs. waiting for PR 5 automated dispatch.
 
@@ -84,7 +84,7 @@
 
 - [ ] **DP-11a — Close Cloud SQL migration baseline** *(ready for authorized admin action)*
   - Retain passing read-only `npx tsx scripts/migrate.ts --verify-baseline` schema-parity evidence.
-  - Have an authorized database admin with `SQL_ADMIN_USER`/`SQL_ADMIN_PASSWORD` baseline `0000_initial_postgres_cutover.sql` and `0001_tracking_samples_idx.sql` in `drizzle.__drizzle_migrations`.
+  - Have an authorized database admin with `SQL_ADMIN_USER`/`SQL_ADMIN_PASSWORD` baseline `0000_initial_postgres_cutover.sql` and `0001_tracking_samples_idx.sql` in `drizzle.__drizzle_migrations`, then apply `0002_nullable_provider_lane.sql` to shared/live Cloud SQL.
   - Confirm fresh databases still follow the normal forward-migration path (`npm run db:migrate`).
 
 - [ ] **DP-11b — Close Firebase ownership & IAM verification** *(owner action)*
@@ -171,4 +171,4 @@
 - `docs/api/CONTRACT-v1-CANDIDATE.md` — Stage 0 candidate draft (NOT frozen)
 - `docs/api/CONTRACT-PENDING.md` — active pending integration contract status
 - `docs/production-readiness-gates.md` — cutover gate status and verified Cloud SQL schema state
-- `edu-commerce` PR #124 (merged, `DEC-107`–`DEC-112`), PR #125 (merged, `DEC-113`), and draft PR #126 (open, `DEC-114` phone rule + C2b builder notes) — cross-repo alignment decisions
+- `edu-commerce` PR #124 (merged, `DEC-107`–`DEC-112`), PR #125 (merged, `DEC-113`), and PR #126 (merged, `DEC-114` phone rule + C2b builder notes) — cross-repo alignment decisions

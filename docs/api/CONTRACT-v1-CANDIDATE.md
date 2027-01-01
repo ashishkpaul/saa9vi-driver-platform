@@ -52,7 +52,7 @@ All four operations remain gated behind `503 LIVE_INTEGRATION_DISABLED` until co
 
 - **Strict validation (`DEC-111`):** Reject unknown fields at the top level **and** inside nested `pickup`, `drop`, and `location` objects (`z.strict()`). New fields are introduced only by bumping `schemaVersion`.
 - **Deliberately excluded legacy fields (C2b must drop):** `orderId`, `itemCount`, and `requestedAt` (present in Saa9vi's earlier provisional builder) are **not** part of v1 and are rejected by `.strict()` validation.
-- **`providerLane`:** **Removed** from the cross-repository wire contract (`DEC-107`) and rejected by `.strict()`. *(PR 4 removed `LOCAL_HUB` partner-null filtering and added nullable migration `0002_nullable_provider_lane.sql`; Postgres writes still coalesce legacy `'LOCAL_FLEET_PARTNER'` until an authorized admin applies `0002` after `DP-11a`.)*
+- **`providerLane`:** **Removed** from the cross-repository wire contract (`DEC-107`) and rejected by `.strict()`. *(PR 4 removed `LOCAL_HUB` partner-null branching, requires every offered driver to belong to an `APPROVED` fleet partner covering the zone per `DEC-107`, and added nullable migration `0002_nullable_provider_lane.sql` to apply on shared DBs under `DP-11a`. Postgres writes still coalesce legacy `'LOCAL_FLEET_PARTNER'` until an authorized admin applies `0002`.)*
 - **`saa9viZoneId`:** Holds the **same value** (the Saa9vi zone code) as `saa9viDispatchZoneRef` on Driver Platform's `OperationalZone` (§8).
 - **`quoteRef`:** Optional nullable `string | null`, reserved and unused in v1 (`DEC-108`).
 - **`maxDeliveryAttempts`:** Optional integer **`1`–`5`** on request (`DEC-110`; matches `CreateDeliveryCommandSchema` cap of `5`). Effective limit is `min(request.maxDeliveryAttempts, zone.maxDeliveryAttempts)`; when omitted, `zone.maxDeliveryAttempts` applies.
@@ -60,7 +60,7 @@ All four operations remain gated behind `503 LIVE_INTEGRATION_DISABLED` until co
 - **`dispatchRequestId`:** `min(3).max(120)` (`edu-commerce` stores `varchar(64)`, generating `dr_<uuid>` at 39 chars).
 - **`addressLine` (`DEC-110`):** Flat `string`, `min(3).max(240)`. Saa9vi joins non-empty address lines with `", "` and refuses payloads over 240 characters (`PAYLOAD_INVALID`) — **never truncated**.
 - **`label`:** `min(1).max(120)`.
-- **`phone` (`DEC-110`, `DEC-114` in `edu-commerce` draft PR #126):** Must be **E.164** (`^\+[1-9]\d{6,14}$`). **The Driver Platform validates E.164 only and never guesses a country code.** Per `DEC-114` (pending merge of PR #126), Saa9vi converts a bare ten-digit Indian mobile (`^[6-9]\d{9}$`) to `+91...` before sending and passes valid E.164 unchanged; leading-`0` and bare `91`-prefix forms remain **undecided and refused** with `PAYLOAD_INVALID`.
+- **`phone` (`DEC-110`, `DEC-114` accepted via merged `edu-commerce` PR #126):** Must be **E.164** (`^\+[1-9]\d{6,14}$`). **The Driver Platform validates E.164 only and never guesses a country code.** Per `DEC-114`, Saa9vi converts a bare ten-digit Indian mobile (`^[6-9]\d{9}$`) to `+91...` before sending and passes valid E.164 unchanged; leading-`0` and bare `91`-prefix forms remain **undecided and refused** with `PAYLOAD_INVALID`.
 - **`location` & `accuracyM` (`DEC-110`):** `{ lat, lng, accuracyM? }` or `null`, with `coordSource` in `BUYER_PIN | GEOCODED | MISSING`. `accuracyM` stays optional until the coordinate source (`coordAccuracyM`) is approved under Legal gates.
 
 ---
@@ -133,7 +133,7 @@ All four operations remain gated behind `503 LIVE_INTEGRATION_DISABLED` until co
 ## 9. Still Open (Blocking Final Freeze)
 
 1. Pilot Partner #1 call answers (Rider PWA vs. API, OTP ownership, live GPS/webhooks, rate card/SLA/distance/cancel cutoff).
-2. Merge of `edu-commerce` draft PR #126 recording `DEC-114` (bare 10-digit Indian mobiles → `+91`; leading-`0` and bare `91`-prefix forms remain undecided and refused until decided).
+2. Phone forms left undecided by `DEC-114` (leading-`0` and bare `91`-prefix numbers stay refused with `PAYLOAD_INVALID` until the owner decides).
 3. Security confirmation on HMAC-SHA256 query-string/body-digest canonical string and separate outbound/inbound keys (§4).
 4. Security confirmation on handover-verifier **key custody/sharing/rotation**, peppered HMAC/KDF construction, and exact byte layout binding salt, `deliveryId`, and `verifierGeneration` (§5 — **blocks PR 3**).
 5. Owner ratification of `docs/adr/ADR-001-boundary.md` (`DP-01`).

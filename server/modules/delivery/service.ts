@@ -140,11 +140,10 @@ function getEligibleDriversForDelivery(db: DemoDatabase, delivery: Delivery, sto
     const hasExpiredDoc = driver.documents.some((d) => Date.parse(d.expiresAt) < Date.now());
     if (hasExpiredDoc) return false;
 
-    if (driver.partnerId) {
-      const partner = db.partners.find((p) => p.id === driver.partnerId);
-      if (!partner || partner.verificationState !== 'APPROVED') return false;
-      if (!partner.zoneIds.includes(delivery.operationalZoneId)) return false;
-    }
+    if (!driver.partnerId) return false;
+    const partner = db.partners.find((p) => p.id === driver.partnerId);
+    if (!partner || partner.verificationState !== 'APPROVED') return false;
+    if (!partner.zoneIds.includes(delivery.operationalZoneId)) return false;
 
     const presence = store.getPresence(driver.id);
     if (presence) {
