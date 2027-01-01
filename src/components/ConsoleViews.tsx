@@ -143,13 +143,14 @@ export function DeliveriesPage({ data, onSelectDelivery }: SharedProps) {
     return true;
   });
 
-  const filters: Array<{ id: string; label: string }> = [
-    { id: 'ALL', label: 'All' },
-    { id: 'ACTIVE', label: 'Active' },
-    { id: 'ASSIGNING', label: 'Assigning' },
-    { id: 'CANCEL_REQUESTED', label: 'Cancel requested' },
-    { id: 'ATTEMPT_FAILED', label: 'Attempt failed' },
-    { id: 'RETURNED', label: 'Returned' },
+  const isActive = (state: string) => !['DELIVERED', 'CANCELLED', 'FAILED', 'RETURNED'].includes(state);
+  const filters: Array<{ id: string; label: string; count: number }> = [
+    { id: 'ALL', label: 'All', count: data.deliveries.length },
+    { id: 'ACTIVE', label: 'Active', count: data.deliveries.filter((d) => isActive(d.state)).length },
+    { id: 'ASSIGNING', label: 'Assigning', count: data.deliveries.filter((d) => d.state === 'ASSIGNING').length },
+    { id: 'CANCEL_REQUESTED', label: 'Cancel requested', count: data.deliveries.filter((d) => d.state === 'CANCEL_REQUESTED').length },
+    { id: 'ATTEMPT_FAILED', label: 'Attempt failed', count: data.deliveries.filter((d) => d.state === 'ATTEMPT_FAILED').length },
+    { id: 'RETURNED', label: 'Returned', count: data.deliveries.filter((d) => d.state === 'RETURNED').length },
   ];
 
   return (
@@ -168,13 +169,13 @@ export function DeliveriesPage({ data, onSelectDelivery }: SharedProps) {
               key={f.id}
               type="button"
               onClick={() => setStateFilter(f.id)}
-              className={`rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+              className={`rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors tabular-nums ${
                 stateFilter === f.id
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              {f.label}
+              {f.label} <span className="ml-1 text-[11px] text-slate-400">{f.count}</span>
             </button>
           ))}
         </div>
@@ -228,17 +229,24 @@ export function DeliveriesPage({ data, onSelectDelivery }: SharedProps) {
                     </td>
                     <td className="px-4 py-3 text-slate-700">{z?.name ?? del.operationalZoneId}</td>
                     <td className="px-4 py-3 font-mono text-slate-600">{del.saa9viZoneId}</td>
-                    <td className={`px-4 py-3 ${stateTextClass(del.state as DeliveryState)}`}>
-                      {STATE_LABELS[del.state]}
+                    <td
+                      className={`px-4 py-3 whitespace-nowrap ${stateTextClass(del.state as DeliveryState)}`}
+                      title={del.state === 'CANCEL_REQUESTED' ? 'Pending ADR-017 §8 amendment' : undefined}
+                    >
+                      {del.state === 'CANCEL_REQUESTED'
+                        ? 'Cancel requested'
+                        : del.state === 'RETURNED'
+                          ? 'Returned'
+                          : STATE_LABELS[del.state]}
                     </td>
-                    <td className="px-4 py-3 text-slate-700">{drv ? drv.name : 'Unassigned'}</td>
-                    <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-700">
+                    <td className="px-4 py-3 text-slate-700 whitespace-nowrap">{drv ? drv.name : 'Unassigned'}</td>
+                    <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
                       {del.physicalAttemptCount}/{del.maxDeliveryAttempts}
                     </td>
-                    <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-700">
+                    <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
                       {del.wrongCodeAttemptCount}/5
                     </td>
-                    <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-500">
+                    <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-500 whitespace-nowrap">
                       {formatLocalTime(del.updatedAt)}
                     </td>
                   </tr>
@@ -530,7 +538,11 @@ export function PartnersPage({ data, onRefresh, onError }: SharedProps) {
 }
 
 export function DriversPage({ data, onRefresh, onError }: SharedProps) {
-  const [target, setTarget] = useState<{ id: string; name: string; action: 'APPROVE' | 'SUSPEND' } | null>(null);
+  const [target, setTarget] = useState<{
+    id: string;
+    name: string;
+    action: 'APPROVE' | 'REINSTATE' | 'SUSPEND';
+  } | null>(null);
   const [busy, setBusy] = useState(false);
 
   const presenceMap = new Map(data.presence.map((p) => [p.driverId, p]));
@@ -544,8 +556,8 @@ export function DriversPage({ data, onRefresh, onError }: SharedProps) {
       <div>
         <h1 className="text-2xl font-bold tracking-tight text-slate-900">Drivers</h1>
         <p className="mt-1 text-sm text-slate-600">
-          Direct hub riders and fleet-partner drivers within your authorised scope. Unapproved or suspended drivers
-          cannot receive offers.
+          Fleet-partner drivers within your authorised scope. Unapproved, suspended, or partnerless drivers cannot
+          receive new offers (DEC-107).
         </p>
       </div>
 
@@ -565,6 +577,8 @@ export function DriversPage({ data, onRefresh, onError }: SharedProps) {
             {data.drivers.map((d) => {
               const pr = presenceMap.get(d.id);
               const partner = d.partnerId ? partnerMap.get(d.partnerId) : null;
+              const isApproved = d.verificationState === 'APPROVED';
+              const isSuspended = d.verificationState === 'SUSPENDED';
               return (
                 <tr key={d.id}>
                   <td className="px-4 py-3">
@@ -574,14 +588,20 @@ export function DriversPage({ data, onRefresh, onError }: SharedProps) {
                     </p>
                   </td>
                   <td className="px-4 py-3 text-slate-700">
-                    {partner ? partner.displayName : 'Direct Saa9vi Local Hub'}
+                    {partner ? (
+                      partner.displayName
+                    ) : (
+                      <span className="text-amber-700" title="New offers require an approved partner (DEC-107)">
+                        No partner assigned
+                      </span>
+                    )}
                   </td>
                   <td className="px-4 py-3 text-slate-600">{d.vehicleLabel}</td>
-                  <td className={`px-4 py-3 ${verificationTextClass(d.verificationState)}`}>
+                  <td className={`px-4 py-3 whitespace-nowrap ${verificationTextClass(d.verificationState)}`}>
                     {d.verificationState.replace(/_/g, ' ')}
                   </td>
                   <td className="px-4 py-3 text-slate-700">
-                    {canToggleAvailability ? (
+                    {canToggleAvailability && isApproved ? (
                       <select
                         value={pr?.availability ?? 'OFFLINE'}
                         onChange={async (e) => {
@@ -599,18 +619,30 @@ export function DriversPage({ data, onRefresh, onError }: SharedProps) {
                         <option value="OFFLINE">Offline</option>
                       </select>
                     ) : (
-                      <span>{pr?.availability ?? 'OFFLINE'}</span>
+                      <span className="text-slate-400">
+                        {isApproved ? pr?.availability ?? 'OFFLINE' : 'Offline (locked)'}
+                      </span>
                     )}
                   </td>
                   <td className="px-4 py-3 text-right whitespace-nowrap">
                     {canApprove ? (
-                      d.verificationState !== 'APPROVED' ? (
+                      !isApproved ? (
                         <button
                           type="button"
-                          onClick={() => setTarget({ id: d.id, name: d.name, action: 'APPROVE' })}
-                          className="rounded border border-emerald-300 bg-white px-2.5 py-1 text-xs font-medium text-emerald-700 hover:bg-emerald-50"
+                          onClick={() =>
+                            setTarget({
+                              id: d.id,
+                              name: d.name,
+                              action: isSuspended ? 'REINSTATE' : 'APPROVE',
+                            })
+                          }
+                          className={`rounded border bg-white px-2.5 py-1 text-xs font-medium ${
+                            isSuspended
+                              ? 'border-[#0F4C5C]/40 text-[#0F4C5C] hover:bg-[#EDF4F6]'
+                              : 'border-emerald-300 text-emerald-700 hover:bg-emerald-50'
+                          }`}
                         >
-                          Approve
+                          {isSuspended ? 'Reinstate' : 'Approve'}
                         </button>
                       ) : (
                         <button
@@ -634,9 +666,21 @@ export function DriversPage({ data, onRefresh, onError }: SharedProps) {
 
       <ConfirmDialog
         open={Boolean(target)}
-        title={`${target?.action === 'APPROVE' ? 'Approve' : 'Suspend'} ${target?.name ?? ''}`}
-        description="Every driver approval or suspension requires a reason and is written to the immutable audit log."
-        confirmLabel={target?.action === 'APPROVE' ? 'Approve driver' : 'Suspend driver'}
+        title={`${
+          target?.action === 'APPROVE'
+            ? 'Approve'
+            : target?.action === 'REINSTATE'
+              ? 'Reinstate'
+              : 'Suspend'
+        } ${target?.name ?? ''}`}
+        description="Every driver approval, reinstatement, or suspension requires a reason and is written to the immutable audit log."
+        confirmLabel={
+          target?.action === 'APPROVE'
+            ? 'Approve driver'
+            : target?.action === 'REINSTATE'
+              ? 'Reinstate driver'
+              : 'Suspend driver'
+        }
         requireReason
         destructive={target?.action === 'SUSPEND'}
         busy={busy}
@@ -645,7 +689,7 @@ export function DriversPage({ data, onRefresh, onError }: SharedProps) {
           if (!target) return;
           setBusy(true);
           try {
-            if (target.action === 'APPROVE') {
+            if (target.action === 'APPROVE' || target.action === 'REINSTATE') {
               await api.approveDriver(target.id, reason);
             } else {
               await api.suspendDriver(target.id, reason);
@@ -805,7 +849,9 @@ export function ExceptionsPage({ data, onRefresh, onError }: SharedProps) {
                 <li key={iss.id} className="px-4 py-3 text-xs">
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-mono font-medium text-amber-800">{iss.kind}</span>
-                    <span className="text-slate-500">{iss.severity}</span>
+                    <span className="font-mono text-[11px] text-slate-500">
+                      {iss.referenceId} · {iss.severity}
+                    </span>
                   </div>
                   <p className="mt-0.5 text-slate-600">{iss.description}</p>
                 </li>
@@ -945,7 +991,19 @@ export function IntegrationPage({ data, meta, onRefresh, onError }: SharedProps)
 
 export function AuditPage({ data }: SharedProps) {
   const [onlyOverrides, setOnlyOverrides] = useState(false);
-  const rows = onlyOverrides ? data.audit.filter((a) => a.isOverride) : data.audit;
+  const [query, setQuery] = useState('');
+  const q = query.trim().toLowerCase();
+  const rows = data.audit.filter((a) => {
+    if (onlyOverrides && !a.isOverride) return false;
+    if (!q) return true;
+    return (
+      a.action.toLowerCase().includes(q) ||
+      a.actorRole.toLowerCase().includes(q) ||
+      a.targetId.toLowerCase().includes(q) ||
+      a.summary.toLowerCase().includes(q) ||
+      a.reason.toLowerCase().includes(q)
+    );
+  });
 
   return (
     <div className="space-y-5">
@@ -956,17 +1014,29 @@ export function AuditPage({ data }: SharedProps) {
             Append-only operational and security records. No secrets, tokens, or plaintext handover codes logged.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => setOnlyOverrides((v) => !v)}
-          className={`rounded-md border px-3.5 py-1.5 text-xs font-medium whitespace-nowrap ${
-            onlyOverrides
-              ? 'border-red-300 bg-red-50 text-red-800'
-              : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
-          }`}
-        >
-          {onlyOverrides ? 'Showing overrides only' : 'Filter: Overrides only'}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative w-56">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+            <input
+              type="search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Search action, target, reason..."
+              className="w-full rounded-md border border-slate-300 bg-white py-1.5 pl-8 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#0F4C5C] focus:outline-none"
+            />
+          </div>
+          <button
+            type="button"
+            onClick={() => setOnlyOverrides((v) => !v)}
+            className={`rounded-md border px-3.5 py-1.5 text-xs font-medium whitespace-nowrap ${
+              onlyOverrides
+                ? 'border-red-300 bg-red-50 text-red-800'
+                : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            {onlyOverrides ? 'Showing overrides only' : 'Overrides only'}
+          </button>
+        </div>
       </div>
 
       <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">

@@ -31,28 +31,34 @@ export function CoverageMapAdapter({
   const zonePositions = zones.map((zone, idx) => {
     const count = Math.max(zones.length, 1);
     const cx = count === 1 ? 300 : count === 2 ? (idx === 0 ? 185 : 415) : 135 + idx * 165;
-    const cy = count === 3 && idx === 1 ? 105 : 130;
+    const cy = 128;
     return { zone, cx, cy };
   });
 
   const presenceMap = new Map(presence.map((p) => [p.driverId, p]));
 
   return (
-    <div className="rounded-lg border border-slate-200 bg-white">
+    <div className="overflow-hidden rounded-lg border border-slate-200 bg-white">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3">
         <div>
-          <h3 className="text-sm font-semibold text-slate-900">Operational Coverage View</h3>
+          <h3 className="text-sm font-semibold text-slate-900">
+            {compact ? 'Delivery Area Preview' : 'Operational Coverage View'}
+          </h3>
           <p className="text-xs text-slate-500">
-            Mock map adapter · No live GPS or external map vendor configured
+            {compact
+              ? 'Simulated schematic view · No live GPS configured'
+              : 'Mock map adapter · No live GPS or external map vendor configured'}
           </p>
         </div>
-        <div className="flex items-center gap-3 text-xs text-slate-600 tabular-nums">
-          <span>{zones.length} zone{zones.length === 1 ? '' : 's'}</span>
-          <span aria-hidden="true">·</span>
-          <span>7 km local cap</span>
-          <span aria-hidden="true">·</span>
-          <span>{presence.filter((p) => p.availability === 'AVAILABLE').length} available</span>
-        </div>
+        {!compact && (
+          <div className="flex items-center gap-3 text-xs text-slate-600 tabular-nums">
+            <span>{zones.length} zone{zones.length === 1 ? '' : 's'}</span>
+            <span aria-hidden="true">·</span>
+            <span>7 km local cap</span>
+            <span aria-hidden="true">·</span>
+            <span>{presence.filter((p) => p.availability === 'AVAILABLE').length} available</span>
+          </div>
+        )}
       </div>
 
       <div className={`relative w-full overflow-hidden bg-[#F1F4F7] ${heightClass}`}>
@@ -91,7 +97,7 @@ export function CoverageMapAdapter({
                 <text x={cx} y={cy - 78} textAnchor="middle" className="fill-slate-800 text-[11px] font-semibold">
                   {zone.name}
                 </text>
-                <text x={cx} y={cy + 84} textAnchor="middle" className="fill-slate-500 text-[9.5px] font-mono">
+                <text x={cx} y={cy + 88} textAnchor="middle" className="fill-slate-500 text-[9.5px] font-mono">
                   {zone.code} · {zone.pincodes.slice(0, 2).join(', ')}
                   {zone.pincodes.length > 2 ? ` +${zone.pincodes.length - 2}` : ''}
                 </text>
@@ -129,7 +135,7 @@ export function CoverageMapAdapter({
                   );
                 })}
 
-                {/* Approved riders as subtle square nodes */}
+                {/* Approved riders as subtle circle nodes */}
                 {zoneDrivers.slice(0, 6).map((drv, rIdx) => {
                   const pr = presenceMap.get(drv.id);
                   const angle = (rIdx * 72 + 180) * (Math.PI / 180);
@@ -154,14 +160,22 @@ export function CoverageMapAdapter({
             );
           })}
         </svg>
+      </div>
 
-        <div className="pointer-events-none absolute bottom-2.5 left-3 flex flex-wrap items-center gap-3 rounded bg-white/90 px-2.5 py-1 text-[11px] text-slate-600 border border-slate-200/80">
-          <span>Diamond = active delivery</span>
-          <span aria-hidden="true">·</span>
-          <span>Dot = rider position (simulated)</span>
-          <span aria-hidden="true">·</span>
-          <span>Ring = 7 km operational boundary</span>
-        </div>
+      {/* Static legend footer below the SVG so it never overlaps zone labels */}
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 border-t border-slate-200 bg-slate-50/70 px-4 py-2 text-[11px] text-slate-600">
+        <span className="inline-flex items-center gap-1.5">
+          <span className="inline-block h-2 w-2 rotate-45 bg-[#0F4C5C]" aria-hidden="true" />
+          Active delivery
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="inline-block h-2 w-2 rounded-full bg-emerald-700" aria-hidden="true" />
+          Rider (simulated)
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="inline-block h-2.5 w-2.5 rounded-full border border-[#0F4C5C] bg-[#0F4C5C]/10" aria-hidden="true" />
+          7 km zone ring
+        </span>
       </div>
     </div>
   );

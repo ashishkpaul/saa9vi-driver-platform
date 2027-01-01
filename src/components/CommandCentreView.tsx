@@ -16,6 +16,7 @@ export function CommandCentreView({ data, onNavigate, onRefresh, onError }: Comm
   const [summary, setSummary] = useState<CommandCentreSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [runningWorker, setRunningWorker] = useState(false);
+  const [showAllAlerts, setShowAllAlerts] = useState(false);
 
   const loadSummary = useCallback(async () => {
     try {
@@ -67,11 +68,11 @@ export function CommandCentreView({ data, onNavigate, onRefresh, onError }: Comm
   const maxTrendVal = Math.max(...summary.trends.points.map((p) => p.deliveries), 1);
 
   const primaryKpis = [
-    { label: 'Deliveries today', value: k.totalDeliveriesToday, tone: 'text-slate-900', hint: 'Active or created today' },
-    { label: 'Active deliveries', value: k.activeDeliveries, tone: 'text-[#0F4C5C]', hint: 'Non-terminal states' },
+    { label: 'Open & today', value: k.totalDeliveriesToday, tone: 'text-slate-900', hint: 'Created today or still open' },
+    { label: 'Active deliveries', value: k.activeDeliveries, tone: 'text-[#0F4C5C]', hint: 'Non-terminal (incl. retries)' },
     { label: 'Pending assignments', value: k.pendingAssignments, tone: k.pendingAssignments > 0 ? 'text-amber-700' : 'text-slate-900', hint: 'Queued / assigning' },
     { label: 'Unaccepted offers', value: k.unacceptedOffers, tone: k.unacceptedOffers > 0 ? 'text-amber-700' : 'text-slate-900', hint: 'Awaiting rider reply' },
-    { label: 'Failed deliveries', value: k.failedDeliveries, tone: k.failedDeliveries > 0 ? 'text-red-700' : 'text-slate-900', hint: 'Failed / attempt failed' },
+    { label: 'Failed / retry', value: k.failedDeliveries, tone: k.failedDeliveries > 0 ? 'text-red-700' : 'text-slate-900', hint: 'Dispatch failed or attempt failed' },
   ];
 
   const capacityKpis = [
@@ -156,13 +157,24 @@ export function CommandCentreView({ data, onNavigate, onRefresh, onError }: Comm
         <div className="rounded-lg border border-slate-200 bg-white lg:col-span-2">
           <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3">
             <h2 className="text-sm font-semibold text-slate-900">Actionable alerts</h2>
-            <span className="text-xs text-slate-500 tabular-nums">{summary.alerts.length} item(s)</span>
+            <div className="flex items-center gap-3 text-xs">
+              <span className="text-slate-500 tabular-nums">{summary.alerts.length} item(s)</span>
+              {summary.alerts.length > 3 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllAlerts((v) => !v)}
+                  className="font-medium text-[#0F4C5C] hover:underline"
+                >
+                  {showAllAlerts ? 'Show top 3' : `View all (${summary.alerts.length})`}
+                </button>
+              )}
+            </div>
           </div>
           {summary.alerts.length === 0 ? (
             <p className="px-4 py-8 text-center text-xs text-slate-500">No active operational alerts in your scope.</p>
           ) : (
             <ul className="divide-y divide-slate-100">
-              {summary.alerts.map((alert) => (
+              {(showAllAlerts ? summary.alerts : summary.alerts.slice(0, 3)).map((alert) => (
                 <li key={alert.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
                   <div className="flex items-start gap-2.5 min-w-0">
                     <AlertTriangle
@@ -313,7 +325,7 @@ export function CommandCentreView({ data, onNavigate, onRefresh, onError }: Comm
         {/* Rider Availability Overview */}
         <div className="rounded-lg border border-slate-200 bg-white p-4">
           <h2 className="text-sm font-semibold text-slate-900">Rider availability overview</h2>
-          <p className="mb-4 text-[11px] text-slate-500">Presence cache (in-memory demo boundary)</p>
+          <p className="mb-4 text-[11px] text-slate-500">Presence store (ephemeral; managed Redis gated on DP-11d)</p>
           <dl className="divide-y divide-slate-100 text-xs">
             <div className="flex items-center justify-between py-2">
               <dt className="text-slate-600">Available</dt>

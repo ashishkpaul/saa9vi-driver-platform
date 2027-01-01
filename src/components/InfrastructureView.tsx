@@ -97,7 +97,11 @@ export function InfrastructureView({ onError }: InfrastructureViewProps) {
                           : 'text-amber-700'
                     }`}
                   >
-                    {item.liveActive ? 'Live active' : item.status.replaceAll('_', ' ')}
+                    {item.liveActive
+                      ? 'Live active'
+                      : item.component === 'WORKER' && item.status === 'MIGRATED'
+                        ? 'Idle (no heartbeat)'
+                        : item.status.replaceAll('_', ' ')}
                   </p>
                   <p className="mt-0.5 text-[11px] text-slate-500">
                     Env present: {item.envPresent ? 'Yes' : 'No'}

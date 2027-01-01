@@ -255,15 +255,15 @@ export default function App() {
   return (
     <div className="flex min-h-screen bg-[#F6F7F9] text-slate-900">
       {/* Desktop Sidebar */}
-      <aside className="hidden w-60 shrink-0 flex-col border-r border-slate-200 bg-white lg:flex">
-        <div className="flex h-16 flex-col justify-center border-b border-slate-200 px-5">
+      <aside className="sticky top-0 hidden h-screen w-60 shrink-0 flex-col border-r border-slate-200 bg-white lg:flex">
+        <div className="flex h-16 shrink-0 flex-col justify-center border-b border-slate-200 px-5">
           <span className="text-sm font-bold tracking-tight text-slate-900 whitespace-nowrap font-[var(--font-display)] truncate">
             {isSuper ? brandControlLabel : brandPlatformName}
           </span>
           {isSuper && <span className="text-[10px] text-slate-500 truncate">{brandPlatformName}</span>}
         </div>
 
-        <nav className="flex-1 space-y-0.5 px-3 py-4" aria-label="Operations navigation">
+        <nav className="flex-1 overflow-y-auto space-y-0.5 px-3 py-4" aria-label="Operations navigation">
           {visibleNav.map((item) => {
             const Icon = item.icon;
             const active = activeNav === item.key;
@@ -446,6 +446,7 @@ export default function App() {
             )}
             {activeNav === 'settings' && isSuper && (
               <SettingsCentreView
+                meta={meta}
                 onBrandingChanged={refreshMeta}
                 onRefresh={refreshWorkspace}
                 onError={(msg) => showToast('error', msg)}

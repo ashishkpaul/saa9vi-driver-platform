@@ -360,7 +360,13 @@ export function UserAccessView({ data, onRefresh, onError }: UserAccessViewProps
             <p className="text-[11px] text-slate-500">Every invite, role change, deactivation, and session revocation is append-only.</p>
           </div>
           {accessAudit.length === 0 ? (
-            <p className="px-4 py-8 text-center text-xs text-slate-500">No access-control changes recorded yet.</p>
+            <div className="flex flex-col items-center gap-2 px-4 py-10 text-center">
+              <ShieldCheck className="h-5 w-5 text-slate-300" />
+              <p className="text-xs font-medium text-slate-600">No access-control changes recorded yet.</p>
+              <p className="text-[11px] text-slate-400">
+                Invites, role updates, deactivations, and session revocations will appear here automatically.
+              </p>
+            </div>
           ) : (
             <ul className="divide-y divide-slate-100">
               {accessAudit.map((entry) => (

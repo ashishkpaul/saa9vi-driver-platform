@@ -14,11 +14,12 @@ import type {
   SettingsRevision,
   SettingsSectionKey,
 } from '../../shared/types.ts';
-import { api } from '../lib/api.ts';
+import { api, type MetaResponse } from '../lib/api.ts';
 import { formatLocalTime } from './format.ts';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
 
 interface SettingsCentreViewProps {
+  meta: MetaResponse;
   onBrandingChanged: () => Promise<void>;
   onRefresh: (message?: string) => Promise<void>;
   onError: (msg: string) => void;
@@ -140,10 +141,13 @@ function downloadJsonFile(filename: string, payload: unknown): void {
 }
 
 export function SettingsCentreView({
+  meta,
   onBrandingChanged,
   onRefresh,
   onError,
 }: SettingsCentreViewProps) {
+  const isPostgresEnv = meta.environment.startsWith('POSTGRES');
+  const runtimeEnv = meta.environment;
   const [tab, setTab] = useState<SettingsTab>('application');
   const [settings, setSettings] = useState<PlatformSettings | null>(null);
   const [history, setHistory] = useState<SettingsRevision[]>([]);
@@ -350,7 +354,7 @@ export function SettingsCentreView({
   const handleExportHistory = () => {
     downloadJsonFile(`settings-history-v${settings?.version ?? 0}.json`, {
       exportedAt: new Date().toISOString(),
-      environment: 'DEMO_LOCAL_ONLY',
+      environment: runtimeEnv,
       currentVersion: settings?.version ?? 0,
       revisions: history,
     });
@@ -408,7 +412,7 @@ export function SettingsCentreView({
             Global Settings Centre
           </h1>
           <p className="mt-1 text-xs text-slate-500">
-            Super Admin only · ENV: <span className="font-mono font-semibold text-slate-800">DEMO_LOCAL_ONLY</span>
+            Super Admin only · ENV: <span className="font-mono font-semibold text-slate-800">{runtimeEnv}</span>
             <span aria-hidden="true"> · </span>
             Version <span className="font-mono font-semibold text-slate-800 tabular-nums">v{settings.version}</span>
             <span aria-hidden="true"> · </span>
@@ -505,8 +509,8 @@ export function SettingsCentreView({
         </div>
       )}
 
-      {/* Horizontal Tab Strip */}
-      <div className="flex gap-5 overflow-x-auto border-b border-slate-200 text-xs font-medium">
+      {/* Wrapping Tab Strip (prevents left/right clipping on desktop & mobile) */}
+      <div className="flex flex-wrap gap-x-5 gap-y-2 border-b border-slate-200 pb-0.5 text-xs font-medium">
         {TAB_LIST.map((item) => (
           <button
             key={item.key}
@@ -515,7 +519,7 @@ export function SettingsCentreView({
               setTab(item.key);
               setReason('');
             }}
-            className={`border-b-2 pb-2.5 transition-colors whitespace-nowrap shrink-0 ${
+            className={`border-b-2 pb-2 transition-colors whitespace-nowrap ${
               tab === item.key
                 ? 'border-[#0F4C5C] text-[#0F4C5C]'
                 : 'border-transparent text-slate-500 hover:text-slate-900'
@@ -778,9 +782,22 @@ export function SettingsCentreView({
             <div className="flex items-start gap-2.5 rounded-md border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-amber-900">
               <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" />
               <div>
-                <strong>Hard-locked authentication mode:</strong>{' '}
-                <span className="font-mono font-semibold">{secDraft.authMode}</span> — read-only in Demo Mode.
-                Sessions live in a <strong>process-local in-memory Map</strong> (lost on restart, not shared across instances). Password hashing, durable session storage, IdP/SSO, and MFA enforcement remain <strong>inactive</strong> until production identity is provisioned.
+                <strong>Authentication &amp; session store:</strong>{' '}
+                {isPostgresEnv ? (
+                  <>
+                    Running in <span className="font-mono font-semibold">{runtimeEnv}</span> with{' '}
+                    <strong>durable PostgreSQL sessions</strong> (SHA-256 hashed tokens in{' '}
+                    <span className="font-mono">auth_sessions</span>).
+                    {meta.demoModeAllowed !== false
+                      ? ' Demo role selection remains explicitly enabled for preview inspection.'
+                      : ' Demo role selection is disabled.'}
+                  </>
+                ) : (
+                  <>
+                    <span className="font-mono font-semibold">{secDraft.authMode}</span> — read-only in local demo mode.
+                    Sessions live in a <strong>process-local in-memory Map</strong> (lost on restart, not shared across instances).
+                  </>
+                )}
               </div>
             </div>
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">

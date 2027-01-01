@@ -251,7 +251,7 @@ export async function getInfrastructureStatusAsync(): Promise<InfrastructureStat
     status: workerFresh ? 'VERIFIED' : latestWorker ? 'MIGRATED' : dbHealth.requiredTablesPresent ? 'MIGRATED' : 'CONFIGURED',
     notes: latestWorker
       ? `Last heartbeat ${latestWorker.lastHeartbeatAt} (${latestWorker.lastStatus}) by ${latestWorker.workerId}.`
-      : 'No background worker heartbeat recorded yet. Run `npm run worker` or trigger a cycle.',
+      : 'No background worker heartbeat recorded yet. Run npm run worker or trigger a cycle.',
   });
 
   return {

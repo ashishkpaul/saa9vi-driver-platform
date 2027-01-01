@@ -1,5 +1,18 @@
 import React, { useState, useEffect } from 'react';
-import { PackageCheck, MapPin, Inbox, WifiOff, RefreshCw, KeyRound, AlertTriangle, LogOut } from 'lucide-react';
+import {
+  PackageCheck,
+  MapPin,
+  Inbox,
+  WifiOff,
+  RefreshCw,
+  KeyRound,
+  AlertTriangle,
+  LogOut,
+  Phone,
+  Copy,
+  Check,
+  SlidersHorizontal,
+} from 'lucide-react';
 import { api, type WorkspacePayload } from '../lib/api.ts';
 import { STATE_LABELS } from '../../shared/stateMachine.ts';
 import { formatLocalTime, stateTextClass } from './format.ts';
@@ -15,10 +28,22 @@ interface RiderPwaViewProps {
 
 type RiderTab = 'active' | 'offers' | 'history';
 
+function formatCountdown(expiresAtIso: string, nowMs: number): string {
+  const diffSec = Math.floor((Date.parse(expiresAtIso) - nowMs) / 1000);
+  if (diffSec <= 0) return 'Expired';
+  const mins = Math.floor(diffSec / 60);
+  const secs = diffSec % 60;
+  return `${mins}m ${String(secs).padStart(2, '0')}s left`;
+}
+
 export function RiderPwaView({ data, onRefresh, onError, onSignOut, onSwitchUser }: RiderPwaViewProps) {
   const [tab, setTab] = useState<RiderTab>('active');
   const [simulatedOffline, setSimulatedOffline] = useState(false);
+  const [showDemoControls, setShowDemoControls] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [copiedField, setCopiedField] = useState<string | null>(null);
+  const [selectedActiveId, setSelectedActiveId] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const [codeInput, setCodeInput] = useState('');
   const [proximityMode, setProximityMode] = useState<'NEAR' | 'FAR' | 'LOW_ACC'>('NEAR');
@@ -34,6 +59,7 @@ export function RiderPwaView({ data, onRefresh, onError, onSignOut, onSwitchUser
   const presence = driver ? data.presence.find((p) => p.driverId === driver.id) : null;
   const availability = presence?.availability ?? 'OFFLINE';
 
+  const zoneMap = new Map(data.zones.map((z) => [z.id, z]));
   const pendingOffers = data.offers.filter((o) => o.outcome === 'PENDING');
   const activeDeliveries = data.deliveries.filter(
     (d) => !['DELIVERED', 'CANCELLED', 'FAILED', 'RETURNED'].includes(d.state)
@@ -41,12 +67,31 @@ export function RiderPwaView({ data, onRefresh, onError, onSignOut, onSwitchUser
   const pastDeliveries = data.deliveries.filter((d) =>
     ['DELIVERED', 'CANCELLED', 'FAILED', 'RETURNED'].includes(d.state)
   );
-  const currentDelivery = activeDeliveries[0] ?? null;
+  const currentDelivery =
+    activeDeliveries.find((d) => d.id === selectedActiveId) ?? activeDeliveries[0] ?? null;
 
   useEffect(() => {
     setDemoBuyerCode(null);
     setShowCodeHelper(false);
+    setShowFailedForm(false);
+    setShowReturnForm(false);
   }, [currentDelivery?.id]);
+
+  useEffect(() => {
+    if (pendingOffers.length === 0) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [pendingOffers.length]);
+
+  const copyAddress = async (key: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedField(key);
+      window.setTimeout(() => setCopiedField((prev) => (prev === key ? null : prev)), 1800);
+    } catch {
+      onError('Could not copy address to clipboard.');
+    }
+  };
 
   const guardOffline = (): boolean => {
     if (simulatedOffline) {
@@ -137,26 +182,28 @@ export function RiderPwaView({ data, onRefresh, onError, onSignOut, onSwitchUser
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => setSimulatedOffline((v) => !v)}
-              className={`min-h-[40px] rounded-md border px-2.5 text-xs font-medium whitespace-nowrap ${
-                simulatedOffline
-                  ? 'border-amber-400 bg-amber-50 text-amber-900'
-                  : 'border-slate-300 bg-white text-slate-700'
+              onClick={() => setShowDemoControls((v) => !v)}
+              className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium whitespace-nowrap ${
+                showDemoControls || simulatedOffline
+                  ? 'border-[#0F4C5C]/40 bg-[#EDF4F6] text-[#0F4C5C]'
+                  : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
               }`}
+              aria-expanded={showDemoControls}
             >
-              {simulatedOffline ? 'Reconnect' : 'Test offline'}
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+              <span>Demo tools</span>
             </button>
             <button
               type="button"
               onClick={onSwitchUser}
-              className="hidden sm:inline-flex min-h-[40px] items-center rounded-md border border-slate-300 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+              className="inline-flex min-h-[38px] items-center rounded-md border border-slate-300 bg-white px-2.5 sm:px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
             >
               Switch role
             </button>
             <button
               type="button"
               onClick={onSignOut}
-              className="inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded-md border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+              className="inline-flex min-h-[38px] min-w-[38px] items-center justify-center rounded-md border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
               aria-label="Sign out"
             >
               <LogOut className="h-4 w-4" />
@@ -165,12 +212,34 @@ export function RiderPwaView({ data, onRefresh, onError, onSignOut, onSwitchUser
         </div>
       </header>
 
+      {/* Collapsible demo-only controls bar */}
+      {showDemoControls && (
+        <div className="border-b border-slate-200 bg-slate-50 px-4 py-2.5">
+          <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 text-xs">
+            <span className="text-slate-600">
+              Preview simulation helpers (hidden in production rider app).
+            </span>
+            <button
+              type="button"
+              onClick={() => setSimulatedOffline((v) => !v)}
+              className={`min-h-[34px] rounded-md border px-3 text-xs font-medium whitespace-nowrap ${
+                simulatedOffline
+                  ? 'border-amber-400 bg-amber-50 text-amber-900'
+                  : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              {simulatedOffline ? 'Reconnect network' : 'Simulate offline mode'}
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Offline warning state */}
       {simulatedOffline && (
         <div className="border-b border-amber-300 bg-amber-50 px-4 py-2.5 text-xs font-medium text-amber-900">
           <div className="mx-auto flex max-w-6xl items-center gap-2">
             <WifiOff className="h-4 w-4 shrink-0" />
-            <span>Offline mode simulated. Queued actions are blocked until connectivity is restored.</span>
+            <span>Offline mode simulated. Actions are paused until connectivity is restored.</span>
           </div>
         </div>
       )}
@@ -244,6 +313,25 @@ export function RiderPwaView({ data, onRefresh, onError, onSignOut, onSwitchUser
         {tab === 'active' && (
           <div className="mt-5 grid grid-cols-1 gap-5 lg:grid-cols-12 items-start">
             <div className="lg:col-span-7 space-y-4">
+              {activeDeliveries.length > 1 && (
+                <div className="flex flex-wrap gap-2" role="tablist" aria-label="Active deliveries">
+                  {activeDeliveries.map((del) => (
+                    <button
+                      key={del.id}
+                      type="button"
+                      onClick={() => setSelectedActiveId(del.id)}
+                      className={`rounded-md border px-3 py-1.5 font-mono text-xs font-medium transition-colors ${
+                        currentDelivery?.id === del.id
+                          ? 'border-[#0F4C5C] bg-[#EDF4F6] text-[#0F4C5C]'
+                          : 'border-slate-200 bg-white text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {del.dispatchRequestId}
+                    </button>
+                  ))}
+                </div>
+              )}
+
               {!currentDelivery ? (
                 <div className="rounded-xl border border-slate-200 bg-white p-8 text-center">
                   <p className="text-base font-semibold text-slate-900">No active delivery assigned</p>
@@ -261,8 +349,8 @@ export function RiderPwaView({ data, onRefresh, onError, onSignOut, onSwitchUser
                   )}
                 </div>
               ) : (
-                <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-5">
-                  <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 pb-4">
+                <div className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 space-y-5">
+                  <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-4">
                     <div>
                       <p className="font-mono text-xs text-slate-500">
                         {currentDelivery.dispatchRequestId} · {currentDelivery.distanceKm} km
@@ -271,9 +359,20 @@ export function RiderPwaView({ data, onRefresh, onError, onSignOut, onSwitchUser
                         {STATE_LABELS[currentDelivery.state]}
                       </h2>
                     </div>
-                    <span className={`text-xs ${stateTextClass(currentDelivery.state)}`}>
-                      Physical attempts: {currentDelivery.physicalAttemptCount}/{currentDelivery.maxDeliveryAttempts}
-                    </span>
+                    <div className="flex items-center gap-2.5">
+                      <span className={`text-xs ${stateTextClass(currentDelivery.state)}`}>
+                        Attempts: {currentDelivery.physicalAttemptCount}/{currentDelivery.maxDeliveryAttempts}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onRefresh('Refreshed rider assignments.')}
+                        className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 hover:text-slate-900"
+                        aria-label="Refresh delivery state"
+                        title="Refresh delivery state"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
                   </div>
 
                   {/* Cancel requested banner */}
@@ -328,19 +427,68 @@ export function RiderPwaView({ data, onRefresh, onError, onSignOut, onSwitchUser
                     </div>
                   )}
 
-                  {/* Addresses */}
-                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                    <div className="rounded-lg bg-slate-50 p-3.5">
-                      <p className="text-xs font-medium text-slate-500">Pickup</p>
-                      <p className="mt-1 text-sm font-semibold text-slate-900">{currentDelivery.pickup.label}</p>
-                      <p className="text-xs text-slate-600">{currentDelivery.pickup.addressLine}</p>
-                      <p className="mt-1 font-mono text-xs text-slate-500">{currentDelivery.pickup.phone}</p>
+                  {/* Addresses with one-tap call & copy actions */}
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div className="rounded-lg border border-slate-100 bg-slate-50 p-3.5 space-y-2">
+                      <div>
+                        <p className="text-xs font-medium text-slate-500">Pickup</p>
+                        <p className="mt-0.5 text-sm font-semibold text-slate-900">{currentDelivery.pickup.label}</p>
+                        <p className="text-xs text-slate-600">{currentDelivery.pickup.addressLine}</p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        {currentDelivery.pickup.phone && (
+                          <a
+                            href={`tel:${currentDelivery.pickup.phone}`}
+                            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                          >
+                            <Phone className="h-3.5 w-3.5 text-[#0F4C5C]" />
+                            Call hub
+                          </a>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => copyAddress('pickup', `${currentDelivery.pickup.label}, ${currentDelivery.pickup.addressLine}`)}
+                          className="inline-flex min-h-[34px] items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                        >
+                          {copiedField === 'pickup' ? (
+                            <Check className="h-3.5 w-3.5 text-emerald-700" />
+                          ) : (
+                            <Copy className="h-3.5 w-3.5 text-slate-500" />
+                          )}
+                          {copiedField === 'pickup' ? 'Copied' : 'Copy'}
+                        </button>
+                      </div>
                     </div>
-                    <div className="rounded-lg bg-slate-50 p-3.5">
-                      <p className="text-xs font-medium text-slate-500">Drop destination ({currentDelivery.drop.coordSource})</p>
-                      <p className="mt-1 text-sm font-semibold text-slate-900">{currentDelivery.drop.label}</p>
-                      <p className="text-xs text-slate-600">{currentDelivery.drop.addressLine}</p>
-                      <p className="mt-1 font-mono text-xs text-slate-500">{currentDelivery.drop.phone}</p>
+
+                    <div className="rounded-lg border border-slate-100 bg-slate-50 p-3.5 space-y-2">
+                      <div>
+                        <p className="text-xs font-medium text-slate-500">Drop destination</p>
+                        <p className="mt-0.5 text-sm font-semibold text-slate-900">{currentDelivery.drop.label}</p>
+                        <p className="text-xs text-slate-600">{currentDelivery.drop.addressLine}</p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        {currentDelivery.drop.phone && !currentDelivery.drop.phone.includes('*') && (
+                          <a
+                            href={`tel:${currentDelivery.drop.phone}`}
+                            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                          >
+                            <Phone className="h-3.5 w-3.5 text-[#0F4C5C]" />
+                            Call recipient
+                          </a>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => copyAddress('drop', `${currentDelivery.drop.label}, ${currentDelivery.drop.addressLine}`)}
+                          className="inline-flex min-h-[34px] items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                        >
+                          {copiedField === 'drop' ? (
+                            <Check className="h-3.5 w-3.5 text-emerald-700" />
+                          ) : (
+                            <Copy className="h-3.5 w-3.5 text-slate-500" />
+                          )}
+                          {copiedField === 'drop' ? 'Copied' : 'Copy'}
+                        </button>
+                      </div>
                     </div>
                   </div>
 
@@ -390,89 +538,134 @@ export function RiderPwaView({ data, onRefresh, onError, onSignOut, onSwitchUser
                   )}
 
                   {/* Handover code verification */}
-                  {currentDelivery.state === 'OUT_FOR_DELIVERY' && (
-                    <form onSubmit={handleVerifyHandover} className="space-y-4 border-t border-slate-200 pt-4">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div>
-                          <h3 className="text-base font-semibold text-slate-900">Recipient handover code</h3>
-                          <p className="text-xs text-slate-500">
-                            Wrong-code attempts: {currentDelivery.wrongCodeAttemptCount}/5 · Verifier:{' '}
-                            {currentDelivery.verifierStatus.replace(/_/g, ' ')}
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={loadSimulatedBuyerCode}
-                          className="inline-flex min-h-[38px] items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-700"
-                        >
-                          <KeyRound className="h-3.5 w-3.5" />
-                          {showCodeHelper ? 'Hide demo code' : 'Demo buyer code'}
-                        </button>
-                      </div>
+                  {currentDelivery.state === 'OUT_FOR_DELIVERY' && (() => {
+                    const verifierUnavailable =
+                      currentDelivery.verifierStatus === 'EXPIRED' ||
+                      currentDelivery.verifierStatus === 'LOCKED' ||
+                      currentDelivery.verifierStatus === 'NOT_RECEIVED';
+                    const canSubmitHandover = !busy && !verifierUnavailable && codeInput.length === 6;
 
-                      {showCodeHelper && (
-                        <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-700">
-                          {demoBuyerCode?.code ? (
-                            <>
-                              Simulated SMS code held by fake Saa9vi Shipping:{' '}
-                              <span className="font-mono text-sm font-bold text-slate-900">{demoBuyerCode.code}</span>{' '}
-                              (gen {demoBuyerCode.generation}). Driver Platform never stores this plaintext code.
-                            </>
-                          ) : (
-                            'No verifier received yet from fake Saa9vi Shipping. Ask Super Admin to send simulated verifier.'
+                    return (
+                      <form onSubmit={handleVerifyHandover} className="space-y-4 border-t border-slate-200 pt-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <h3 className="text-base font-semibold text-slate-900">Recipient handover code</h3>
+                            <p className="text-xs text-slate-500">
+                              Wrong-code attempts: {currentDelivery.wrongCodeAttemptCount}/5 · Verifier:{' '}
+                              <span
+                                className={
+                                  verifierUnavailable ? 'font-semibold text-amber-800' : 'font-medium text-emerald-700'
+                                }
+                              >
+                                {currentDelivery.verifierStatus.replace(/_/g, ' ')}
+                              </span>
+                            </p>
+                          </div>
+                          {showDemoControls && (
+                            <button
+                              type="button"
+                              onClick={loadSimulatedBuyerCode}
+                              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                            >
+                              <KeyRound className="h-3.5 w-3.5" />
+                              {showCodeHelper ? 'Hide demo code' : 'Demo buyer code'}
+                            </button>
                           )}
                         </div>
-                      )}
 
-                      <div>
-                        <label htmlFor="rider-code-input" className="sr-only">
-                          6-digit recipient handover code
-                        </label>
-                        <input
-                          id="rider-code-input"
-                          type="text"
-                          inputMode="numeric"
-                          maxLength={6}
-                          value={codeInput}
-                          onChange={(e) => setCodeInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                          placeholder="Enter 6-digit code"
-                          className="min-h-[52px] w-full rounded-xl border border-slate-300 bg-white px-4 text-center font-mono text-2xl tracking-[0.35em] text-slate-900 focus:border-[#0F4C5C] focus:outline-none focus:ring-2 focus:ring-[#0F4C5C]/20"
-                        />
-                      </div>
+                        {verifierUnavailable && (
+                          <div className="flex items-start gap-2.5 rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950">
+                            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                            <div>
+                              <p className="font-semibold">
+                                {currentDelivery.verifierStatus === 'EXPIRED'
+                                  ? 'Handover code expired'
+                                  : currentDelivery.verifierStatus === 'LOCKED'
+                                    ? 'Handover locked after too many wrong attempts'
+                                    : 'Handover code not yet available'}
+                              </p>
+                              <p className="mt-0.5 text-amber-900/90">
+                                {currentDelivery.verifierStatus === 'EXPIRED'
+                                  ? 'Ask Ops or Saa9vi Shipping to issue a fresh verifier before completing handover, or record a failed attempt below.'
+                                  : currentDelivery.verifierStatus === 'LOCKED'
+                                    ? 'Wait for the lockout window to expire or contact Ops to assist.'
+                                    : 'Waiting for a handover verifier from Saa9vi Shipping.'}
+                              </p>
+                            </div>
+                          </div>
+                        )}
 
-                      <div>
-                        <p className="mb-1.5 text-xs text-slate-500">Demo GPS proximity simulation</p>
-                        <div className="grid grid-cols-3 gap-1.5 rounded-lg bg-slate-100 p-1">
-                          {[
-                            { id: 'NEAR', label: 'Within 250m' },
-                            { id: 'FAR', label: 'Far (>250m)' },
-                            { id: 'LOW_ACC', label: 'Low accuracy' },
-                          ].map((opt) => (
-                            <button
-                              key={opt.id}
-                              type="button"
-                              onClick={() => setProximityMode(opt.id as 'NEAR' | 'FAR' | 'LOW_ACC')}
-                              className={`min-h-[40px] rounded-md text-xs font-medium ${
-                                proximityMode === opt.id
-                                  ? 'bg-white text-slate-900 shadow-xs'
-                                  : 'text-slate-600'
-                              }`}
-                            >
-                              {opt.label}
-                            </button>
-                          ))}
+                        {showDemoControls && showCodeHelper && (
+                          <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-700">
+                            {demoBuyerCode?.code ? (
+                              <>
+                                Simulated SMS code held by fake Saa9vi Shipping:{' '}
+                                <span className="font-mono text-sm font-bold text-slate-900">{demoBuyerCode.code}</span>{' '}
+                                (gen {demoBuyerCode.generation}). Driver Platform never stores this plaintext code.
+                              </>
+                            ) : (
+                              'No verifier received yet from fake Saa9vi Shipping. Ask Super Admin to send simulated verifier.'
+                            )}
+                          </div>
+                        )}
+
+                        <div>
+                          <label htmlFor="rider-code-input" className="sr-only">
+                            6-digit recipient handover code
+                          </label>
+                          <input
+                            id="rider-code-input"
+                            type="text"
+                            inputMode="numeric"
+                            maxLength={6}
+                            disabled={verifierUnavailable}
+                            value={codeInput}
+                            onChange={(e) => setCodeInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                            placeholder="Enter 6-digit code"
+                            className="min-h-[52px] w-full rounded-xl border border-slate-300 bg-white px-4 text-center font-mono text-2xl tracking-[0.35em] text-slate-900 placeholder:font-sans placeholder:text-base placeholder:tracking-normal placeholder:text-slate-400 focus:border-[#0F4C5C] focus:outline-none focus:ring-2 focus:ring-[#0F4C5C]/20 disabled:bg-slate-100 disabled:text-slate-400"
+                          />
                         </div>
-                      </div>
 
-                      <button
-                        type="submit"
-                        disabled={busy || codeInput.length !== 6}
-                        className="min-h-[52px] w-full rounded-xl bg-emerald-700 px-4 text-base font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
-                      >
-                        {busy ? 'Verifying...' : 'Verify & complete handover'}
-                      </button>
-                    </form>
-                  )}
+                        {showDemoControls && (
+                          <div>
+                            <p className="mb-1.5 text-xs text-slate-500">Demo GPS proximity simulation</p>
+                            <div className="grid grid-cols-3 gap-1.5 rounded-lg bg-slate-100 p-1">
+                              {[
+                                { id: 'NEAR', label: 'Within 250m' },
+                                { id: 'FAR', label: 'Far (>250m)' },
+                                { id: 'LOW_ACC', label: 'Low accuracy' },
+                              ].map((opt) => (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  onClick={() => setProximityMode(opt.id as 'NEAR' | 'FAR' | 'LOW_ACC')}
+                                  className={`min-h-[38px] rounded-md text-xs font-medium ${
+                                    proximityMode === opt.id
+                                      ? 'bg-white text-slate-900 shadow-xs'
+                                      : 'text-slate-600'
+                                  }`}
+                                >
+                                  {opt.label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        <button
+                          type="submit"
+                          disabled={!canSubmitHandover}
+                          className={`min-h-[52px] w-full rounded-xl px-4 text-base font-semibold transition-colors ${
+                            canSubmitHandover
+                              ? 'bg-emerald-700 text-white hover:bg-emerald-800'
+                              : 'bg-slate-200 text-slate-500 cursor-not-allowed'
+                          }`}
+                        >
+                          {busy ? 'Verifying...' : 'Verify & complete handover'}
+                        </button>
+                      </form>
+                    );
+                  })()}
 
                   {/* Failed attempt & return evidence secondary actions */}
                   {(currentDelivery.state === 'OUT_FOR_DELIVERY' || currentDelivery.state === 'PICKED_UP' || currentDelivery.state === 'ATTEMPT_FAILED') && (
@@ -629,37 +822,56 @@ export function RiderPwaView({ data, onRefresh, onError, onSignOut, onSwitchUser
                 </p>
               </div>
             ) : (
-              pendingOffers.map((off) => (
-                <div key={off.id} className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
-                  <div className="flex items-start justify-between gap-3">
-                    <div>
-                      <p className="font-mono text-xs text-slate-500">Offer {off.id} · Delivery {off.deliveryId}</p>
-                      <p className="mt-1 text-base font-bold text-slate-900">Local delivery offer</p>
-                      <p className="mt-0.5 text-xs text-slate-600">
-                        Expires {formatLocalTime(off.expiresAt)} · Buyer details remain hidden until accepted.
-                      </p>
+              pendingOffers.map((off) => {
+                const offerZone = zoneMap.get(off.zoneId);
+                const countdown = formatCountdown(off.expiresAt, nowMs);
+                const expired = countdown === 'Expired';
+                return (
+                  <div key={off.id} className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div>
+                        <p className="text-base font-bold text-slate-900">
+                          {offerZone ? `${offerZone.name} delivery offer` : 'Local delivery offer'}
+                        </p>
+                        <p className="mt-0.5 text-xs text-slate-600">
+                          {offerZone ? `Zone ${offerZone.code} · ≤${offerZone.localDistanceCapKm} km local cap · ` : ''}
+                          Buyer details stay hidden until accepted.
+                        </p>
+                        <p className="mt-1 font-mono text-[11px] text-slate-400">
+                          Ref {off.id} · Expires {formatLocalTime(off.expiresAt)}
+                        </p>
+                      </div>
+                      <span
+                        className={`rounded-md border px-2.5 py-1 font-mono text-xs font-semibold tabular-nums whitespace-nowrap ${
+                          expired
+                            ? 'border-red-200 bg-red-50 text-red-700'
+                            : 'border-amber-200 bg-amber-50 text-amber-800'
+                        }`}
+                      >
+                        {countdown}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleRespondOffer(off.id, 'DECLINE')}
+                        className="min-h-[48px] rounded-lg border border-slate-300 bg-white text-sm font-semibold text-slate-700 hover:bg-slate-50"
+                      >
+                        Decline
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy || expired}
+                        onClick={() => handleRespondOffer(off.id, 'ACCEPT')}
+                        className="min-h-[48px] rounded-lg bg-[#0F4C5C] text-sm font-semibold text-white hover:bg-[#0B3A47] disabled:bg-slate-200 disabled:text-slate-500"
+                      >
+                        Accept offer
+                      </button>
                     </div>
                   </div>
-                  <div className="grid grid-cols-2 gap-3">
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => handleRespondOffer(off.id, 'DECLINE')}
-                      className="min-h-[48px] rounded-lg border border-slate-300 bg-white text-sm font-semibold text-slate-700 hover:bg-slate-50"
-                    >
-                      Decline
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => handleRespondOffer(off.id, 'ACCEPT')}
-                      className="min-h-[48px] rounded-lg bg-[#0F4C5C] text-sm font-semibold text-white hover:bg-[#0B3A47]"
-                    >
-                      Accept offer
-                    </button>
-                  </div>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         )}
