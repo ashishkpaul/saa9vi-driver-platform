@@ -4,18 +4,19 @@ export const GeoPointSchema = z.object({
   lat: z.number().min(-90).max(90),
   lng: z.number().min(-180).max(180),
   accuracyM: z.number().min(0).max(50000).optional(),
-});
+}).strict();
 
 export const ContactRefSchema = z.object({
   label: z.string().trim().min(1).max(120),
-  phone: z.string().trim().min(6).max(24),
+  // E.164 only; country-code normalization belongs on the Saa9vi side (DEC-110).
+  phone: z.string().trim().regex(/^\+[1-9]\d{6,14}$/, 'Expected E.164 phone number (e.g. +919876543210)'),
   addressLine: z.string().trim().min(3).max(240),
   pincode: z.string().trim().regex(/^\d{5,8}$/, 'Expected a numeric postal code'),
   location: GeoPointSchema.nullable(),
   coordSource: z.enum(['BUYER_PIN', 'GEOCODED', 'MISSING']),
-});
+}).strict();
 
-/** Contract-pending Stage 0 DTO for `create` operation. */
+/** Candidate v1 DTO for `create` operation (not frozen; see docs/api/CONTRACT-v1-CANDIDATE.md). */
 export const CreateDeliveryCommandSchema = z.object({
   schemaVersion: z.literal(1).default(1),
   dispatchRequestId: z.string().trim().min(3).max(120),
@@ -23,24 +24,26 @@ export const CreateDeliveryCommandSchema = z.object({
   channelId: z.string().trim().min(2).max(120),
   saa9viZoneId: z.string().trim().min(2).max(100),
   pincode: z.string().trim().regex(/^\d{5,8}$/),
-  providerLane: z.enum(['LOCAL_HUB', 'LOCAL_FLEET_PARTNER']),
   distanceKm: z.number().positive().max(100),
   pickup: ContactRefSchema,
   drop: ContactRefSchema,
   acceptanceWindowMinutes: z.number().int().min(1).max(120).default(15),
+  maxDeliveryAttempts: z.number().int().min(1).max(5).optional(),
+  // Reserved and unused in v1 (DEC-108).
+  quoteRef: z.string().trim().min(1).max(120).nullable().optional(),
   constraintsNote: z.string().trim().max(240).optional(),
   correlationId: z.string().trim().min(2).max(120).optional(),
-});
+}).strict();
 
-/** Contract-pending Stage 0 DTO for `cancel` operation. */
+/** Candidate v1 DTO for `cancel` operation (one-shot per dispatchRequestId; refusal is final). */
 export const CancelDeliveryCommandSchema = z.object({
   schemaVersion: z.literal(1).default(1),
   dispatchRequestId: z.string().trim().min(3).max(120),
   reason: z.string().trim().min(3).max(240),
   correlationId: z.string().trim().min(2).max(120).optional(),
-});
+}).strict();
 
-/** Contract-pending Stage 0 DTO for `setHandoverVerifier` operation. Never accepts plaintext code. */
+/** Candidate v1 DTO for `setHandoverVerifier` operation. Never accepts plaintext code. */
 export const SetHandoverVerifierCommandSchema = z.object({
   schemaVersion: z.literal(1).default(1),
   deliveryId: z.string().trim().min(2).max(120),
@@ -50,7 +53,7 @@ export const SetHandoverVerifierCommandSchema = z.object({
   expiresAt: z.string().datetime(),
   algorithmLabel: z.literal('DEMO_ONLY_PENDING_APPROVED_KDF').default('DEMO_ONLY_PENDING_APPROVED_KDF'),
   correlationId: z.string().trim().min(2).max(120).optional(),
-});
+}).strict();
 
 export const CanonicalEventEnvelopeSchema = z.object({
   event: z.enum([

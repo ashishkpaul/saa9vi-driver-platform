@@ -304,6 +304,37 @@ export async function pgExecuteCreateCommand(
       }
     }
 
+    // Guard against late create replays after 30-day command_inbox retention purge:
+    // deliveries.dispatch_request_id is permanently UNIQUE, so return 409 instead of a 500.
+    if (!existingCmd) {
+      const [permanentDelivery] = await tx
+        .select({ id: deliveriesTable.id })
+        .from(deliveriesTable)
+        .where(eq(deliveriesTable.dispatchRequestId, input.dispatchRequestId))
+        .limit(1);
+      if (permanentDelivery) {
+        await insertAuditTx(tx, {
+          actorId: 'svc_saa9vi_shipping',
+          actorRole: 'SERVICE',
+          action: 'IDEMPOTENCY_CONFLICT',
+          targetType: 'COMMAND',
+          targetId: input.dispatchRequestId,
+          reason: 'dispatchRequestId already exists in permanent delivery records past idempotency retention window',
+          correlationId: input.correlationId ?? input.dispatchRequestId,
+          summary: `Late create rejected for ${input.dispatchRequestId}: delivery already exists (${permanentDelivery.id}).`,
+          isOverride: false,
+          timestamp: nowIso,
+        });
+        return {
+          error: new DomainError(
+            409,
+            'IDEMPOTENCY_CONFLICT',
+            'dispatchRequestId already exists in permanent delivery records past the idempotency retention window.'
+          ),
+        };
+      }
+    }
+
     // Reserve command inbox row atomically to prevent concurrent duplicate creates
     const commandId = genId('cmd');
     const reserved = await tx
@@ -402,6 +433,13 @@ export async function pgExecuteCreateCommand(
       };
     }
 
+    // Temporary internal default for NOT NULL deliveries.provider_lane until PR 4 migrates the column nullable (DEC-107).
+    const internalProviderLane = 'LOCAL_FLEET_PARTNER';
+    const effectiveMaxDeliveryAttempts =
+      input.maxDeliveryAttempts !== undefined
+        ? Math.min(input.maxDeliveryAttempts, zone.maxDeliveryAttempts)
+        : zone.maxDeliveryAttempts;
+
     const deliveryId = genId('del');
     const history = [
       {
@@ -413,37 +451,53 @@ export async function pgExecuteCreateCommand(
       },
     ];
 
-    await tx.insert(deliveriesTable).values({
-      id: deliveryId,
-      dispatchRequestId: input.dispatchRequestId,
-      saa9viFulfillmentRef: input.saa9viFulfillmentRef,
-      channelId: input.channelId,
-      saa9viZoneId: input.saa9viZoneId,
-      operationalZoneId: zone.id,
-      providerLane: input.providerLane,
-      state: 'QUEUED',
-      distanceKm: input.distanceKm.toFixed(2),
-      pickupJson: input.pickup,
-      dropJson: input.drop,
-      dropMaskedAt: null,
-      dropPurgeScheduledAt: null,
-      acceptanceWindowExpiresAt: new Date(nowMs + input.acceptanceWindowMinutes * 60 * 1000),
-      constraintsNote: input.constraintsNote ?? null,
-      assignedDriverId: null,
-      assignedPartnerId: null,
-      currentVerifierGeneration: 0,
-      physicalAttemptCount: 0,
-      maxDeliveryAttempts: zone.maxDeliveryAttempts,
-      wrongCodeAttemptCount: 0,
-      handoverLockedUntil: null,
-      handoverVerifiedAt: null,
-      lastProximityOutcome: null,
-      overrideApplied: false,
-      lifecycleCursor: 1,
-      stateHistoryJson: history,
-      createdAt: nowDate,
-      updatedAt: nowDate,
-    });
+    try {
+      await tx.insert(deliveriesTable).values({
+        id: deliveryId,
+        dispatchRequestId: input.dispatchRequestId,
+        saa9viFulfillmentRef: input.saa9viFulfillmentRef,
+        channelId: input.channelId,
+        saa9viZoneId: input.saa9viZoneId,
+        operationalZoneId: zone.id,
+        providerLane: internalProviderLane,
+        state: 'QUEUED',
+        distanceKm: input.distanceKm.toFixed(2),
+        pickupJson: input.pickup,
+        dropJson: input.drop,
+        dropMaskedAt: null,
+        dropPurgeScheduledAt: null,
+        acceptanceWindowExpiresAt: new Date(nowMs + input.acceptanceWindowMinutes * 60 * 1000),
+        constraintsNote: input.constraintsNote ?? null,
+        assignedDriverId: null,
+        assignedPartnerId: null,
+        currentVerifierGeneration: 0,
+        physicalAttemptCount: 0,
+        maxDeliveryAttempts: effectiveMaxDeliveryAttempts,
+        wrongCodeAttemptCount: 0,
+        handoverLockedUntil: null,
+        handoverVerifiedAt: null,
+        lastProximityOutcome: null,
+        overrideApplied: false,
+        lifecycleCursor: 1,
+        stateHistoryJson: history,
+        createdAt: nowDate,
+        updatedAt: nowDate,
+      });
+    } catch (err) {
+      const pgCode =
+        (err as { code?: string; cause?: { code?: string } })?.code ??
+        (err as { cause?: { code?: string } })?.cause?.code;
+      if (pgCode === '23505') {
+        return {
+          error: new DomainError(
+            409,
+            'IDEMPOTENCY_CONFLICT',
+            'dispatchRequestId already exists in permanent delivery records.'
+          ),
+        };
+      }
+      throw err;
+    }
 
     await tx
       .update(commandInbox)
@@ -463,7 +517,7 @@ export async function pgExecuteCreateCommand(
       targetId: deliveryId,
       reason: `Signed create command for ${input.dispatchRequestId}`,
       correlationId: input.correlationId ?? commandId,
-      summary: `Accepted delivery ${deliveryId} in ${zone.code} (${input.providerLane}).`,
+      summary: `Accepted delivery ${deliveryId} in ${zone.code} (maxAttempts=${effectiveMaxDeliveryAttempts}).`,
       isOverride: false,
       timestamp: nowIso,
     });
@@ -704,7 +758,7 @@ export async function pgExecuteCancelCommand(
         'DELIVERY_CANCEL_REFUSED_V1',
         {
           reason: `Cannot cancel after state ${delivery.state}`,
-          proposedEventPendingContractFreeze: true,
+          finalRefusal: true,
         },
         nowIso
       );
@@ -728,7 +782,7 @@ export async function pgExecuteCancelCommand(
         deliveryId: delivery.id,
         state: delivery.state,
         outcome: 'CANCEL_REFUSED' as const,
-        policyNote: 'DELIVERY_CANCEL_REFUSED_V1 is proposed; confirm in frozen Stage 0 contract.',
+        policyNote: 'Cancellation refusal is final; DELIVERY_CANCEL_REFUSED_V1 emitted once per refused cancel (DEC-111).',
       },
     };
   });
@@ -768,32 +822,81 @@ export async function pgExecuteSetHandoverVerifierCommand(
     const commandId = genId('cmd');
     const idempotencyKey = `${input.deliveryId}:gen:${input.verifierGeneration}`;
 
-    if (input.verifierGeneration <= deliveryRow.currentVerifierGeneration) {
-      await tx
-        .insert(commandInbox)
-        .values({
-          commandId,
-          operation: 'setHandoverVerifier',
-          idempotencyKey,
-          requestHashSha256: requestHash,
-          signatureStatus,
-          receivedAt: nowDate,
-          processedAt: nowDate,
-          status: 'CONFLICT',
-          deliveryId: deliveryRow.id,
-          outcomeCode: 'STALE_VERIFIER_GENERATION',
-          errorMessage: `Received generation ${input.verifierGeneration} <= current ${deliveryRow.currentVerifierGeneration}`,
-          attempts: 1,
-        })
-        .onConflictDoUpdate({
-          target: [commandInbox.operation, commandInbox.idempotencyKey],
-          set: {
-            processedAt: nowDate,
-            status: 'CONFLICT',
-            outcomeCode: 'STALE_VERIFIER_GENERATION',
-            attempts: sql`${commandInbox.attempts} + 1`,
-          },
+    const [existingCmd] = await tx
+      .select()
+      .from(commandInbox)
+      .where(
+        and(eq(commandInbox.operation, 'setHandoverVerifier'), eq(commandInbox.idempotencyKey, idempotencyKey))
+      )
+      .limit(1);
+
+    if (existingCmd) {
+      if (existingCmd.requestHashSha256 !== requestHash) {
+        await insertAuditTx(tx, {
+          actorId: 'svc_saa9vi_shipping',
+          actorRole: 'SERVICE',
+          action: 'IDEMPOTENCY_CONFLICT',
+          targetType: 'COMMAND',
+          targetId: idempotencyKey,
+          reason: 'Reused verifier generation idempotency key with different request body hash',
+          correlationId: input.correlationId ?? commandId,
+          summary: `Verifier command rejected for ${idempotencyKey}: payload mismatch.`,
+          isOverride: false,
+          timestamp: nowIso,
         });
+        return {
+          error: new DomainError(
+            409,
+            'IDEMPOTENCY_CONFLICT',
+            'Verifier generation idempotency key was already used with a different request payload.'
+          ),
+        };
+      }
+
+      await tx
+        .update(commandInbox)
+        .set({
+          processedAt: nowDate,
+          attempts: sql`${commandInbox.attempts} + 1`,
+        })
+        .where(eq(commandInbox.commandId, existingCmd.commandId));
+
+      if (existingCmd.outcomeCode === 'VERIFIER_SET') {
+        return {
+          ok: {
+            idempotentReplay: true,
+            deliveryId: deliveryRow.id,
+            acceptedGeneration: input.verifierGeneration,
+            outcome: 'VERIFIER_SET' as const,
+            wrongCodeAttemptCountPreserved: deliveryRow.wrongCodeAttemptCount,
+          },
+        };
+      }
+
+      return {
+        error: new DomainError(
+          409,
+          'STALE_VERIFIER_GENERATION',
+          `Verifier generation ${input.verifierGeneration} must be strictly greater than current generation ${deliveryRow.currentVerifierGeneration}.`
+        ),
+      };
+    }
+
+    if (input.verifierGeneration <= deliveryRow.currentVerifierGeneration) {
+      await tx.insert(commandInbox).values({
+        commandId,
+        operation: 'setHandoverVerifier',
+        idempotencyKey,
+        requestHashSha256: requestHash,
+        signatureStatus,
+        receivedAt: nowDate,
+        processedAt: nowDate,
+        status: 'CONFLICT',
+        deliveryId: deliveryRow.id,
+        outcomeCode: 'STALE_VERIFIER_GENERATION',
+        errorMessage: `Received generation ${input.verifierGeneration} <= current ${deliveryRow.currentVerifierGeneration}`,
+        attempts: 1,
+      });
       return {
         error: new DomainError(
           409,
@@ -820,30 +923,19 @@ export async function pgExecuteSetHandoverVerifierCommand(
       .set({ currentVerifierGeneration: input.verifierGeneration, updatedAt: nowDate })
       .where(eq(deliveriesTable.id, deliveryRow.id));
 
-    await tx
-      .insert(commandInbox)
-      .values({
-        commandId,
-        operation: 'setHandoverVerifier',
-        idempotencyKey,
-        requestHashSha256: requestHash,
-        signatureStatus,
-        receivedAt: nowDate,
-        processedAt: nowDate,
-        status: 'PROCESSED',
-        deliveryId: deliveryRow.id,
-        outcomeCode: 'VERIFIER_SET',
-        attempts: 1,
-      })
-      .onConflictDoUpdate({
-        target: [commandInbox.operation, commandInbox.idempotencyKey],
-        set: {
-          processedAt: nowDate,
-          status: 'PROCESSED',
-          outcomeCode: 'VERIFIER_SET',
-          attempts: sql`${commandInbox.attempts} + 1`,
-        },
-      });
+    await tx.insert(commandInbox).values({
+      commandId,
+      operation: 'setHandoverVerifier',
+      idempotencyKey,
+      requestHashSha256: requestHash,
+      signatureStatus,
+      receivedAt: nowDate,
+      processedAt: nowDate,
+      status: 'PROCESSED',
+      deliveryId: deliveryRow.id,
+      outcomeCode: 'VERIFIER_SET',
+      attempts: 1,
+    });
 
     await insertAuditTx(tx, {
       actorId: 'svc_saa9vi_shipping',
@@ -860,6 +952,7 @@ export async function pgExecuteSetHandoverVerifierCommand(
 
     return {
       ok: {
+        idempotentReplay: false,
         deliveryId: deliveryRow.id,
         acceptedGeneration: input.verifierGeneration,
         outcome: 'VERIFIER_SET' as const,

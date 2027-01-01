@@ -53,7 +53,13 @@ import {
   rollbackSettingsToVersion,
   updateSettingsSection,
 } from '../server/modules/settings/service.ts';
-import { canTransition } from '../shared/stateMachine.ts';
+import { canTransition, EVENT_TO_SAA9VI_MAPPING } from '../shared/stateMachine.ts';
+import {
+  CancelDeliveryCommandSchema,
+  CanonicalEventEnvelopeSchema,
+  CreateDeliveryCommandSchema,
+  SetHandoverVerifierCommandSchema,
+} from '../shared/schemas.ts';
 
 function canonicalTestChecksum(value: unknown): string {
   const stringify = (v: unknown): string => {
@@ -130,7 +136,6 @@ test('Create command enforces idempotency, conflict detection, and 7km/zone defe
       channelId: 'ch_test',
       saa9viZoneId: 'sa9-dz-blr-central',
       pincode: '560038',
-      providerLane: 'LOCAL_HUB' as const,
       distanceKm: 4.2,
       pickup: {
         label: 'Hub',
@@ -149,6 +154,7 @@ test('Create command enforces idempotency, conflict detection, and 7km/zone defe
         coordSource: 'BUYER_PIN' as const,
       },
       acceptanceWindowMinutes: 15,
+      quoteRef: null,
     };
 
     const raw = JSON.stringify(basePayload);
@@ -165,6 +171,18 @@ test('Create command enforces idempotency, conflict detection, and 7km/zone defe
       (err: unknown) => err instanceof DomainError && err.code === 'IDEMPOTENCY_CONFLICT'
     );
 
+    // Simulate post-30-day command_inbox retention purge: permanent delivery still blocks duplicate with 409
+    store.runTransaction((db) => {
+      db.commandInbox = db.commandInbox.filter(
+        (c) => !(c.operation === 'create' && c.idempotencyKey === basePayload.dispatchRequestId)
+      );
+    });
+    assert.throws(
+      () => executeCreateCommand(store, basePayload, 'VALID', raw),
+      (err: unknown) =>
+        err instanceof DomainError && err.statusCode === 409 && err.code === 'IDEMPOTENCY_CONFLICT'
+    );
+
     // > 7 km refused with OUT_OF_RANGE
     const tooFar = { ...basePayload, dispatchRequestId: 'FUL-9002:1', distanceKm: 9.2 };
     assert.throws(
@@ -178,7 +196,107 @@ test('Create command enforces idempotency, conflict detection, and 7km/zone defe
       () => executeCreateCommand(store, badPin, 'VALID', JSON.stringify(badPin)),
       (err: unknown) => err instanceof DomainError && err.code === 'OUT_OF_RANGE'
     );
+
+    // maxDeliveryAttempts enforces min(request, zone) where zone default is 2
+    const lowerReq = { ...basePayload, dispatchRequestId: 'FUL-9004:1', maxDeliveryAttempts: 1 };
+    const lowerCreated = executeCreateCommand(store, lowerReq, 'VALID', JSON.stringify(lowerReq));
+    assert.equal(
+      store.read().deliveries.find((d) => d.id === lowerCreated.deliveryId)!.maxDeliveryAttempts,
+      1
+    );
+
+    const higherReq = { ...basePayload, dispatchRequestId: 'FUL-9005:1', maxDeliveryAttempts: 5 };
+    const higherCreated = executeCreateCommand(store, higherReq, 'VALID', JSON.stringify(higherReq));
+    const zoneMax = store
+      .read()
+      .zones.find((z) => z.id === store.read().deliveries.find((d) => d.id === higherCreated.deliveryId)!.operationalZoneId)!
+      .maxDeliveryAttempts;
+    assert.equal(
+      store.read().deliveries.find((d) => d.id === higherCreated.deliveryId)!.maxDeliveryAttempts,
+      zoneMax
+    );
   });
+});
+
+test('PR 2 schema strictness rejects unknown top-level/nested keys, enforces E.164 phones, and validates fixtures', () => {
+  const createFixture = JSON.parse(
+    fs.readFileSync(path.join(process.cwd(), 'docs/api/fixtures/create-delivery.request.json'), 'utf8')
+  );
+  const cancelFixture = JSON.parse(
+    fs.readFileSync(path.join(process.cwd(), 'docs/api/fixtures/cancel-delivery.request.json'), 'utf8')
+  );
+  const verifierFixture = JSON.parse(
+    fs.readFileSync(path.join(process.cwd(), 'docs/api/fixtures/set-handover-verifier.request.json'), 'utf8')
+  );
+  const assignedEventFixture = JSON.parse(
+    fs.readFileSync(path.join(process.cwd(), 'docs/api/fixtures/event-envelope.delivery-assigned-v1.json'), 'utf8')
+  );
+  const refusedEventFixture = JSON.parse(
+    fs.readFileSync(path.join(process.cwd(), 'docs/api/fixtures/event-envelope.delivery-cancel-refused-v1.json'), 'utf8')
+  );
+
+  assert.equal(CreateDeliveryCommandSchema.safeParse(createFixture).success, true);
+  assert.equal(CancelDeliveryCommandSchema.safeParse(cancelFixture).success, true);
+  assert.equal(SetHandoverVerifierCommandSchema.safeParse(verifierFixture).success, true);
+  assert.equal(CanonicalEventEnvelopeSchema.safeParse(assignedEventFixture).success, true);
+  assert.equal(CanonicalEventEnvelopeSchema.safeParse(refusedEventFixture).success, true);
+
+  // quoteRef accepts nullable string (DEC-108)
+  assert.equal(CreateDeliveryCommandSchema.safeParse({ ...createFixture, quoteRef: 'qt_reserved_1' }).success, true);
+
+  // Top-level unknown fields rejected (providerLane + legacy excluded fields)
+  for (const extra of [
+    { providerLane: 'LOCAL_FLEET_PARTNER' },
+    { orderId: 'ord_1' },
+    { itemCount: 2 },
+    { requestedAt: '2027-01-01T12:00:00.000Z' },
+  ]) {
+    assert.equal(CreateDeliveryCommandSchema.safeParse({ ...createFixture, ...extra }).success, false);
+  }
+
+  // Nested unknown fields rejected inside pickup, drop, and location
+  assert.equal(
+    CreateDeliveryCommandSchema.safeParse({
+      ...createFixture,
+      pickup: { ...createFixture.pickup, extraPickupField: 'nope' },
+    }).success,
+    false
+  );
+  assert.equal(
+    CreateDeliveryCommandSchema.safeParse({
+      ...createFixture,
+      drop: { ...createFixture.drop, extraDropField: 'nope' },
+    }).success,
+    false
+  );
+  assert.equal(
+    CreateDeliveryCommandSchema.safeParse({
+      ...createFixture,
+      drop: {
+        ...createFixture.drop,
+        location: { ...createFixture.drop.location, extraGeoField: 1 },
+      },
+    }).success,
+    false
+  );
+
+  // Phone must be strict E.164 only (no domestic normalization in Driver Platform)
+  for (const badPhone of ['9800002002', '09800002002', '919800002002']) {
+    assert.equal(
+      CreateDeliveryCommandSchema.safeParse({
+        ...createFixture,
+        drop: { ...createFixture.drop, phone: badPhone },
+      }).success,
+      false,
+      `Expected non-E.164 phone ${badPhone} to be rejected`
+    );
+  }
+
+  // EVENT_TO_SAA9VI_MAPPING reflects DEC-106 and DEC-111
+  const assignedMap = EVENT_TO_SAA9VI_MAPPING.find((e) => e.event === 'DELIVERY_ASSIGNED_V1')!;
+  assert.match(assignedMap.saa9viAction, /Does NOT set dispatchStatus=ACCEPTED/i);
+  const refusedMap = EVENT_TO_SAA9VI_MAPPING.find((e) => e.event === 'DELIVERY_CANCEL_REFUSED_V1')!;
+  assert.equal(refusedMap.status, 'BASELINE');
 });
 
 test('HMAC-SHA256 signing enforces skew limit and replay rejection', () => {
@@ -262,9 +380,9 @@ test('Handover verifier enforces generation monotonicity, lockout without reset,
   withTempStore((store) => {
     const db = store.read();
     const superAdmin = db.users.find((u) => u.id === 'usr_super')!;
-    const riderArjun = db.users.find((u) => u.id === 'usr_rider_arjun')!;
+    const riderMeera = db.users.find((u) => u.id === 'usr_rider_meera')!;
 
-    // Create fresh delivery and assign to Arjun
+    // Create fresh delivery and assign to Meera (approved fleet-partner driver matching PR 2 internal default until PR 4)
     const created = executeCreateCommand(
       store,
       {
@@ -274,7 +392,6 @@ test('Handover verifier enforces generation monotonicity, lockout without reset,
         channelId: 'ch_test',
         saa9viZoneId: 'sa9-dz-blr-central',
         pincode: '560038',
-        providerLane: 'LOCAL_HUB',
         distanceKm: 3.1,
         pickup: {
           label: 'Hub',
@@ -299,14 +416,14 @@ test('Handover verifier enforces generation monotonicity, lockout without reset,
     );
 
     dispatchOffersForDelivery(store, created.deliveryId, superAdmin);
-    const offer = store.read().offers.find((o) => o.deliveryId === created.deliveryId && o.driverId === 'drv_arjun')!;
-    respondToOffer(store, offer.id, 'ACCEPT', riderArjun);
-    confirmPickupAction(store, created.deliveryId, riderArjun);
-    markOutForDeliveryAction(store, created.deliveryId, riderArjun);
+    const offer = store.read().offers.find((o) => o.deliveryId === created.deliveryId && o.driverId === 'drv_meera')!;
+    respondToOffer(store, offer.id, 'ACCEPT', riderMeera);
+    confirmPickupAction(store, created.deliveryId, riderMeera);
+    markOutForDeliveryAction(store, created.deliveryId, riderMeera);
 
     // Missing verifier is PENDING and does NOT increment wrong-code counter
     assert.throws(
-      () => verifyHandoverAction(store, created.deliveryId, riderArjun, { code: '123456', riderLocation: null }),
+      () => verifyHandoverAction(store, created.deliveryId, riderMeera, { code: '123456', riderLocation: null }),
       (err: unknown) => err instanceof DomainError && err.code === 'VERIFIER_PENDING'
     );
     assert.equal(store.read().deliveries.find((d) => d.id === created.deliveryId)!.wrongCodeAttemptCount, 0);
@@ -314,44 +431,46 @@ test('Handover verifier enforces generation monotonicity, lockout without reset,
     // Set verifier generation 1
     const salt1 = crypto.randomBytes(16).toString('hex');
     const code1 = '654321';
-    executeSetHandoverVerifierCommand(
-      store,
-      {
-        schemaVersion: 1,
-        deliveryId: created.deliveryId,
-        verifierGeneration: 1,
-        saltHex: salt1,
-        verifierHex: computeDemoVerifierDigest(code1, salt1, created.deliveryId, 1),
-        expiresAt: new Date(Date.now() + 3600_000).toISOString(),
-        algorithmLabel: 'DEMO_ONLY_PENDING_APPROVED_KDF',
-      },
-      'VALID',
-      'ver-1'
-    );
+    const ver1Payload = {
+      schemaVersion: 1 as const,
+      deliveryId: created.deliveryId,
+      verifierGeneration: 1,
+      saltHex: salt1,
+      verifierHex: computeDemoVerifierDigest(code1, salt1, created.deliveryId, 1),
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      algorithmLabel: 'DEMO_ONLY_PENDING_APPROVED_KDF' as const,
+    };
+    const ver1First = executeSetHandoverVerifierCommand(store, ver1Payload, 'VALID', 'ver-1');
+    assert.equal(ver1First.idempotentReplay, false);
 
-    // Stale generation rejected
+    // Identical gen-1 retry replays 200 idempotently
+    const ver1Replay = executeSetHandoverVerifierCommand(store, ver1Payload, 'VALID', 'ver-1');
+    assert.equal(ver1Replay.idempotentReplay, true);
+    assert.equal(ver1Replay.acceptedGeneration, 1);
+
+    // Same gen-1 key with different payload hash -> 409 IDEMPOTENCY_CONFLICT (original hash preserved)
+    const ver1CmdBefore = store
+      .read()
+      .commandInbox.find((c) => c.operation === 'setHandoverVerifier' && c.idempotencyKey === `${created.deliveryId}:gen:1`)!;
+    assert.equal(ver1CmdBefore.attempts, 2);
     assert.throws(
       () =>
         executeSetHandoverVerifierCommand(
           store,
-          {
-            schemaVersion: 1,
-            deliveryId: created.deliveryId,
-            verifierGeneration: 1,
-            saltHex: salt1,
-            verifierHex: computeDemoVerifierDigest(code1, salt1, created.deliveryId, 1),
-            expiresAt: new Date(Date.now() + 3600_000).toISOString(),
-            algorithmLabel: 'DEMO_ONLY_PENDING_APPROVED_KDF',
-          },
+          ver1Payload,
           'VALID',
-          'ver-1-dup'
+          'ver-1-different-payload'
         ),
-      (err: unknown) => err instanceof DomainError && err.code === 'STALE_VERIFIER_GENERATION'
+      (err: unknown) => err instanceof DomainError && err.statusCode === 409 && err.code === 'IDEMPOTENCY_CONFLICT'
     );
+    const ver1CmdAfter = store
+      .read()
+      .commandInbox.find((c) => c.operation === 'setHandoverVerifier' && c.idempotencyKey === `${created.deliveryId}:gen:1`)!;
+    assert.equal(ver1CmdAfter.requestHashSha256, ver1CmdBefore.requestHashSha256);
 
     // Wrong attempts 1..2
-    assert.throws(() => verifyHandoverAction(store, created.deliveryId, riderArjun, { code: '000000', riderLocation: null }));
-    assert.throws(() => verifyHandoverAction(store, created.deliveryId, riderArjun, { code: '000001', riderLocation: null }));
+    assert.throws(() => verifyHandoverAction(store, created.deliveryId, riderMeera, { code: '000000', riderLocation: null }));
+    assert.throws(() => verifyHandoverAction(store, created.deliveryId, riderMeera, { code: '000001', riderLocation: null }));
 
     // Resending generation 2 MUST NOT reset wrongCodeAttemptCount
     const salt2 = crypto.randomBytes(16).toString('hex');
@@ -372,10 +491,23 @@ test('Handover verifier enforces generation monotonicity, lockout without reset,
     );
     assert.equal(store.read().deliveries.find((d) => d.id === created.deliveryId)!.wrongCodeAttemptCount, 2);
 
+    // Strictly lower generation (gen 1 when gen 2 is active and gen 1 has no matching inbox key) -> 409 STALE_VERIFIER_GENERATION
+    store.runTransaction((txDb) => {
+      txDb.commandInbox = txDb.commandInbox.filter(
+        (c) => !(c.operation === 'setHandoverVerifier' && c.idempotencyKey === `${created.deliveryId}:gen:1`)
+      );
+    });
+    assert.throws(
+      () => executeSetHandoverVerifierCommand(store, ver1Payload, 'VALID', 'ver-1-stale'),
+      (err: unknown) =>
+        err instanceof DomainError && err.statusCode === 409 && err.code === 'STALE_VERIFIER_GENERATION'
+    );
+    assert.equal(store.read().deliveries.find((d) => d.id === created.deliveryId)!.wrongCodeAttemptCount, 2);
+
     // Proximity block on BUYER_PIN > 250m
     assert.throws(
       () =>
-        verifyHandoverAction(store, created.deliveryId, riderArjun, {
+        verifyHandoverAction(store, created.deliveryId, riderMeera, {
           code: code2,
           riderLocation: { lat: 12.985, lng: 77.655, accuracyM: 12 },
         }),
@@ -383,7 +515,7 @@ test('Handover verifier enforces generation monotonicity, lockout without reset,
     );
 
     // Valid code within 250m completes handover
-    const done = verifyHandoverAction(store, created.deliveryId, riderArjun, {
+    const done = verifyHandoverAction(store, created.deliveryId, riderMeera, {
       code: code2,
       riderLocation: { lat: 12.9721, lng: 77.6411, accuracyM: 12 },
     });

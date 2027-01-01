@@ -25,14 +25,19 @@
 
 ## 2. Service Operations (Wire Names per `DEC-109`)
 
-All four operations remain gated behind `503 LIVE_INTEGRATION_DISABLED` until contract freeze and explicit owner cutover approval.
+All four operations remain gated behind `503 LIVE_INTEGRATION_DISABLED` until contract freeze and explicit owner cutover approval. *(All four route paths below match `server/app.ts` lines 652–713.)*
 
 | Operation | Method & Route | Success Status | Idempotency Key & Conflict Rule (`DEC-111`) |
 |---|---|---|---|
-| `create` | `POST /api/integration/v1/deliveries` | `202 Accepted` (new), `200 OK` (idempotent replay) | `dispatchRequestId` (permanently `UNIQUE` on `deliveries.dispatch_request_id`!). Matching payload hash replays `200`; mismatched payload hash returns `409 IDEMPOTENCY_CONFLICT`. |
-| `cancel` | `POST /api/integration/v1/deliveries/cancel` | `200 OK` | `cancel:${dispatchRequestId}`. Matching payload hash replays `200` with `idempotentReplay: true` (no duplicate events); mismatched payload hash returns `409 IDEMPOTENCY_CONFLICT`. |
-| `setHandoverVerifier` | `POST /api/integration/v1/handover-verifiers` | `200 OK` | `${deliveryId}:gen:${verifierGeneration}`. **Approved replay rule:** identical payload hash returns `200` idempotent replay; mismatched payload hash returns `409 IDEMPOTENCY_CONFLICT`; strictly lower generation returns `409 STALE_VERIFIER_GENERATION`. Never resets wrong-code counter or lockout. |
+| `create` | `POST /api/integration/v1/deliveries` | `202 Accepted` (new), `200 OK` (idempotent replay) | `dispatchRequestId` (permanently `UNIQUE` on `deliveries.dispatch_request_id`!). Matching payload hash replays `200`; mismatched payload hash returns `409 IDEMPOTENCY_CONFLICT`. **After 30-day inbox retention**, a late `create` replay finds the permanent delivery row and returns a clear `409 IDEMPOTENCY_CONFLICT` (never a `500`). |
+| `cancel` | `POST /api/integration/v1/deliveries/cancel` | `200 OK` | `cancel:${dispatchRequestId}` — **one-shot per `dispatchRequestId`**. Matching payload hash replays `200` with `idempotentReplay: true` (no duplicate events); mismatched payload hash returns `409 IDEMPOTENCY_CONFLICT`. A **`CANCEL_REFUSED` (`DELIVERY_CANCEL_REFUSED_V1`) outcome is final** (matching `ADR-017 §8 item 8`), so a later cancel with different content gets `409`, not a second attempt. |
+| `setHandoverVerifier` | `POST /api/integration/v1/handover-verifiers` | `200 OK` | `${deliveryId}:gen:${verifierGeneration}`. **Approved replay rule:** identical payload hash returns `200` idempotent replay (`idempotentReplay: true`); mismatched payload hash returns `409 IDEMPOTENCY_CONFLICT`; strictly lower generation returns `409 STALE_VERIFIER_GENERATION`. Never resets wrong-code counter or lockout. |
 | `read` | `GET /api/integration/v1/deliveries/:ref` | `200 OK` | Read-only summary (`deliveryId`, `dispatchRequestId`, `channelId`, `state`, `lifecycleCursor`, counters, evidence refs). Never exposes buyer address/phone dump, plaintext code, or verifier digest. |
+
+### Payload Hash & Retry Rule
+
+- Idempotency payload-hash comparison (`requestHashSha256`) uses the SHA-256 hex digest of the **exact raw HTTP request body**.
+- **Retry requirement:** Saa9vi Shipping must persist and resend the **byte-identical stored body** on every retry (no regenerated timestamps, correlation IDs, or re-serialized key order). If Security/Saa9vi prefer canonical JSON field hashing instead of raw-body hashing, pin that choice before freezing `CONTRACT-v1.md`.
 
 ### Create Receipt Semantics (`DEC-106`, `DEC-111`)
 
@@ -46,7 +51,9 @@ All four operations remain gated behind `503 LIVE_INTEGRATION_DISABLED` until co
 ### Create Request Candidate Fields (`schemaVersion: 1`)
 
 - **Strict validation (`DEC-111`):** Reject unknown fields at the top level **and** inside nested `pickup`, `drop`, and `location` objects (`z.strict()`). New fields are introduced only by bumping `schemaVersion`.
-- **`providerLane`:** **Removed** from the cross-repository wire contract (`DEC-107`). *(Database column deprecation/migration in `deliveries.provider_lane` is handled separately in PR 4.)*
+- **Deliberately excluded legacy fields (C2b must drop):** `orderId`, `itemCount`, and `requestedAt` (present in Saa9vi's earlier provisional builder) are **not** part of v1 and are rejected by `.strict()` validation.
+- **`providerLane`:** **Removed** from the cross-repository wire contract (`DEC-107`) and rejected by `.strict()`. *(Until PR 4 makes `deliveries.provider_lane` nullable, the Driver Platform writes `'LOCAL_FLEET_PARTNER'` internally on create.)*
+- **`saa9viZoneId`:** Holds the **same value** (the Saa9vi zone code) as `saa9viDispatchZoneRef` on Driver Platform's `OperationalZone` (§8).
 - **`quoteRef`:** Optional nullable `string | null`, reserved and unused in v1 (`DEC-108`).
 - **`maxDeliveryAttempts`:** Optional positive integer on request (`DEC-110`). Effective limit is `min(request.maxDeliveryAttempts, zone.maxDeliveryAttempts)`; when omitted, `zone.maxDeliveryAttempts` applies.
 - **Prefixed opaque IDs (`DEC-110`):** Keep `min(2).max(120)` on `saa9viFulfillmentRef` and `channelId`; Saa9vi sends prefixed opaque strings (e.g., `ful_<id>`, `ch_<token>`), never raw internal database IDs.
@@ -73,11 +80,12 @@ All four operations remain gated behind `503 LIVE_INTEGRATION_DISABLED` until co
 
 ## 5. Handover Verifier — DRAFT (Pending Security Confirmation & Partner #1 Call)
 
-- **Plaintext code is never sent to or stored by the Driver Platform**, and riders never receive it.
+- **Plaintext code is never received from Saa9vi and never stored** by the Driver Platform (the Driver Platform receives it only ephemerally in memory when the rider enters it for verification). Riders never receive the expected code.
 - **Approved invariants:** Strictly increasing `(deliveryId, verifierGeneration)` for new codes, single use, expiry, constant-time comparison, delivery-wide wrong-code counter and lockout (default 5 tries / 15 min), and **never resetting counters or lockouts on resend**.
-- **Critical Security gap to close before freeze:** A 6-digit numeric code has only `1,000,000` possibilities, so a slow hash alone (`scrypt`) **can still be brute-forced offline if the database leaks**.
-  - **Required direction:** Use a **server-side peppered HMAC** (pepper held **outside** the database in secret manager/KMS), on top of or alongside a memory-hard KDF (`scrypt`), with versioned `algorithmLabel` and pepper rotation.
-  - **Do not implement PR 3** until Security confirms the exact construction, byte encoding, and rotation protocol.
+- **Critical Security gaps to close before freeze (BLOCK PR 3):**
+  1. **Offline brute-force protection:** A 6-digit numeric code has only `1,000,000` possibilities, so a slow hash alone (`scrypt`) **can still be brute-forced offline if the database leaks**. Require a **server-side secret/pepper held outside the database** (HMAC with secret manager/KMS secret, optionally paired with a memory-hard KDF), with versioned `algorithmLabel`.
+  2. **Key custody & sharing (undefined — blocks PR 3):** `ADR-017 §8.1` has Saa9vi compute an HMAC using a per-delivery salt and a server-side secret, and the Driver Platform must recompute it when the rider enters the code — meaning **both sides must share the secret** (unless the architecture switches to an asymmetric/remote check). Security must define: who owns the secret, how it is provisioned/shared between Saa9vi and Driver Platform, how rotation works without breaking active deliveries, and the **exact byte layout** binding `salt`, `deliveryId`, and `verifierGeneration` (note: the existing demo helper derives a key from `deliveryId` and `verifierGeneration` only).
+- **Do not implement PR 3** until Security closes both items above.
 - **Partner #1 dependency:** Provisional default is Saa9vi-owned OTP (`ADR-017`). If Pilot Partner #1 requires generating its own OTP via API, amend this section before freezing.
 
 ---
@@ -116,7 +124,7 @@ All four operations remain gated behind `503 LIVE_INTEGRATION_DISABLED` until co
 
 1. Update and approve the commercial zone in `edu-commerce` (source of truth).
 2. Mirror the matching `pincodes`, `localDistanceCapKm` (`<= 7 km`), `maxDeliveryAttempts`, and `enabled` flag in Driver Platform's `OperationalZone`.
-3. Verify the `saa9viDispatchZoneRef` link matches and record the change reason in audit logs on both sides.
+3. Verify `OperationalZone.saa9viDispatchZoneRef` matches the **same Saa9vi zone code** sent as `saa9viZoneId` in `create` requests (§3), and record the change reason in audit logs on both sides.
 4. Confirm at least one active, approved fleet partner and eligible drivers cover the zone before enabling commercial traffic.
 5. Re-run the zone serviceability sanity check and record sign-off date and operator name.
 
@@ -127,7 +135,7 @@ All four operations remain gated behind `503 LIVE_INTEGRATION_DISABLED` until co
 1. Pilot Partner #1 call answers (Rider PWA vs. API, OTP ownership, live GPS/webhooks, rate card/SLA/distance/cancel cutoff).
 2. Saa9vi decision on domestic phone normalization to E.164 (`+91`, `0`-prefix, and bare `91`-prefix rules).
 3. Security confirmation on HMAC-SHA256 query-string/body-digest canonical string and separate outbound/inbound keys (§4).
-4. Security confirmation on peppered handover-verifier construction and rotation (§5).
+4. Security confirmation on handover-verifier **key custody/sharing/rotation**, peppered HMAC/KDF construction, and exact byte layout binding salt, `deliveryId`, and `verifierGeneration` (§5 — **blocks PR 3**).
 5. Owner ratification of `docs/adr/ADR-001-boundary.md` (`DP-01`).
 6. Operations staffing confirmation for `SUPERVISED_SINGLE_PARTNER` mode vs. waiting for automated dispatch (PR 5).
 7. Legal (`DP-10`, coordinate source, retention/masking), Finance (`ADR-018` cap), and `ADR-011` return workflow (`DP-09`).

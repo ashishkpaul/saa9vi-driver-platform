@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "deliveryId": "del_example01",
+  "verifierGeneration": 1,
+  "saltHex": "0123456789abcdef0123456789abcdef",
+  "verifierHex": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "expiresAt": "2027-01-01T18:00:00.000Z",
+  "algorithmLabel": "DEMO_ONLY_PENDING_APPROVED_KDF",
+  "correlationId": "corr_example_verifier_001"
+}

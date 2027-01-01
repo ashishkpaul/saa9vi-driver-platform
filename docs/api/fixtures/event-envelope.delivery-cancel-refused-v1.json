@@ -1,0 +1,13 @@
+{
+  "event": "DELIVERY_CANCEL_REFUSED_V1",
+  "version": 1,
+  "eventId": "22222222-2222-4222-8222-222222222222",
+  "timestamp": "2027-01-01T12:25:00.000Z",
+  "dispatchRequestId": "dr_01950f4b-8a22-7c10-9f0e-4b1d2e3f4a5b",
+  "deliveryId": "del_example01",
+  "channelId": "ch_pilot_blr_01",
+  "payload": {
+    "reason": "Cannot cancel after state PICKED_UP",
+    "finalRefusal": true
+  }
+}

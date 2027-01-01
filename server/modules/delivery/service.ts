@@ -214,6 +214,29 @@ export function executeCreateCommand(
           },
         };
       }
+    } else {
+      const permanentDelivery = db.deliveries.find((d) => d.dispatchRequestId === input.dispatchRequestId);
+      if (permanentDelivery) {
+        appendAudit(db, {
+          actorId: 'svc_saa9vi_shipping',
+          actorRole: 'SERVICE',
+          action: 'IDEMPOTENCY_CONFLICT',
+          targetType: 'COMMAND',
+          targetId: input.dispatchRequestId,
+          reason: 'dispatchRequestId already exists in permanent delivery records past idempotency retention window',
+          correlationId: input.correlationId ?? input.dispatchRequestId,
+          summary: `Late create rejected for ${input.dispatchRequestId}: delivery already exists (${permanentDelivery.id}).`,
+          isOverride: false,
+          timestamp: nowIso,
+        });
+        return {
+          error: new DomainError(
+            409,
+            'IDEMPOTENCY_CONFLICT',
+            'dispatchRequestId already exists in permanent delivery records past the idempotency retention window.'
+          ),
+        };
+      }
     }
 
     // Durable command inbox entry recorded BEFORE processing
@@ -261,6 +284,13 @@ export function executeCreateCommand(
       };
     }
 
+    // Temporary internal default for NOT NULL deliveries.provider_lane until PR 4 migrates the column nullable (DEC-107).
+    const internalProviderLane = 'LOCAL_FLEET_PARTNER' as const;
+    const effectiveMaxDeliveryAttempts =
+      input.maxDeliveryAttempts !== undefined
+        ? Math.min(input.maxDeliveryAttempts, zone.maxDeliveryAttempts)
+        : zone.maxDeliveryAttempts;
+
     const deliveryId = genId('del');
     const delivery: Delivery = {
       id: deliveryId,
@@ -269,7 +299,7 @@ export function executeCreateCommand(
       channelId: input.channelId,
       saa9viZoneId: input.saa9viZoneId,
       operationalZoneId: zone.id,
-      providerLane: input.providerLane,
+      providerLane: internalProviderLane,
       state: 'QUEUED',
       distanceKm: input.distanceKm,
       pickup: input.pickup,
@@ -282,7 +312,7 @@ export function executeCreateCommand(
       assignedPartnerId: null,
       currentVerifierGeneration: 0,
       physicalAttemptCount: 0,
-      maxDeliveryAttempts: zone.maxDeliveryAttempts,
+      maxDeliveryAttempts: effectiveMaxDeliveryAttempts,
       wrongCodeAttemptCount: 0,
       handoverLockedUntil: null,
       handoverVerifiedAt: null,
@@ -318,7 +348,7 @@ export function executeCreateCommand(
       targetId: deliveryId,
       reason: `Signed create command for ${input.dispatchRequestId}`,
       correlationId: input.correlationId ?? commandId,
-      summary: `Accepted delivery ${deliveryId} in ${zone.code} (${input.providerLane}).`,
+      summary: `Accepted delivery ${deliveryId} in ${zone.code} (maxAttempts=${effectiveMaxDeliveryAttempts}).`,
       isOverride: false,
       timestamp: nowIso,
     });
@@ -520,7 +550,7 @@ export function executeCancelCommand(
         'DELIVERY_CANCEL_REFUSED_V1',
         {
           reason: `Cannot cancel after state ${delivery.state}`,
-          proposedEventPendingContractFreeze: true,
+          finalRefusal: true,
         },
         nowIso
       );
@@ -544,7 +574,7 @@ export function executeCancelCommand(
         deliveryId: delivery.id,
         state: delivery.state,
         outcome: 'CANCEL_REFUSED' as const,
-        policyNote: 'DELIVERY_CANCEL_REFUSED_V1 is proposed; confirm in frozen Stage 0 contract.',
+        policyNote: 'Cancellation refusal is final; DELIVERY_CANCEL_REFUSED_V1 emitted once per refused cancel (DEC-111).',
       },
     };
   });
@@ -564,6 +594,7 @@ export function executeSetHandoverVerifierCommand(
     throw new DomainError(400, 'INVALID_VERIFIER_PAYLOAD', parsed.error.issues.map((i) => i.message).join('; '));
   }
   const input = parsed.data;
+  const requestHash = sha256Hex(rawBodyForHash);
   const nowIso = new Date().toISOString();
 
   const txResult = store.runTransaction((db) => {
@@ -573,12 +604,64 @@ export function executeSetHandoverVerifierCommand(
     }
 
     const commandId = genId('cmd');
+    const idempotencyKey = `${input.deliveryId}:gen:${input.verifierGeneration}`;
+    const existingCmd = db.commandInbox.find(
+      (c) => c.operation === 'setHandoverVerifier' && c.idempotencyKey === idempotencyKey
+    );
+
+    if (existingCmd) {
+      if (existingCmd.requestHashSha256 !== requestHash) {
+        appendAudit(db, {
+          actorId: 'svc_saa9vi_shipping',
+          actorRole: 'SERVICE',
+          action: 'IDEMPOTENCY_CONFLICT',
+          targetType: 'COMMAND',
+          targetId: idempotencyKey,
+          reason: 'Reused verifier generation idempotency key with different request body hash',
+          correlationId: input.correlationId ?? commandId,
+          summary: `Verifier command rejected for ${idempotencyKey}: payload mismatch.`,
+          isOverride: false,
+          timestamp: nowIso,
+        });
+        return {
+          error: new DomainError(
+            409,
+            'IDEMPOTENCY_CONFLICT',
+            'Verifier generation idempotency key was already used with a different request payload.'
+          ),
+        };
+      }
+
+      existingCmd.attempts += 1;
+      existingCmd.processedAt = nowIso;
+
+      if (existingCmd.outcomeCode === 'VERIFIER_SET') {
+        return {
+          ok: {
+            idempotentReplay: true,
+            deliveryId: delivery.id,
+            acceptedGeneration: input.verifierGeneration,
+            outcome: 'VERIFIER_SET' as const,
+            wrongCodeAttemptCountPreserved: delivery.wrongCodeAttemptCount,
+          },
+        };
+      }
+
+      return {
+        error: new DomainError(
+          409,
+          'STALE_VERIFIER_GENERATION',
+          `Verifier generation ${input.verifierGeneration} must be strictly greater than current generation ${delivery.currentVerifierGeneration}.`
+        ),
+      };
+    }
+
     if (input.verifierGeneration <= delivery.currentVerifierGeneration) {
       db.commandInbox.unshift({
         commandId,
         operation: 'setHandoverVerifier',
-        idempotencyKey: `${input.deliveryId}:gen:${input.verifierGeneration}`,
-        requestHashSha256: sha256Hex(rawBodyForHash),
+        idempotencyKey,
+        requestHashSha256: requestHash,
         signatureStatus,
         receivedAt: nowIso,
         processedAt: nowIso,
@@ -616,8 +699,8 @@ export function executeSetHandoverVerifierCommand(
     db.commandInbox.unshift({
       commandId,
       operation: 'setHandoverVerifier',
-      idempotencyKey: `${input.deliveryId}:gen:${input.verifierGeneration}`,
-      requestHashSha256: sha256Hex(rawBodyForHash),
+      idempotencyKey,
+      requestHashSha256: requestHash,
       signatureStatus,
       receivedAt: nowIso,
       processedAt: nowIso,
@@ -642,6 +725,7 @@ export function executeSetHandoverVerifierCommand(
 
     return {
       ok: {
+        idempotentReplay: false,
         deliveryId: delivery.id,
         acceptedGeneration: input.verifierGeneration,
         outcome: 'VERIFIER_SET' as const,

@@ -1,0 +1,6 @@
+{
+  "schemaVersion": 1,
+  "dispatchRequestId": "dr_01950f4b-8a22-7c10-9f0e-4b1d2e3f4a5b",
+  "reason": "Buyer cancelled before pickup",
+  "correlationId": "corr_example_cancel_001"
+}

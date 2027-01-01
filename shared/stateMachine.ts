@@ -53,7 +53,8 @@ export const EVENT_TO_SAA9VI_MAPPING: readonly EventMappingInfo[] = [
   {
     event: 'DELIVERY_ASSIGNED_V1',
     status: 'BASELINE',
-    saa9viAction: 'Record dispatchStatus=ACCEPTED and tracking reference. No Fulfillment transition.',
+    saa9viAction:
+      'Evidence/tracking only. Does NOT set dispatchStatus=ACCEPTED (durable receipt comes from create 202/200). No Fulfillment transition.',
   },
   {
     event: 'DELIVERY_PICKUP_CONFIRMED_V1',
@@ -90,12 +91,14 @@ export const EVENT_TO_SAA9VI_MAPPING: readonly EventMappingInfo[] = [
   {
     event: 'DELIVERY_CANCELLED_V1',
     status: 'BASELINE',
-    saa9viAction: 'Subject to formal ADR-017 amendment, Saa9vi may transition Pending to Cancelled.',
+    saa9viAction:
+      'Matches accepted ADR-017 §8 item 8 direction (pending formal DP-01/DP-02 sign-off on this side); Saa9vi may transition Pending to Cancelled.',
   },
   {
     event: 'DELIVERY_CANCEL_REFUSED_V1',
-    status: 'PROPOSED',
-    saa9viAction: 'Proposed event — confirm in frozen contract. Record refusal; no Fulfillment cancellation.',
+    status: 'BASELINE',
+    saa9viAction:
+      'Canonical v1 event (DEC-111). Emitted once per refused cancel command; refusal is final. No Fulfillment cancellation.',
   },
 ];
 

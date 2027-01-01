@@ -60,7 +60,7 @@ export function deliverEventToFakeSaa9viShipping(
   switch (envelope.event) {
     case 'DELIVERY_ASSIGNED_V1':
       rec.lastKnownDriverState = 'ACCEPTED';
-      rec.note = 'Recorded dispatchStatus=ACCEPTED (no Fulfillment transition).';
+      rec.note = 'Recorded rider assignment evidence only (no dispatchStatus change; no Fulfillment transition).';
       break;
     case 'DELIVERY_PICKUP_CONFIRMED_V1':
       rec.lastKnownDriverState = 'PICKED_UP';
@@ -163,7 +163,6 @@ export function simulateCreateDispatchFromFakeShipping(store: LocalDurableStore,
   const randomFul = `FUL-${Math.floor(8500 + Math.random() * 1400)}`;
   const pincode = params?.pincode ?? '560038';
   const distanceKm = params?.distanceKm ?? 3.6;
-  const providerLane = params?.lane ?? 'LOCAL_HUB';
 
   const payload = {
     schemaVersion: 1 as const,
@@ -172,7 +171,6 @@ export function simulateCreateDispatchFromFakeShipping(store: LocalDurableStore,
     channelId: 'ch_demo_local_seller',
     saa9viZoneId: pincode.startsWith('411') ? 'sa9-dz-pnq-west' : 'sa9-dz-blr-central',
     pincode,
-    providerLane,
     distanceKm,
     pickup: {
       label: 'Demo Academic Hub',

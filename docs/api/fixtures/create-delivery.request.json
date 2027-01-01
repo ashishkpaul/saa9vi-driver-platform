@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "dispatchRequestId": "dr_01950f4b-8a22-7c10-9f0e-4b1d2e3f4a5b",
+  "saa9viFulfillmentRef": "ful_01950f4b8a22",
+  "channelId": "ch_pilot_blr_01",
+  "saa9viZoneId": "sa9-dz-blr-central",
+  "pincode": "560038",
+  "distanceKm": 3.4,
+  "pickup": {
+    "label": "Example Book Store",
+    "phone": "+919800001001",
+    "addressLine": "18 MG Road, Bengaluru",
+    "pincode": "560001",
+    "location": {
+      "lat": 12.9756,
+      "lng": 77.6066,
+      "accuracyM": 16
+    },
+    "coordSource": "GEOCODED"
+  },
+  "drop": {
+    "label": "Example Recipient",
+    "phone": "+919800002002",
+    "addressLine": "100 Feet Road, Indiranagar, Bengaluru",
+    "pincode": "560038",
+    "location": {
+      "lat": 12.9718,
+      "lng": 77.6411,
+      "accuracyM": 12
+    },
+    "coordSource": "BUYER_PIN"
+  },
+  "acceptanceWindowMinutes": 15,
+  "maxDeliveryAttempts": 2,
+  "quoteRef": null,
+  "constraintsNote": "Candidate v1 fixture only (not frozen).",
+  "correlationId": "corr_example_create_001"
+}

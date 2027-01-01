@@ -447,7 +447,7 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
 
     const contact = {
       label: 'Test Contact',
-      phone: '9999990000',
+      phone: '+919999990000',
       addressLine: '123 Test St',
       pincode: '560001',
       location: { lat: 12.97, lng: 77.6, accuracyM: 10 },
@@ -1157,11 +1157,10 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
         channelId: 'ch_test',
         saa9viZoneId: 'sz_a',
         pincode: '560001',
-        providerLane: 'LOCAL_FLEET_PARTNER' as const,
         distanceKm: 3.4,
         pickup: {
           label: 'Pickup Hub',
-          phone: '9999990001',
+          phone: '+919999990001',
           addressLine: '1 Hub Road',
           pincode: '560001',
           location: { lat: 12.97, lng: 77.6, accuracyM: 10 },
@@ -1169,7 +1168,7 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
         },
         drop: {
           label: 'Buyer Home',
-          phone: '9876543210',
+          phone: '+919876543210',
           addressLine: '42 Secret Buyer Lane',
           pincode: '560001',
           location: { lat: 12.975, lng: 77.605, accuracyM: 12 },
@@ -1212,7 +1211,7 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
       assert.equal(accepted.body.idempotentReplay, false);
       const createdDeliveryId = String(accepted.body.deliveryId);
       createdIntegrationDeliveryIds.push(createdDeliveryId);
-      createdCommandIdempotencyKeys.push(`${createdDeliveryId}:gen:1`);
+      createdCommandIdempotencyKeys.push(`${createdDeliveryId}:gen:1`, `${createdDeliveryId}:gen:2`);
 
       // 3. Leading-zero timestamp replay bypass blocked
       const leadingZeroReplay = await signedPost(
@@ -1252,7 +1251,8 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
       assert.equal(farRes2.status, 422);
       assert.equal(farRes2.body.error.code, 'OUT_OF_RANGE');
 
-      // 7. Handover verifier gen 1 accepted, stale gen 1 rejected while preserving wrongCodeAttemptCount
+      // 7. Handover verifier gen 1 accepted, exact replay returns 200 idempotentReplay,
+      //    mismatched gen 1 returns 409 IDEMPOTENCY_CONFLICT, and strictly lower gen returns 409 STALE_VERIFIER_GENERATION
       await db
         .update(deliveries)
         .set({ wrongCodeAttemptCount: 2 })
@@ -1268,12 +1268,39 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
       };
       const verOk = await signedPost('/api/integration/v1/handover-verifiers', verifierPayload);
       assert.equal(verOk.status, 200);
+      assert.equal(verOk.body.idempotentReplay, false);
       assert.equal(verOk.body.acceptedGeneration, 1);
       assert.equal(verOk.body.wrongCodeAttemptCountPreserved, 2);
 
+      const verReplay = await signedPost('/api/integration/v1/handover-verifiers', verifierPayload);
+      assert.equal(verReplay.status, 200);
+      assert.equal(verReplay.body.idempotentReplay, true);
+      assert.equal(verReplay.body.acceptedGeneration, 1);
+      assert.equal(verReplay.body.wrongCodeAttemptCountPreserved, 2);
+
+      const verConflict = await signedPost('/api/integration/v1/handover-verifiers', {
+        ...verifierPayload,
+        verifierHex: crypto.randomBytes(32).toString('hex'),
+      });
+      assert.equal(verConflict.status, 409);
+      assert.equal(verConflict.body.error.code, 'IDEMPOTENCY_CONFLICT');
+
+      // Advance to gen 2, delete gen-1 inbox record, verify strictly lower gen 1 -> 409 STALE_VERIFIER_GENERATION
+      const ver2 = await signedPost('/api/integration/v1/handover-verifiers', {
+        ...verifierPayload,
+        verifierGeneration: 2,
+        saltHex: crypto.randomBytes(16).toString('hex'),
+        verifierHex: crypto.randomBytes(32).toString('hex'),
+      });
+      assert.equal(ver2.status, 200);
+      assert.equal(ver2.body.wrongCodeAttemptCountPreserved, 2);
+      await db
+        .delete(commandInbox)
+        .where(eq(commandInbox.idempotencyKey, `${createdDeliveryId}:gen:1`));
       const verStale = await signedPost('/api/integration/v1/handover-verifiers', verifierPayload);
       assert.equal(verStale.status, 409);
       assert.equal(verStale.body.error.code, 'STALE_VERIFIER_GENERATION');
+
       const [afterStale] = await db
         .select()
         .from(deliveries)
