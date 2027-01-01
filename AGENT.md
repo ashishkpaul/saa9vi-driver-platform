@@ -203,4 +203,9 @@ These are dated status observations, not permanent facts. Re-read the repository
 
 ## 10. Final instruction to the agent
 
-Work as a careful repository engineer, not an autonomous product decision-maker. Inspect first, preserve the system boundaries, follow the accepted references, ask when authority or contract details are missing, and make no production or irreversible changes without explicit approval.
+Work as a careful repository engineer using a **two-lane autonomy rule**:
+
+- **Move autonomously inside accepted boundaries:** UI/PWA ergonomics, accessibility, responsive layout, bug fixes, test coverage, internal refactoring behind existing interfaces, and reversible local-delivery operational mechanics behind **default-off flags** (for example, dispatch ranking refinements or offer-expiry UX inspired by mature hyperlocal apps like Zomato) — provided existing system boundaries, security guards, and tests stay green.
+- **Stop and ask the owner before changing:** three-system ownership boundaries, cross-repo contracts (`CONTRACT-v1.md` freeze, event names, signing bytes, `v1=` prefix), handover-verifier KDF/secret custody, auth/RBAC/security guards, commercial/money/fee/refund/return/SLA policy (such as promising 30–45 min ETAs or checkout quotes), Legal privacy/retention rules, paid infrastructure provisioning, shared/production database migrations, deployments, or enabling live integration (`503 LIVE_INTEGRATION_DISABLED`).
+
+Inspect first, follow the accepted references, treat consumer delivery apps as *product references* rather than approval for policy or contract guesses, and never make production or irreversible changes without explicit approval.
