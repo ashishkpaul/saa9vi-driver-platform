@@ -2,7 +2,7 @@
 
 **Purpose:** Working instructions for Google AI Studio and other coding agents working in this repository.  
 **Repository:** https://github.com/ashishkpaul/saa9vi-driver-platform  
-**Status snapshot:** 30 December 2026; checked against `main` at `390cc11d1a34d16c693eca65941a75b3cf18aa5b`.
+**Status snapshot:** 1 January 2027; reflects local workspace after PR 1 (`4bdaecb`), PR 2, PR 4 (`c7be830` + partner-required follow-up), and PR 5 (`autoDispatch`). Live integration remains **disabled** (`503 LIVE_INTEGRATION_DISABLED`) and production cutover is **NOT APPROVED**.
 
 This file supplements, and does not replace, the architecture and governance records. If this file conflicts with an accepted ADR, a signed-off decision, or a newer owner instruction, stop and identify the conflict. Do not silently choose a policy.
 
@@ -11,15 +11,16 @@ This file supplements, and does not replace, the architecture and governance rec
 Before proposing or changing code, read the current versions of:
 
 1. `README.md`
-2. `public/assets/aistudio/SAA9VI-DRIVER-PLATFORM-ARCHITECTURE_05b1f70b.md`
-3. `public/assets/aistudio/AGENTS-driver-platform_83dff3b0.md`
-4. `docs/adr/ADR-001-boundary.md`
-5. `docs/api/CONTRACT-PENDING.md`
+2. `roadmap.md`
+3. `docs/adr/ADR-001-boundary.md` (`saa9vi-driver-platform/ADR-001`, facts-only boundary — distinct from accepted `edu-commerce/ADR-001` Seller/Channel tenancy)
+4. `docs/api/CONTRACT-PENDING.md` and `docs/api/CONTRACT-v1-CANDIDATE.md` (draft, **not frozen**)
+5. `shared/contract.ts`
 6. `docs/production-readiness-gates.md`
 7. `docs/postgres-cutover-runbook.md`
 8. `docs/settings-governance.md`
 9. `docs/postgres-performance-report.md`
-10. `package.json` and `.github/workflows/ci.yml`
+10. `public/assets/aistudio/SAA9VI-DRIVER-PLATFORM-ARCHITECTURE_05b1f70b.md` and `public/assets/aistudio/AGENTS-driver-platform_83dff3b0.md`
+11. `package.json` and `.github/workflows/ci.yml`
 
 Use the actual current repository files and supplied reference URLs. Do not rely on old summaries if the source can be checked. Treat `driver-micro-services` as legacy/reference only.
 
@@ -29,13 +30,13 @@ This repository is an independently deployable local-delivery operations platfor
 
 The three-system ownership boundary is mandatory:
 
-- **Vendure / Saa9vi Commerce** owns Orders, commercial Fulfillments, commercial eligibility and transitions, payments/refunds, and buyer/seller notifications.
-- **Saa9vi Shipping** owns commercial dispatch configuration, provider selection, dispatch requests, integration orchestration, handover-code generation, and mapping validated delivery facts to Vendure.
-- **Saa9vi Driver Platform** owns operational facts: operational zones, fleet partners, drivers, availability, offers, assignment, tracking, pickup/delivery attempts, handover verification, and evidence.
+- **Vendure / Saa9vi Commerce** owns Orders, commercial Fulfillments, commercial eligibility and transitions, payments/refunds, and buyer/seller notifications. (`edu-commerce/ADR-001`, already Accepted, governs Seller/Channel tenancy.)
+- **Saa9vi Shipping** owns commercial `DispatchZoneConfig`, **lane/provider-type selection** (`DEC-107`), dispatch requests, integration orchestration, handover-code generation (default per `ADR-017 §8.1`), and mapping validated delivery facts to Vendure.
+- **Saa9vi Driver Platform** owns operational facts: `OperationalZone`, fleet partners (including any Saa9vi-owned fleet partner for direct riders — no hub-direct special case; `providerLane` leaves the wire contract per `DEC-107`), partner/driver selection within the local lane, drivers, availability, offers, assignment, tracking, pickup/delivery attempts, handover verification, and evidence. (`saa9vi-driver-platform/ADR-001`, still **Proposed**, governs this boundary.)
 
-The Driver Platform is facts-only. Never connect it to Vendure's database, Admin API or Shop API. Never store Vendure credentials, buyer JWTs or seller credentials. Never transition a Vendure Fulfillment, send buyer-facing order notifications, decide commercial refunds/returns/stock restoration, or implement fees, commissions, rider payouts or settlements.
+The Driver Platform is facts-only. **Direct single-leg local delivery** (`seller → one rider → buyer`, max `7 km`) is the only v1 workflow (`DEC-113`); live checkout quotes are out of v1 (`DEC-108`). Never connect this platform to Vendure's database, Admin API or Shop API. Never store Vendure credentials, buyer JWTs or seller credentials. Never transition a Vendure Fulfillment, send buyer-facing order notifications, decide commercial refunds/returns/stock restoration, or implement fees, commissions, rider payouts or settlements.
 
-`channelId` is opaque routing context, not authorisation. Driver Platform `OperationalZone` is not Saa9vi Shipping's commercial `DispatchZoneConfig`.
+`channelId` is opaque routing context, not authorisation. Driver Platform `OperationalZone` is not Saa9vi Shipping's commercial `DispatchZoneConfig` (keep both allowlists aligned using the `DEC-112` checklist in `docs/api/CONTRACT-v1-CANDIDATE.md` §8).
 
 ## 3. Approval and change-control rules
 
@@ -68,35 +69,41 @@ The Driver Platform is facts-only. Never connect it to Vendure's database, Admin
 
 ## 5. Integration contract constraints
 
-The intended service operations are `create`, `cancel`, `setHandoverVerifier` and `read`. The current contract is **pending freeze**. Do not invent required fields, status codes, retry semantics, signing bytes, or event payloads.
+The intended service operations are `create`, `cancel`, `setHandoverVerifier` and `read` (all gated behind `503 LIVE_INTEGRATION_DISABLED`). The current contract is **pending freeze** (`docs/api/CONTRACT-v1-CANDIDATE.md`). Do not invent required fields, status codes, retry semantics, signing bytes, or event payloads. Strict `.strict()` validation applies to v1 commands (`DEC-111`), and the Driver Platform validates E.164 phone numbers only (Saa9vi converts bare 10-digit Indian mobiles per `DEC-114`; leading-`0` and bare `91`-prefix forms stay refused).
 
-The proposed signing baseline is HMAC-SHA256 with `X-Timestamp` and `X-Signature`, using `<unix-timestamp>.<exact-raw-http-body>` and a five-minute maximum timestamp skew. The following still require formal freeze: key identifier, signature encoding, canonicalisation, scopes, key rotation/revocation, idempotency retention, event delivery/ordering and the approved handover-verifier KDF.
+The **candidate request-signing baseline** (`DP-04`, **pending Security sign-off**) is `HMAC-SHA256` (constant-time `timingSafeEqual`) over the **5-segment** canonical string:
 
-Canonical event names in the architecture baseline include:
+```text
+<keyId>.<timestamp>.<method>.<path-with-canonical-query>.<sha256-hex-of-raw-body>
+```
 
-- `DELIVERY_ASSIGNED_V1`
+Headers: `X-Key-Id`, `X-Timestamp` (Unix seconds, max `±300 s` skew), and `X-Signature` (lowercase hex; `v1=` prefix pending Security confirmation). Separate outbound and inbound key pairs, dual-key (`current` + `previous`) rotation, and atomic replay protection (PostgreSQL `eventId` / `Idempotency-Key` store recommended; reserve Redis for ephemeral presence under `DP-11d`) still require formal freeze. Note that `edu-commerce` `ADR-017 §8.3 item 5` still mentions the legacy `<timestamp>.<rawBody>` format and must be updated to match before freeze.
+
+Canonical events in the v1 baseline (`DEC-106`, `DEC-111`):
+
+- `DELIVERY_ASSIGNED_V1` — **evidence/tracking only**; never changes `dispatchStatus` (a `202`/`200` `create` receipt means durably accepted)
 - `DELIVERY_PICKUP_CONFIRMED_V1`
 - `DELIVERY_OUT_FOR_DELIVERY_V1` (optional)
 - `DELIVERY_ATTEMPT_FAILED_V1`
 - `DELIVERY_DROPOFF_CONFIRMED_V1`
-- `DELIVERY_RETURNED_V1`
+- `DELIVERY_RETURNED_V1` — **evidence-only** until `ADR-011 §8` closes
 - `DELIVERY_FAILED_V1`
 - `DELIVERY_CANCELLED_V1`
-- `DELIVERY_CANCEL_REFUSED_V1` (proposed; confirm in the frozen contract)
+- `DELIVERY_CANCEL_REFUSED_V1` — **canonical v1 event**, emitted strictly once per refused cancel command
 
-Do not rename, add, remove or reinterpret events without an approved contract change. In particular, resolve the meaning of `DELIVERY_ASSIGNED_V1` and distinguish durable dispatch acceptance from rider assignment before freezing the mapping.
+Do not rename, add, remove or reinterpret events without an approved contract change.
 
 ### Cancellation
 
-Acknowledgement-first cancellation conflicts with the earlier Saa9vi ADR-017 §8 item 8 sequence. It is not accepted until ADR-017 is formally amended and approved. Do not implement it as settled policy before that approval. Current immediate cancellation for `QUEUED`/`ASSIGNING` is documented as prototype behaviour, not an approved commercial policy.
+`edu-commerce` `ADR-017 §8 item 8` now records **acknowledgement-first cancellation** (`CANCEL_REQUESTED` → `DELIVERY_CANCELLED_V1` or `DELIVERY_CANCEL_REFUSED_V1`) as accepted direction on the Saa9vi side, while formal cross-repo contract freeze (`DP-02`/`DP-06`) remains open. When integrating with Vendure's `JobQueue` on the `edu-commerce` side (`C2b`/`PR D`), attach any system-worker marker **after** rebuilding `RequestContext` inside the worker (do not expect markers to survive `RequestContext.serialize()`).
 
 ### Returns
 
-`DELIVERY_RETURNED_V1` is evidence-only until ADR-011 defines the commercial return workflow. Driver Platform must not trigger Vendure return transitions, stock restoration or refunds.
+`DELIVERY_RETURNED_V1` is **evidence-only** until `ADR-011 §8` defines the commercial return workflow (receipt/condition check, explicit restock avoiding blind `Shipped → Cancelled` auto-restock in Vendure, and seller-merchant refund authority). Driver Platform must not trigger Vendure return transitions, stock restoration or refunds.
 
 ### Handover
 
-Saa9vi Shipping generates the buyer's six-digit code after its successful commercial transition and sends only a verifier and generation metadata to this platform. The rider must never receive the plaintext code or verifier. Enforce strictly increasing generations, expiry, single use, constant-time comparison, and delivery-wide wrong-attempt/lockout state that does not reset on resend. Do not invent a KDF; wait for the approved contract.
+Saa9vi Shipping generates the buyer's six-digit code after pickup (`crypto.randomInt`) and sends only a verifier and generation metadata to this platform (`ADR-017 §8.1`). The rider must never receive the plaintext code or verifier. Enforce strictly increasing `(deliveryId, verifierGeneration)`, expiry, single use, constant-time comparison, and delivery-wide wrong-attempt/lockout state (5 tries / 15 min) that never resets on resend. **PR 3 stays blocked** until Security closes (a) **secret custody** (`Option A` shared pepper in both sides' secret managers vs. `Option B` remote check), (b) **domain-separated byte layout** binding `deliveryId`, `verifierGeneration`, `salt`, and `code`, (c) Partner #1 OTP ownership, and (d) replacing `DEMO_ONLY_PENDING_APPROVED_KDF` in `shared/schemas.ts` and fixtures.
 
 ## 6. Current open task backlog
 
@@ -104,27 +111,27 @@ Statuses below are derived from the repository's current governance and producti
 
 ### P0 — Governance and contract prerequisites
 
-- [ ] **DP-01 — Ratify the independent boundary ADR.** Obtain repository-owner acceptance of `docs/adr/ADR-001-boundary.md`; record approving owner, date, accepted commit SHA and superseding ADR/decision references. ADR acceptance alone does not enable live integration.
-- [ ] **DP-02 — Resolve dispatch and cancellation semantics.** Reconcile the event/state mapping with the accepted Saa9vi decisions. Explicitly distinguish durable dispatch-request acceptance from rider assignment. Resolve the cancellation authority and sequence, including the formal ADR-017 §8 item 8 amendment.
-- [ ] **DP-03 — Freeze the API contract.** Jointly approve OpenAPI request/response schemas for `create`, `cancel`, `setHandoverVerifier` and `read`, including required/optional fields, scopes, stable errors, idempotency and retry semantics.
-- [ ] **DP-04 — Freeze request-signing and credential security.** Approve key ID, signature encoding, canonicalisation, HMAC test vectors, scopes, timestamp/replay behaviour, rotation and revocation.
+- [ ] **DP-01 — Ratify `saa9vi-driver-platform/ADR-001`.** Obtain repository-owner acceptance of `docs/adr/ADR-001-boundary.md` (distinct from accepted `edu-commerce/ADR-001`); record approving owner, date, accepted commit SHA and superseding ADR/decision references. ADR acceptance alone does not enable live integration.
+- [ ] **DP-02 — Resolve dispatch and cancellation semantics.** Reconcile the event/state mapping with `DEC-106`/`DEC-111` (`DELIVERY_ASSIGNED_V1` evidence-only; `DELIVERY_CANCEL_REFUSED_V1` once per refused cancel) and confirm final alignment with `edu-commerce` `ADR-017 §8 item 8` acknowledgement-first cancellation (also align `ADR-017 §8.3` payload/signing refs).
+- [ ] **DP-03 — Freeze the API contract (`docs/api/CONTRACT-v1.md`).** Promote from `CONTRACT-v1-CANDIDATE.md` only after Partner #1 call, Security sign-off (`DP-04`, PR 3), `DP-01`, and remaining `DEC-114` phone-form decisions close.
+- [ ] **DP-04 — Freeze request-signing and credential security.** Confirm the 5-segment canonical string, `v1=` prefix vs. plain lowercase hex, separate outbound/inbound secret env names and scopes, dual-key rotation/revocation SLA, PostgreSQL replay store, and shared HMAC test vectors.
 - [ ] **DP-05 — Freeze the event contract.** Approve the envelope, JSON Schemas, canonical event catalogue, event-to-Saa9vi mapping, signatures, ordering, delivery guarantees, deduplication and quarantine rules. Ensure consumers never infer commercial transitions merely from event names.
 
 ### P1 — Security, reliability and production infrastructure
 
-- [ ] **DP-06 — Implement/verify approved cancellation semantics.** Do not begin until DP-02's formal ADR-017 amendment and contract decision are accepted. Then cover pre-acceptance cancellation, post-acceptance acknowledgement/refusal, pickup boundary, retries, idempotency, races and audit.
-- [ ] **DP-07 — Prove durable command/event processing.** The repository already contains PostgreSQL integration ingress, replay protection, worker cleanup and inbox/outbox-related code. Inspect before changing it. Add or complete evidence for duplicate commands, same-key/different-payload conflicts, worker restart recovery, bounded retries, event ordering, quarantine, reconciliation and no state regression.
-- [ ] **DP-08 — Complete handover-verifier conformance.** Obtain the approved KDF and byte encoding first. Test stale/concurrent generations, expiry, single use, constant-time comparison, wrong-attempt lockout, resend without counter reset, and no plaintext/verifier leakage.
-- [ ] **DP-11a — Complete the Cloud SQL migration baseline.** Retain passing read-only schema-parity evidence, then have an authorised database admin baseline the existing verified schema in `drizzle.__drizzle_migrations`. Do not baseline without parity confirmation. Confirm fresh databases use forward migrations.
+- [ ] **DP-06 — Implement/verify approved cancellation semantics.** Do not begin until DP-02's formal cross-repo alignment and contract decision are accepted. Then cover pre-acceptance cancellation, post-acceptance acknowledgement/refusal, pickup boundary, retries, idempotency, races and audit.
+- [ ] **DP-07 — Prove durable command/event processing.** The repository already contains PostgreSQL integration ingress, replay protection, cancel/`setHandoverVerifier` idempotency, worker cleanup and inbox/outbox-related code. Inspect before changing it. Complete evidence for duplicate commands, same-key/different-payload conflicts, worker restart recovery, bounded retries, event ordering, quarantine, reconciliation and no state regression.
+- [ ] **DP-08 — Complete handover-verifier conformance (PR 3).** Close secret custody (`Option A` vs. `Option B`), domain-separated byte layout (`deliveryId`, `verifierGeneration`, `salt`, `code`), Partner #1 OTP ownership, and replace `DEMO_ONLY_PENDING_APPROVED_KDF`. Test stale/concurrent generations, expiry, single use, constant-time comparison, wrong-attempt lockout, resend without counter reset, and no plaintext/verifier leakage.
+- [ ] **DP-11a — Complete the Cloud SQL migration baseline and apply `0002`.** Retain passing read-only schema-parity evidence, then have an authorised database admin baseline `0000` + `0001` in `drizzle.__drizzle_migrations` and apply `0002_nullable_provider_lane.sql` on shared Cloud SQL. Confirm fresh databases use forward migrations.
 - [ ] **DP-11b — Complete Firebase ownership and IAM verification.** The code has structural project-ID checks; the owner must confirm ownership of the configured Firebase project and complete interactive browser Google Sign-In and IAM checks. Do not expose credentials.
 - [ ] **DP-11c — Complete staging performance acceptance.** Run realistic 10,000+ delivery / 50,000+ tracking-sample tests from the actual Cloud Run staging service in `asia-southeast1` over private VPC/Unix socket. Validate concurrent offer acceptance, pickup, tracking and handover with `p95 < 250 ms`; tune pool and replica limits from measured evidence. Existing 100-row cross-region results are not production acceptance.
-- [ ] **DP-11d — Provision production infrastructure.** Obtain approval and provision managed Redis for ephemeral presence/coordination and S3/GCS evidence storage with encryption/KMS, access control, signed URLs and approved lifecycle policy. Do not use Redis as durable delivery state.
+- [ ] **DP-11d — Provision production infrastructure.** Obtain approval and provision managed Redis (backing the PR 5 `PresenceStore` interface for ephemeral presence/coordination only — never durable delivery state) and S3/GCS evidence storage with encryption/KMS, access control, signed URLs and approved lifecycle policy.
 - [ ] **DP-11e — Prove application disaster recovery.** Execute backup/restore drills, verify recovery integrity and document owner-approved RPO/RTO. Cloud SQL provider backup/PITR capability alone is not an application restore test.
 - [ ] **DP-11f — Close operations readiness.** Define monitoring, alert destinations/escalation, worker/outbox/DLQ/reconciliation response, incident procedures, restore procedures and operational ownership before production cutover.
 
 ### P2 — Legal and commercial policy gates
 
-- [ ] **DP-09 — Define the return workflow.** Obtain ADR-011 decisions for return authority, stock restoration and refund handling. Until then, keep `RETURNED` evidence-only and prove it cannot cause a Vendure commercial transition.
+- [ ] **DP-09 — Define the return workflow (`ADR-011 §8`).** Specify seller receipt/condition confirmation, explicit restock (avoid blind `Shipped → Cancelled` auto-restock in Vendure), and refund authority. Until then, keep `DELIVERY_RETURNED_V1` evidence-only and prove it cannot cause a Vendure commercial transition.
 - [ ] **DP-10 — Approve privacy and retention.** Obtain Legal approval for location consent/notice, 15-minute masking, proposed 30-day purge, evidence retention, statutory exceptions, deletion verification and PII-minimised logs/events. Add automated tests only against the approved policy.
 
 ### P3 — Controlled pilot
@@ -179,17 +186,18 @@ Never claim a test passed without its actual output. A successful build, CI run,
 
 ## 9. Current status snapshot and source of truth
 
-At the checked snapshot (`main`, `390cc11d1a34d16c693eca65941a75b3cf18aa5b`):
+As of 1 January 2027 (see `roadmap.md` for full PR tracking):
 
-- Latest CI run for that commit: completed successfully.
-- No open GitHub issues or pull requests were returned by the repository queries.
-- `ADR-001` is still Proposed.
-- `CONTRACT-PENDING.md` still says contract freeze is pending and live integration is disabled.
-- `docs/production-readiness-gates.md` says production cutover is NOT APPROVED.
-- Cloud SQL development schema parity has been verified, but the migration tracker is absent and the admin baseline action remains pending.
-- Firebase structural checks exist; owner confirmation, browser sign-in and IAM checks remain pending.
-- Existing 100-row cross-region performance measurements are explicitly not production acceptance; the 10,000+ staging benchmark remains open.
-- Managed Redis, production evidence object storage, Legal policy approval and application DR testing remain open.
+- **5-PR split:** PR 1 (`4bdaecb`, candidate contract draft), PR 2 (strict schemas, `setHandoverVerifier` replay), PR 4 (`c7be830`, `0002_nullable_provider_lane.sql` + partner-required eligibility), and PR 5 (`autoDispatch` policy + `PresenceStore` interface, defaulting `false`) are complete locally/on `main`. **PR 3** remains blocked on Security (`DP-04`/KDF/secret custody) and Partner #1 OTP ownership.
+- **Cross-repo decisions (`edu-commerce`):** `DEC-107`–`DEC-114` merged (PR #124, #125, #126); `#128` (hygiene) and `#129` (operator API plan + Security review note) are drafted. `C2b` and `PR D` remain blocked until Stage 0 freeze.
+- `saa9vi-driver-platform/ADR-001` is still **Proposed** (distinct from accepted `edu-commerce/ADR-001`).
+- `CONTRACT-PENDING.md` and `CONTRACT-v1-CANDIDATE.md` remain active/draft; live integration is **disabled** (`503 LIVE_INTEGRATION_DISABLED`).
+- `docs/production-readiness-gates.md` says production cutover is **NOT APPROVED**.
+- GitHub branch protection on `main` remains **pending**.
+- Cloud SQL development schema parity has been verified, but baseline (`0000`+`0001`) and `0002_nullable_provider_lane.sql` apply remain pending under `DP-11a`.
+- Firebase structural checks exist; owner confirmation, browser sign-in and IAM checks remain pending (`DP-11b`).
+- Existing 100-row cross-region performance measurements are explicitly not production acceptance; the 10,000+ staging benchmark remains open (`DP-11c`).
+- Managed Redis (`DP-11d`), production evidence object storage, Legal policy approval (`DP-10`), `ADR-011 §8` returns (`DP-09`), and application DR testing (`DP-11e`) remain open.
 
 These are dated status observations, not permanent facts. Re-read the repository before acting and update this section only when new evidence is committed or formally approved.
 
