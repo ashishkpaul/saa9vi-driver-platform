@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { X } from 'lucide-react';
 
 interface ConfirmDialogProps {
@@ -30,15 +30,34 @@ export function ConfirmDialog({
 }: ConfirmDialogProps) {
   const [reason, setReason] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     if (open) {
       setReason('');
       setError(null);
+      if (requireReason) {
+        const timer = window.setTimeout(() => textareaRef.current?.focus(), 0);
+        return () => window.clearTimeout(timer);
+      }
     }
-  }, [open]);
+  }, [open, requireReason]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) {
+        onCancel();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, busy, onCancel]);
 
   if (!open) return null;
+
+  const trimmedLen = reason.trim().length;
+  const reasonReady = trimmedLen >= minReasonLength;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -55,6 +74,9 @@ export function ConfirmDialog({
       role="dialog"
       aria-modal="true"
       aria-labelledby="confirm-dialog-title"
+      onClick={(e) => {
+        if (!busy && e.target === e.currentTarget) onCancel();
+      }}
     >
       <div className="w-full max-w-md rounded-lg border border-slate-200 bg-white shadow-lg">
         <div className="flex items-start justify-between border-b border-slate-200 px-5 py-4">
@@ -64,7 +86,8 @@ export function ConfirmDialog({
           <button
             type="button"
             onClick={onCancel}
-            className="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-[#0F4C5C]"
+            disabled={busy}
+            className="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[#0F4C5C]"
             aria-label="Close dialog"
           >
             <X className="h-4 w-4" />
@@ -74,10 +97,20 @@ export function ConfirmDialog({
           <p className="text-sm leading-relaxed text-slate-600">{description}</p>
           {requireReason && (
             <div>
-              <label htmlFor="confirm-reason" className="mb-1.5 block text-xs font-medium text-slate-700">
-                Mandatory reason
-              </label>
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <label htmlFor="confirm-reason" className="block text-xs font-medium text-slate-700">
+                  Mandatory reason
+                </label>
+                <span
+                  className={`font-mono text-[11px] tabular-nums ${
+                    reasonReady ? 'text-emerald-700' : 'text-slate-400'
+                  }`}
+                >
+                  {trimmedLen}/{minReasonLength} min
+                </span>
+              </div>
               <textarea
+                ref={textareaRef}
                 id="confirm-reason"
                 rows={3}
                 value={reason}
@@ -96,7 +129,7 @@ export function ConfirmDialog({
               type="button"
               onClick={onCancel}
               disabled={busy}
-              className="rounded-md border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+              className="rounded-md border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap shrink-0"
             >
               Cancel
             </button>

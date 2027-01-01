@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { X, ShieldAlert, KeyRound } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { X, ShieldAlert, KeyRound, Copy, Check } from 'lucide-react';
 import type {
   DeliveryAttempt,
   DeliveryEvidence,
@@ -9,7 +9,12 @@ import type {
   ScopedDeliveryDTO,
 } from '../../shared/types.ts';
 import { STATE_LABELS } from '../../shared/stateMachine.ts';
-import { formatLocalTime, stateTextClass } from './format.ts';
+import {
+  copyToClipboard,
+  formatLocalTime,
+  isTerminalDeliveryState,
+  stateTextClass,
+} from './format.ts';
 import { api } from '../lib/api.ts';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
 
@@ -41,8 +46,33 @@ export function DeliveryDetailDrawer({
   const [overrideAction, setOverrideAction] = useState<'FORCE_DROPOFF_OVERRIDE' | 'REASSIGN_RIDER'>('FORCE_DROPOFF_OVERRIDE');
   const [overrideDriverId, setOverrideDriverId] = useState('');
   const [cancelDialog, setCancelDialog] = useState<'ACKNOWLEDGE_CANCEL' | 'REFUSE_CANCEL' | 'SIM_CANCEL' | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!delivery) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (overrideOpen && !busy) {
+        setOverrideOpen(false);
+        return;
+      }
+      if (!cancelDialog && !busy) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [delivery, overrideOpen, cancelDialog, busy, onClose]);
 
   if (!delivery) return null;
+
+  const handleCopy = async (key: string, value: string) => {
+    const ok = await copyToClipboard(value);
+    if (ok) {
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey((curr) => (curr === key ? null : curr)), 1600);
+    }
+  };
 
   const zone = zones.find((z) => z.id === delivery.operationalZoneId);
   const assignedDriver = drivers.find((d) => d.id === delivery.assignedDriverId);
@@ -51,7 +81,10 @@ export function DeliveryDetailDrawer({
 
   const isOps = user.role === 'SUPER_ADMIN' || user.role === 'REGIONAL_ADMIN' || user.role === 'ZONE_ADMIN';
   const isSuper = user.role === 'SUPER_ADMIN';
+  const isTerminal = isTerminalDeliveryState(delivery.state);
   const canDispatch = isOps && (delivery.state === 'QUEUED' || delivery.state === 'ASSIGNING');
+  const canSimVerifier = isSuper && (delivery.state === 'PICKED_UP' || delivery.state === 'OUT_FOR_DELIVERY');
+  const canSimCancelOrOverride = isSuper && !isTerminal;
 
   const runAction = async (fn: () => Promise<unknown>, successMsg: string) => {
     setBusy(true);
@@ -66,7 +99,14 @@ export function DeliveryDetailDrawer({
   };
 
   return (
-    <div className="fixed inset-0 z-40 flex justify-end bg-slate-900/30 backdrop-blur-[1px]" role="dialog" aria-modal="true">
+    <div
+      className="fixed inset-0 z-40 flex justify-end bg-slate-900/30 backdrop-blur-[1px]"
+      role="dialog"
+      aria-modal="true"
+      onClick={(e) => {
+        if (!busy && e.target === e.currentTarget) onClose();
+      }}
+    >
       <div className="flex h-full w-full max-w-2xl flex-col border-l border-slate-200 bg-white shadow-xl">
         {/* Drawer header */}
         <div className="flex items-start justify-between gap-4 border-b border-slate-200 px-6 py-4">
@@ -75,8 +115,17 @@ export function DeliveryDetailDrawer({
               <span>{delivery.id}</span>
               <span aria-hidden="true">/</span>
               <span>{delivery.dispatchRequestId}</span>
+              <button
+                type="button"
+                onClick={() => handleCopy('dispatch', delivery.dispatchRequestId)}
+                className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-[11px] font-sans text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                title="Copy dispatch request ID"
+                aria-label="Copy dispatch request ID"
+              >
+                {copiedKey === 'dispatch' ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+              </button>
             </div>
-            <h2 className="mt-1 text-lg font-semibold text-slate-900">
+            <h2 className={`mt-1 text-lg font-semibold ${stateTextClass(delivery.state)}`}>
               {STATE_LABELS[delivery.state]}
             </h2>
             <p className="mt-0.5 text-xs text-slate-500">
@@ -119,91 +168,100 @@ export function DeliveryDetailDrawer({
             </div>
           )}
 
-          {/* Action bar */}
-          {(canDispatch || delivery.state === 'CANCEL_REQUESTED' || isSuper) && (
-            <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-4">
-              {canDispatch && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() =>
-                    runAction(
-                      () => api.dispatchOffers(delivery.id),
-                      `Dispatched offers to eligible riders for ${delivery.id}.`
-                    )
-                  }
-                  className="rounded-md bg-[#0F4C5C] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#0B3A47] whitespace-nowrap shrink-0 disabled:opacity-60"
-                >
-                  Dispatch offers
-                </button>
+          {/* Action bar — real ops controls separated from demo simulators */}
+          {(canDispatch || delivery.state === 'CANCEL_REQUESTED' || canSimVerifier || canSimCancelOrOverride) && (
+            <div className="space-y-3 border-b border-slate-200 pb-4">
+              {(canDispatch || delivery.state === 'CANCEL_REQUESTED' || canSimCancelOrOverride) && (
+                <div className="flex flex-wrap items-center gap-2">
+                  {canDispatch && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        runAction(
+                          () => api.dispatchOffers(delivery.id),
+                          `Dispatched offers to eligible riders for ${delivery.id}.`
+                        )
+                      }
+                      className="rounded-md bg-[#0F4C5C] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#0B3A47] whitespace-nowrap shrink-0 disabled:opacity-60"
+                    >
+                      Dispatch offers
+                    </button>
+                  )}
+
+                  {delivery.state === 'CANCEL_REQUESTED' && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => setCancelDialog('ACKNOWLEDGE_CANCEL')}
+                        className="rounded-md bg-red-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-red-800 whitespace-nowrap shrink-0 disabled:opacity-60"
+                      >
+                        Acknowledge cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => setCancelDialog('REFUSE_CANCEL')}
+                        className="rounded-md border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 disabled:opacity-60"
+                      >
+                        Refuse cancel
+                      </button>
+                    </>
+                  )}
+
+                  {canSimCancelOrOverride && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        setOverrideAction(
+                          delivery.state === 'OUT_FOR_DELIVERY' || delivery.state === 'ATTEMPT_FAILED'
+                            ? 'FORCE_DROPOFF_OVERRIDE'
+                            : 'REASSIGN_RIDER'
+                        );
+                        setOverrideDriverId(drivers.find((d) => d.verificationState === 'APPROVED')?.id ?? '');
+                        setOverrideOpen(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-red-300 bg-white px-3.5 py-2 text-xs font-medium text-red-700 hover:bg-red-50 whitespace-nowrap shrink-0 disabled:opacity-60"
+                    >
+                      <ShieldAlert className="h-3.5 w-3.5" />
+                      Admin override
+                    </button>
+                  )}
+                </div>
               )}
 
-              {delivery.state === 'CANCEL_REQUESTED' && (
-                <>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => setCancelDialog('ACKNOWLEDGE_CANCEL')}
-                    className="rounded-md bg-red-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-red-800 whitespace-nowrap shrink-0 disabled:opacity-60"
-                  >
-                    Acknowledge cancel
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => setCancelDialog('REFUSE_CANCEL')}
-                    className="rounded-md border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 disabled:opacity-60"
-                  >
-                    Refuse cancel
-                  </button>
-                </>
-              )}
-
-              {isSuper && delivery.state === 'PICKED_UP' || (isSuper && delivery.state === 'OUT_FOR_DELIVERY') ? (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() =>
-                    runAction(
-                      () => api.simSendVerifier(delivery.id),
-                      `Simulated Saa9vi Shipping sending verifier generation ${delivery.currentVerifierGeneration + 1}.`
-                    )
-                  }
-                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 disabled:opacity-60"
-                >
-                  <KeyRound className="h-3.5 w-3.5" />
-                  Sim: Send next verifier
-                </button>
-              ) : null}
-
-              {isSuper && !['DELIVERED', 'CANCELLED', 'FAILED', 'RETURNED'].includes(delivery.state) && (
-                <>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => setCancelDialog('SIM_CANCEL')}
-                    className="rounded-md border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 disabled:opacity-60"
-                  >
-                    Sim: Saa9vi cancel
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => {
-                      setOverrideAction(
-                        delivery.state === 'OUT_FOR_DELIVERY' || delivery.state === 'ATTEMPT_FAILED'
-                          ? 'FORCE_DROPOFF_OVERRIDE'
-                          : 'REASSIGN_RIDER'
-                      );
-                      setOverrideDriverId(drivers.find((d) => d.verificationState === 'APPROVED')?.id ?? '');
-                      setOverrideOpen(true);
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-red-300 bg-white px-3.5 py-2 text-xs font-medium text-red-700 hover:bg-red-50 whitespace-nowrap shrink-0 disabled:opacity-60"
-                  >
-                    <ShieldAlert className="h-3.5 w-3.5" />
-                    Admin override
-                  </button>
-                </>
+              {(canSimVerifier || canSimCancelOrOverride) && (
+                <div className="flex flex-wrap items-center gap-2 rounded-md border border-dashed border-slate-300 bg-slate-50/70 px-3 py-2">
+                  <span className="text-[11px] font-medium text-slate-500 mr-1">Demo simulator:</span>
+                  {canSimVerifier && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        runAction(
+                          () => api.simSendVerifier(delivery.id),
+                          `Simulated Saa9vi Shipping sending verifier generation ${delivery.currentVerifierGeneration + 1}.`
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 disabled:opacity-60"
+                    >
+                      <KeyRound className="h-3 w-3" />
+                      Send next verifier
+                    </button>
+                  )}
+                  {canSimCancelOrOverride && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => setCancelDialog('SIM_CANCEL')}
+                      className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 disabled:opacity-60"
+                    >
+                      Saa9vi cancel command
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           )}
@@ -224,7 +282,17 @@ export function DeliveryDetailDrawer({
             </div>
             <div>
               <p className="text-xs text-slate-500">Verifier status</p>
-              <p className="mt-1 text-sm font-medium text-slate-900">
+              <p
+                className={`mt-1 text-sm font-medium ${
+                  delivery.verifierStatus === 'VERIFIED'
+                    ? 'text-emerald-700'
+                    : delivery.verifierStatus === 'EXPIRED' ||
+                        delivery.verifierStatus === 'LOCKED' ||
+                        delivery.verifierStatus === 'NOT_RECEIVED'
+                      ? 'text-amber-700'
+                      : 'text-slate-900'
+                }`}
+              >
                 {delivery.verifierStatus.replace(/_/g, ' ')}
               </p>
               <p className="text-[11px] font-mono text-slate-500 tabular-nums">
@@ -265,18 +333,47 @@ export function DeliveryDetailDrawer({
           </div>
 
           {/* Assignment & Routing Context */}
-          <div className="border-t border-slate-200 pt-4 text-xs text-slate-600 space-y-1">
+          <div className="border-t border-slate-200 pt-4 text-xs text-slate-600 space-y-1.5">
             <p>
               <strong className="font-medium text-slate-800">Assigned rider:</strong>{' '}
-              {assignedDriver ? `${assignedDriver.name} (${assignedDriver.code})` : 'Unassigned'}
+              {assignedDriver ? (
+                <>
+                  {assignedDriver.name} ({assignedDriver.code})
+                  {!assignedDriver.partnerId && (
+                    <span className="ml-1.5 text-[11px] text-amber-700">
+                      · No partner assigned (DEC-107)
+                    </span>
+                  )}
+                </>
+              ) : (
+                'Unassigned'
+              )}
             </p>
-            <p>
-              <strong className="font-medium text-slate-800">Opaque channelId (routing only):</strong>{' '}
+            <p className="flex flex-wrap items-center gap-1.5">
+              <strong className="font-medium text-slate-800">Opaque channelId (routing only):</strong>
               <span className="font-mono text-slate-700">{delivery.channelId}</span>
+              <button
+                type="button"
+                onClick={() => handleCopy('channel', delivery.channelId)}
+                className="inline-flex items-center rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                title="Copy channel ID"
+                aria-label="Copy channel ID"
+              >
+                {copiedKey === 'channel' ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+              </button>
             </p>
-            <p>
-              <strong className="font-medium text-slate-800">Saa9vi fulfillment ref:</strong>{' '}
+            <p className="flex flex-wrap items-center gap-1.5">
+              <strong className="font-medium text-slate-800">Saa9vi fulfillment ref:</strong>
               <span className="font-mono text-slate-700">{delivery.saa9viFulfillmentRef}</span>
+              <button
+                type="button"
+                onClick={() => handleCopy('fulfillment', delivery.saa9viFulfillmentRef)}
+                className="inline-flex items-center rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                title="Copy fulfillment reference"
+                aria-label="Copy fulfillment reference"
+              >
+                {copiedKey === 'fulfillment' ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+              </button>
             </p>
           </div>
 
@@ -342,9 +439,20 @@ export function DeliveryDetailDrawer({
                         {formatLocalTime(ev.capturedAt)}
                       </span>
                     </div>
-                    <p className="mt-0.5 font-mono text-[11px] text-slate-500 truncate">
-                      {ev.objectKey} · sha256:{ev.contentHashSha256.slice(0, 12)}…
-                    </p>
+                    <div className="mt-0.5 flex items-center gap-1.5">
+                      <p className="min-w-0 flex-1 font-mono text-[11px] text-slate-500 truncate">
+                        {ev.objectKey} · sha256:{ev.contentHashSha256.slice(0, 12)}…
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => handleCopy(`ev-${ev.id}`, ev.objectKey)}
+                        className="shrink-0 rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                        title="Copy evidence object key"
+                        aria-label="Copy evidence object key"
+                      >
+                        {copiedKey === `ev-${ev.id}` ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+                      </button>
+                    </div>
                     {ev.notes && <p className="mt-0.5 text-slate-600">{ev.notes}</p>}
                   </li>
                 ))}
@@ -376,7 +484,7 @@ export function DeliveryDetailDrawer({
       <ConfirmDialog
         open={cancelDialog === 'REFUSE_CANCEL'}
         title="Refuse cancellation request"
-        description="Returns this delivery to ACCEPTED and queues proposed event DELIVERY_CANCEL_REFUSED_V1 (pending frozen Stage 0 contract)."
+        description="Returns this delivery to ACCEPTED and queues DELIVERY_CANCEL_REFUSED_V1 (baseline candidate contract event; Stage 0 freeze still pending)."
         confirmLabel="Refuse cancel"
         requireReason
         busy={busy}
@@ -409,9 +517,27 @@ export function DeliveryDetailDrawer({
 
       {/* Admin Override Dialog */}
       {overrideOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4" role="dialog" aria-modal="true">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-[1px]"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (!busy && e.target === e.currentTarget) setOverrideOpen(false);
+          }}
+        >
           <div className="w-full max-w-md rounded-lg border border-slate-200 bg-white p-5 shadow-xl space-y-4">
-            <h3 className="text-base font-semibold text-slate-900">Super Admin Override</h3>
+            <div className="flex items-start justify-between gap-2">
+              <h3 className="text-base font-semibold text-slate-900">Super Admin Override</h3>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setOverrideOpen(false)}
+                className="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
+                aria-label="Close override dialog"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
             <p className="text-xs leading-relaxed text-slate-600">
               Overrides require a mandatory reason and create an immutable audit entry marked{' '}
               <span className="font-mono">ADMIN_OVERRIDE</span>. Override evidence is never review-eligible.
@@ -481,11 +607,21 @@ function ConfirmOverrideForm({
 }) {
   const [reason, setReason] = useState('');
   const [err, setErr] = useState<string | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => textareaRef.current?.focus(), 0);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  const trimmedLen = reason.trim().length;
+  const ready = trimmedLen >= 8;
+
   return (
     <form
       onSubmit={(e) => {
         e.preventDefault();
-        if (reason.trim().length < 8) {
+        if (!ready) {
           setErr('Mandatory override reason must be at least 8 characters.');
           return;
         }
@@ -494,8 +630,17 @@ function ConfirmOverrideForm({
       className="space-y-3"
     >
       <div>
-        <label className="mb-1 block text-xs font-medium text-slate-700">Mandatory reason</label>
+        <div className="mb-1 flex items-center justify-between gap-2">
+          <label htmlFor="override-reason" className="block text-xs font-medium text-slate-700">
+            Mandatory reason
+          </label>
+          <span className={`font-mono text-[11px] tabular-nums ${ready ? 'text-emerald-700' : 'text-slate-400'}`}>
+            {trimmedLen}/8 min
+          </span>
+        </div>
         <textarea
+          ref={textareaRef}
+          id="override-reason"
           rows={3}
           value={reason}
           onChange={(e) => {
@@ -503,15 +648,16 @@ function ConfirmOverrideForm({
             if (err) setErr(null);
           }}
           placeholder="Explain operational justification (min 8 chars)"
-          className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm text-slate-900"
+          className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-[#0F4C5C] focus:outline-none focus:ring-1 focus:ring-[#0F4C5C]"
         />
         {err && <p className="mt-1 text-xs font-medium text-red-700">{err}</p>}
       </div>
       <div className="flex justify-end gap-2">
         <button
           type="button"
+          disabled={busy}
           onClick={onCancel}
-          className="rounded-md border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+          className="rounded-md border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
         >
           Cancel
         </button>

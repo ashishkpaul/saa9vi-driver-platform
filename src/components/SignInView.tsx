@@ -30,7 +30,9 @@ function scopeSummary(u: DemoUserOption): string {
   if (u.role === 'REGIONAL_ADMIN') return 'Assigned region: Bengaluru Metro (Central & East zones)';
   if (u.role === 'ZONE_ADMIN') return 'Assigned zone: Bengaluru Central (OPZ-BLR-CTR) only';
   if (u.role === 'PARTNER_ADMIN') return 'Own organisation: Veloce Local Logistics (Demo) only';
-  if (u.driverId === 'drv_arjun') return 'Direct Saa9vi Local Hub · Own offers & assigned deliveries';
+  if (u.driverId === 'drv_arjun') {
+    return 'Direct local hub (no partner assigned — excluded from new offers per DEC-107) · Own deliveries';
+  }
   return 'Veloce fleet rider · Own offers & assigned deliveries';
 }
 
@@ -46,17 +48,18 @@ export function SignInView({
   return (
     <div className="min-h-screen bg-[#F6F7F9] text-slate-900">
       <header className="border-b border-slate-200 bg-white">
-        <div className="mx-auto flex max-w-6xl items-center justify-between gap-8 px-6 py-4">
-          <span className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 font-[var(--font-display)]">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-x-6 gap-y-1 px-4 py-3.5 sm:px-6 sm:py-4">
+          <span className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap sm:text-lg font-[var(--font-display)]">
             Saa9vi Driver Platform
           </span>
-          <span className="text-xs font-medium text-slate-500 whitespace-nowrap shrink-0">
-            Demo / Mock Mode · Live Integration Disabled
+          <span className="text-xs font-medium text-slate-500">
+            <span className="sm:hidden">Demo Mode · Live disabled</span>
+            <span className="hidden sm:inline">Demo / Mock Mode · Live Integration Disabled</span>
           </span>
         </div>
       </header>
 
-      <main className="mx-auto max-w-6xl px-6 py-12 lg:py-16">
+      <main className="mx-auto max-w-6xl px-4 py-8 sm:px-6 sm:py-12 lg:py-16">
         <div className="grid grid-cols-1 gap-10 lg:grid-cols-12 items-start">
           {/* Left editorial introduction */}
           <div className="lg:col-span-5 space-y-6">
@@ -143,7 +146,7 @@ export function SignInView({
                         <button
                           type="button"
                           onClick={() => onSelectUser(u.id)}
-                          disabled={signingInId !== null}
+                          disabled={signingInId !== null || googleSigningIn}
                           className="group flex w-full items-center justify-between gap-4 px-6 py-4 text-left transition-colors hover:bg-slate-50 focus-visible:bg-slate-50 focus-visible:outline-none disabled:opacity-60"
                         >
                           <div className="min-w-0">

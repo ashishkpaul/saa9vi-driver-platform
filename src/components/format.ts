@@ -52,3 +52,20 @@ export function verificationTextClass(state: string): string {
   if (state === 'SUSPENDED' || state === 'REJECTED' || state === 'DOCUMENTS_EXPIRED') return 'text-red-700 font-medium';
   return 'text-amber-700 font-medium';
 }
+
+export function isTerminalDeliveryState(state: DeliveryState): boolean {
+  return state === 'DELIVERED' || state === 'CANCELLED' || state === 'FAILED' || state === 'RETURNED';
+}
+
+export async function copyToClipboard(text: string): Promise<boolean> {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback below
+  }
+  return false;
+}
+

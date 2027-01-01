@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { UserPlus, X, ShieldCheck, LogOut } from 'lucide-react';
 import type { PlatformRole, PlatformUserDTO } from '../../shared/types.ts';
 import { ROLE_PERMISSION_MATRIX } from '../../shared/permissions.ts';
@@ -61,6 +61,18 @@ export function UserAccessView({ data, onRefresh, onError }: UserAccessViewProps
   const [edDriverId, setEdDriverId] = useState('');
   const [edOverride, setEdOverride] = useState(false);
   const [edReason, setEdReason] = useState('');
+
+  useEffect(() => {
+    const anyOpen = Boolean(inviteOpen || editingUser);
+    if (!anyOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || busy || confirmAction) return;
+      if (inviteOpen) setInviteOpen(false);
+      else if (editingUser) setEditingUser(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [inviteOpen, editingUser, busy, confirmAction]);
 
   const users = data.platformUsers.filter((u) => {
     const matchesSearch =
@@ -149,7 +161,7 @@ export function UserAccessView({ data, onRefresh, onError }: UserAccessViewProps
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-4">
-        <div>
+        <div className="min-w-[260px] flex-1">
           <h1 className="text-xl font-bold tracking-tight text-slate-900 font-[var(--font-display)]">
             Users &amp; Access Management
           </h1>
@@ -192,26 +204,29 @@ export function UserAccessView({ data, onRefresh, onError }: UserAccessViewProps
 
       {tab === 'users' && (
         <div className="space-y-4">
-          <div className="flex flex-wrap items-center gap-3">
-            <input
-              type="search"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search by name or email..."
-              className="w-full max-w-xs rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-[#0F4C5C] focus:outline-none"
-            />
-            <select
-              value={roleFilter}
-              onChange={(e) => setRoleFilter(e.target.value)}
-              className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-700 focus:border-[#0F4C5C] focus:outline-none"
-            >
-              <option value="ALL">All roles</option>
-              {ALL_ROLES.map((r) => (
-                <option key={r} value={r}>
-                  {formatRoleLabel(r)}
-                </option>
-              ))}
-            </select>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-3">
+              <input
+                type="search"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search by name or email..."
+                className="w-full max-w-xs rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-[#0F4C5C] focus:outline-none"
+              />
+              <select
+                value={roleFilter}
+                onChange={(e) => setRoleFilter(e.target.value)}
+                className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-700 focus:border-[#0F4C5C] focus:outline-none"
+              >
+                <option value="ALL">All roles</option>
+                {ALL_ROLES.map((r) => (
+                  <option key={r} value={r}>
+                    {formatRoleLabel(r)}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <span className="text-xs text-slate-500 tabular-nums">{users.length} user(s) shown</span>
           </div>
 
           <div className="overflow-hidden rounded-lg border border-slate-200 bg-white">
@@ -229,7 +244,26 @@ export function UserAccessView({ data, onRefresh, onError }: UserAccessViewProps
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {users.map((u) => {
+                  {users.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="px-4 py-10 text-center text-xs text-slate-500">
+                        <p>No users match the current filter.</p>
+                        {(search.trim() || roleFilter !== 'ALL') && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSearch('');
+                              setRoleFilter('ALL');
+                            }}
+                            className="mt-2 font-medium text-[#0F4C5C] hover:underline"
+                          >
+                            Clear filters
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ) : (
+                    users.map((u) => {
                     const partner = u.partnerId ? data.partners.find((p) => p.id === u.partnerId) : null;
                     const driver = u.driverId ? data.drivers.find((d) => d.id === u.driverId) : null;
                     const isSelf = u.id === data.user.id;
@@ -297,7 +331,8 @@ export function UserAccessView({ data, onRefresh, onError }: UserAccessViewProps
                         </td>
                       </tr>
                     );
-                  })}
+                    })
+                  )}
                 </tbody>
               </table>
             </div>
@@ -388,11 +423,24 @@ export function UserAccessView({ data, onRefresh, onError }: UserAccessViewProps
 
       {/* Invite User Modal */}
       {inviteOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4" role="dialog" aria-modal="true">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-[1px]"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (!busy && e.target === e.currentTarget) setInviteOpen(false);
+          }}
+        >
           <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-lg border border-slate-200 bg-white shadow-lg">
             <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
               <h2 className="text-base font-semibold text-slate-900">Invite platform user</h2>
-              <button type="button" onClick={() => setInviteOpen(false)} className="p-1 text-slate-500 hover:text-slate-900">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setInviteOpen(false)}
+                className="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
+                aria-label="Close invite modal"
+              >
                 <X className="h-4 w-4" />
               </button>
             </div>
@@ -473,7 +521,10 @@ export function UserAccessView({ data, onRefresh, onError }: UserAccessViewProps
               {(invRole === 'PARTNER_ADMIN' || invRole === 'RIDER') && (
                 <div>
                   <label className="mb-1 block font-medium text-slate-700">
-                    Fleet partner {invRole === 'PARTNER_ADMIN' ? '(required)' : '(optional for hub rider)'}
+                    Fleet partner{' '}
+                    {invRole === 'PARTNER_ADMIN'
+                      ? '(required)'
+                      : '(required for new dispatch offers per DEC-107)'}
                   </label>
                   <select
                     required={invRole === 'PARTNER_ADMIN'}
@@ -481,7 +532,7 @@ export function UserAccessView({ data, onRefresh, onError }: UserAccessViewProps
                     onChange={(e) => setInvPartnerId(e.target.value)}
                     className="w-full rounded-md border border-slate-300 px-3 py-2 text-slate-900 focus:border-[#0F4C5C] focus:outline-none"
                   >
-                    <option value="">None (Direct local hub)</option>
+                    <option value="">None (no partner — excluded from new offers)</option>
                     {data.partners.map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.displayName} ({p.code})
@@ -552,14 +603,27 @@ export function UserAccessView({ data, onRefresh, onError }: UserAccessViewProps
 
       {/* Edit User Drawer */}
       {editingUser && (
-        <div className="fixed inset-0 z-50 flex justify-end bg-slate-900/40" role="dialog" aria-modal="true">
+        <div
+          className="fixed inset-0 z-50 flex justify-end bg-slate-900/40 backdrop-blur-[1px]"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (!busy && e.target === e.currentTarget) setEditingUser(null);
+          }}
+        >
           <div className="flex h-full w-full max-w-md flex-col bg-white shadow-xl">
             <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
               <div>
                 <h2 className="text-base font-semibold text-slate-900">Edit access profile</h2>
                 <p className="text-xs text-slate-500">{editingUser.email}</p>
               </div>
-              <button type="button" onClick={() => setEditingUser(null)} className="p-1 text-slate-500 hover:text-slate-900">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setEditingUser(null)}
+                className="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
+                aria-label="Close edit user drawer"
+              >
                 <X className="h-4 w-4" />
               </button>
             </div>
@@ -634,7 +698,7 @@ export function UserAccessView({ data, onRefresh, onError }: UserAccessViewProps
                     onChange={(e) => setEdPartnerId(e.target.value)}
                     className="w-full rounded-md border border-slate-300 px-3 py-2 text-slate-900"
                   >
-                    <option value="">None (Direct local hub)</option>
+                    <option value="">None (no partner — excluded from new offers)</option>
                     {data.partners.map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.displayName}

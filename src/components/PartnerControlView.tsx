@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Plus, X, FileCheck2 } from 'lucide-react';
 import type { FleetPartner } from '../../shared/types.ts';
 import { api, type WorkspacePayload } from '../lib/api.ts';
@@ -39,6 +39,18 @@ export function PartnerControlView({ data, onRefresh, onError }: PartnerControlV
 
   const isSuperOrRegional = data.user.role === 'SUPER_ADMIN' || data.user.role === 'REGIONAL_ADMIN';
   const isPartnerAdmin = data.user.role === 'PARTNER_ADMIN';
+
+  useEffect(() => {
+    const anyOpen = Boolean(selectedId || appOpen);
+    if (!anyOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || busy || confirmState) return;
+      if (appOpen) setAppOpen(false);
+      else if (selectedId) setSelectedId(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedId, appOpen, busy, confirmState]);
 
   const partners = data.partners.filter((p) => {
     const q = search.trim().toLowerCase();
@@ -151,24 +163,27 @@ export function PartnerControlView({ data, onRefresh, onError }: PartnerControlV
         )}
       </div>
 
-      <div className="flex flex-wrap items-center gap-3">
-        <input
-          type="search"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder="Search partner name, code, or legal entity..."
-          className="w-full max-w-xs rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-[#0F4C5C] focus:outline-none"
-        />
-        <select
-          value={stateFilter}
-          onChange={(e) => setStateFilter(e.target.value)}
-          className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-700"
-        >
-          <option value="ALL">All states</option>
-          <option value="PENDING_REVIEW">Pending review</option>
-          <option value="APPROVED">Approved</option>
-          <option value="SUSPENDED">Suspended</option>
-        </select>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <input
+            type="search"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search partner name, code, or legal entity..."
+            className="w-full max-w-xs rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-[#0F4C5C] focus:outline-none"
+          />
+          <select
+            value={stateFilter}
+            onChange={(e) => setStateFilter(e.target.value)}
+            className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-700 focus:border-[#0F4C5C] focus:outline-none"
+          >
+            <option value="ALL">All states</option>
+            <option value="PENDING_REVIEW">Pending review</option>
+            <option value="APPROVED">Approved</option>
+            <option value="SUSPENDED">Suspended</option>
+          </select>
+        </div>
+        <span className="text-xs text-slate-500 tabular-nums">{partners.length} partner(s) shown</span>
       </div>
 
       <div className="overflow-hidden rounded-lg border border-slate-200 bg-white">
@@ -185,7 +200,26 @@ export function PartnerControlView({ data, onRefresh, onError }: PartnerControlV
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {partners.map((partner) => {
+              {partners.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="px-4 py-10 text-center text-xs text-slate-500">
+                    <p>No fleet partners match the current filter.</p>
+                    {(search.trim() || stateFilter !== 'ALL') && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSearch('');
+                          setStateFilter('ALL');
+                        }}
+                        className="mt-2 font-medium text-[#0F4C5C] hover:underline"
+                      >
+                        Clear filters
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ) : (
+                partners.map((partner) => {
                 const rosterCount = data.drivers.filter((d) => d.partnerId === partner.id).length;
                 const docs = partner.documents ?? [];
                 const verifiedDocs = docs.filter((d) => d.verified).length;
@@ -202,13 +236,13 @@ export function PartnerControlView({ data, onRefresh, onError }: PartnerControlV
                         .map((zId) => data.zones.find((z) => z.id === zId)?.code ?? zId)
                         .join(', ')}
                     </td>
-                    <td className="px-3 py-3 font-mono tabular-nums text-slate-700">
+                    <td className="px-3 py-3 font-mono tabular-nums text-slate-700 whitespace-nowrap">
                       {partner.dailyCapacity}/day · {rosterCount} driver(s)
                     </td>
-                    <td className="px-3 py-3 font-mono tabular-nums text-slate-700">
+                    <td className="px-3 py-3 font-mono tabular-nums text-slate-700 whitespace-nowrap">
                       {verifiedDocs} / {docs.length}
                     </td>
-                    <td className="px-3 py-3">
+                    <td className="px-3 py-3 whitespace-nowrap">
                       <span className={verificationTextClass(partner.verificationState)}>
                         {partner.verificationState.replaceAll('_', ' ')}
                       </span>
@@ -224,7 +258,8 @@ export function PartnerControlView({ data, onRefresh, onError }: PartnerControlV
                     </td>
                   </tr>
                 );
-              })}
+                })
+              )}
             </tbody>
           </table>
         </div>
@@ -232,7 +267,14 @@ export function PartnerControlView({ data, onRefresh, onError }: PartnerControlV
 
       {/* Partner Detail Drawer */}
       {selected && (
-        <div className="fixed inset-0 z-50 flex justify-end bg-slate-900/40" role="dialog" aria-modal="true">
+        <div
+          className="fixed inset-0 z-50 flex justify-end bg-slate-900/40 backdrop-blur-[1px]"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (!busy && e.target === e.currentTarget) setSelectedId(null);
+          }}
+        >
           <div className="flex h-full w-full max-w-xl flex-col bg-white shadow-xl">
             <div className="flex items-start justify-between border-b border-slate-200 px-5 py-4">
               <div>
@@ -241,7 +283,13 @@ export function PartnerControlView({ data, onRefresh, onError }: PartnerControlV
                   {selected.code} · {selected.legalName}
                 </p>
               </div>
-              <button type="button" onClick={() => setSelectedId(null)} className="p-1 text-slate-500 hover:text-slate-900">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setSelectedId(null)}
+                className="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
+                aria-label="Close partner drawer"
+              >
                 <X className="h-4 w-4" />
               </button>
             </div>
@@ -473,11 +521,24 @@ export function PartnerControlView({ data, onRefresh, onError }: PartnerControlV
 
       {/* New Partner Application Modal */}
       {appOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4" role="dialog" aria-modal="true">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-[1px]"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (!busy && e.target === e.currentTarget) setAppOpen(false);
+          }}
+        >
           <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-lg border border-slate-200 bg-white shadow-lg">
             <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
               <h2 className="text-base font-semibold text-slate-900">New fleet partner application</h2>
-              <button type="button" onClick={() => setAppOpen(false)} className="p-1 text-slate-500">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setAppOpen(false)}
+                className="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
+                aria-label="Close application modal"
+              >
                 <X className="h-4 w-4" />
               </button>
             </div>
@@ -538,8 +599,8 @@ export function PartnerControlView({ data, onRefresh, onError }: PartnerControlV
                 <input required minLength={4} value={npReason} onChange={(e) => setNpReason(e.target.value)} className="w-full rounded-md border border-slate-300 px-3 py-2 text-slate-900" />
               </div>
               <div className="flex justify-end gap-2 pt-2">
-                <button type="button" onClick={() => setAppOpen(false)} className="rounded-md border border-slate-300 px-4 py-2 font-medium text-slate-700">Cancel</button>
-                <button type="submit" disabled={busy || npZones.length === 0} className="rounded-md bg-[#0F4C5C] px-4 py-2 font-medium text-white disabled:opacity-60">
+                <button type="button" disabled={busy} onClick={() => setAppOpen(false)} className="rounded-md border border-slate-300 px-4 py-2 font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60">Cancel</button>
+                <button type="submit" disabled={busy || npZones.length === 0} className="rounded-md bg-[#0F4C5C] px-4 py-2 font-medium text-white hover:bg-[#0B3A47] disabled:opacity-60">
                   {busy ? 'Submitting...' : 'Submit application'}
                 </button>
               </div>
