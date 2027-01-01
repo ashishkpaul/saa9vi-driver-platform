@@ -171,4 +171,4 @@
 - `docs/api/CONTRACT-v1-CANDIDATE.md` — Stage 0 candidate draft (NOT frozen)
 - `docs/api/CONTRACT-PENDING.md` — active pending integration contract status
 - `docs/production-readiness-gates.md` — cutover gate status and verified Cloud SQL schema state
-- `edu-commerce` PR #124 (merged, `DEC-107`–`DEC-112`), PR #125 (merged, `DEC-113`), and PR #126 (merged, `DEC-114` phone rule + C2b builder notes) — cross-repo alignment decisions
+- `edu-commerce` PR #124 (merged, `DEC-107`–`DEC-112`), PR #125 (merged, `DEC-113`), PR #126 (merged, `DEC-114`), PR #128 (hygiene), and PR #129 (zone/enrolment API plan + Security review note) — cross-repo alignment decisions

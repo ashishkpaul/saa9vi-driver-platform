@@ -74,7 +74,7 @@ All four operations remain gated behind `503 LIVE_INTEGRATION_DISABLED` until co
 - Dual-key rotation: `current` + `previous` active signing secrets (matching Saa9vi's `DEC-106` env naming).
 - **Canonical signing string (draft — Security to confirm exact details before freeze):**
   `<keyId>.<timestamp>.<method>.<path-with-canonical-query>.<sha256-hex-of-exact-raw-body>`
-  - Must explicitly pin down: query-string normalization/inclusion rule, using SHA-256 hex digest of the exact raw body (preferred over embedding raw body bytes), and credential scopes/revocation SLA.
+  - Must explicitly pin down: **5 segments** (`<path-with-canonical-query>`) vs. **6 segments** (`<path>.<canonical query>`), query-string normalization/inclusion rule, **`v1=` prefix vs. plain lowercase hex** on `X-Signature`, using SHA-256 hex digest of the exact raw body (preferred over embedding raw body bytes), and credential scopes/revocation SLA.
 
 ---
 
@@ -122,9 +122,11 @@ All four operations remain gated behind `503 LIVE_INTEGRATION_DISABLED` until co
 
 `edu-commerce` commercial zone configuration is **authoritative** for commercial eligibility. Driver Platform operational zones act as **defense in depth** (no live auto-sync API in v1). Whenever Operations adds, modifies, or disables a zone or pincode:
 
-1. Update and approve the commercial zone in `edu-commerce` (source of truth).
-2. Mirror the matching `pincodes`, `localDistanceCapKm` (`<= 7 km`), `maxDeliveryAttempts`, and `enabled` flag in Driver Platform's `OperationalZone`.
-3. Verify `OperationalZone.saa9viDispatchZoneRef` matches the **same Saa9vi zone code** sent as `saa9viZoneId` in `create` requests (§3), and record the change reason in audit logs on both sides.
+1. **Update order (prevents a window where Saa9vi sends a pincode the Driver Platform rejects):**
+   - **Widening** (adding pincodes or increasing distance cap within `<= 7 km`): update Driver Platform `OperationalZone` **first**, then enable in `edu-commerce`.
+   - **Narrowing** (removing pincodes, lowering cap, or disabling): update `edu-commerce` **first**, then mirror on Driver Platform.
+2. Confirm `edu-commerce` commercial zone configuration (source of truth) and Driver Platform `OperationalZone` (`pincodes`, `localDistanceCapKm <= 7 km`, `maxDeliveryAttempts`, `enabled`) match.
+3. Verify `OperationalZone.saa9viDispatchZoneRef` matches the **same Saa9vi zone code** sent as `saa9viZoneId` in `create` requests (§3), and record the change reason in audit logs on both sides under the same ticket.
 4. Confirm at least one active, approved fleet partner and eligible drivers cover the zone before enabling commercial traffic.
 5. Re-run the zone serviceability sanity check and record sign-off date and operator name.
 
