@@ -1,12 +1,12 @@
 # Saa9vi Driver Platform — Roadmap (Pending Tasks)
 
-**Last updated:** 31 December 2026  
+**Last updated:** 1 January 2027  
 **Repository:** `saa9vi-driver-platform`  
 **Governance status:**
 - Production cutover: **NOT APPROVED**
 - Live Saa9vi Shipping integration: **DISABLED**
 - `docs/adr/ADR-001-boundary.md`: **Proposed**
-- `docs/api/CONTRACT-PENDING.md`: **Pending Stage 0 freeze**
+- `docs/api/CONTRACT-PENDING.md`: **Active (pending freeze)** · Candidate draft: `docs/api/CONTRACT-v1-CANDIDATE.md`
 
 > **Notice:** This roadmap is a planning and tracking checklist only. It does **not** authorize code changes, contract freeze, database migrations, infrastructure provisioning, deployment, pilot activation, or live Saa9vi Shipping integration. Follow the approval and change-control rules in `AGENT.md` before executing any task.
 
@@ -34,34 +34,44 @@
 
 ---
 
+## Finalized 5-PR Split Sequence (Approved Direction)
+
+1. **[x] PR 1 — Docs (completed locally; awaiting commit/review):** `docs/api/CONTRACT-v1-CANDIDATE.md` (draft, **not frozen**), `docs/api/CONTRACT-PENDING.md` cross-link, `docs/adr/ADR-001-boundary.md` wording aligned to `DEC-107` / `DEC-113` / `ADR-017 §8 item 8` (remains **`Proposed`** for owner ratification), and this `roadmap.md` update (including `DEC-112` checklist in `CONTRACT-v1-CANDIDATE.md` §8).
+2. **[ ] PR 2 — Schema, state-machine text, and `setHandoverVerifier` replay:** `shared/stateMachine.ts` (`DELIVERY_ASSIGNED_V1` evidence-only, `202` new / `200` replay on `create`); `shared/schemas.ts` (remove `providerLane` from `CreateDeliveryCommandSchema`, `.strict()` on `CreateDeliveryCommandSchema` + `ContactRefSchema` + `GeoPointSchema`, optional `maxDeliveryAttempts`, optional nullable `quoteRef`, E.164 regex only on `ContactRefSchema.phone`); `min(request, zone)` enforcement; `setHandoverVerifier` `200` replay / `409 IDEMPOTENCY_CONFLICT` / `409 STALE_VERIFIER_GENERATION`; temporary internal `'LOCAL_FLEET_PARTNER'` default for `NOT NULL` DB column until PR 4; `docs/api/fixtures/`; updated tests (keeping `503 LIVE_INTEGRATION_DISABLED` enforced).
+3. **[ ] PR 3 — Handover verifier (gated on Security + Partner #1 OTP answer):** Server-side **pepper** stored outside the database (HMAC + optional `scrypt`), byte encoding, rotation, lockout/expiry tests.
+4. **[ ] PR 4 — `providerLane` data migration:** Forward Drizzle migration making `deliveries.provider_lane` nullable/deprecated, optional `SnapshotDeliverySchema.providerLane`, removing `LOCAL_HUB` partner-null filtering across repo/service/seed/adapter/UI files.
+5. **[ ] PR 5 — Section D automated dispatch:** Auto-start offers on create, shared Redis presence (`unknown` unavailable, exclude `BUSY`), partner ranking/`dailyCapacity`, reassignment on expiry, escalation to Operations.
+
+---
+
 ## P0 — Governance & Contract Freeze (Must Close First)
 
-- [ ] **DP-01 — Ratify `docs/adr/ADR-001-boundary.md`**
-  - Align wording with `DEC-107`: Saa9vi Shipping selects the **lane/provider type**; Driver Platform selects the **fleet partner and driver**, with Saa9vi-owned drivers modeled as a Saa9vi-owned fleet partner.
-  - Record approving owner, acceptance date, accepted commit SHA, and any superseding ADR/decision references.
+- [ ] **DP-01 — Ratify `docs/adr/ADR-001-boundary.md`** *(owner sign-off)*
+  - Wording aligned in PR 1 with `DEC-107` (lane vs. partner; Saa9vi-owned fleet partner) and `DEC-113` (direct single-leg workflow in v1).
+  - Pending owner acceptance: record approving owner, acceptance date, accepted commit SHA, and any superseding ADR/decision references.
   - *Note:* ADR acceptance alone does not enable live integration.
 
 - [ ] **DP-02 — Resolve dispatch & cancellation semantics**
-  - Update `DELIVERY_ASSIGNED_V1` in `shared/stateMachine.ts` (lines 54–56) so it no longer maps to `dispatchStatus=ACCEPTED` (`DEC-106`, `DEC-111`); document durable-receipt create response semantics (`202` new, `200` replay).
-  - Reconcile and confirm formal status of Saa9vi's `ADR-017 §8 item 8` cancellation amendment on this side before updating "pending ADR-017" notes in `shared/stateMachine.ts` and `docs/adr/ADR-001-boundary.md`.
+  - Update `DELIVERY_ASSIGNED_V1` in `shared/stateMachine.ts` (lines 54–56) in PR 2 so it no longer maps to `dispatchStatus=ACCEPTED` (`DEC-106`, `DEC-111`); document durable-receipt create response semantics (`202` new, `200` replay).
+  - Confirm formal alignment with `edu-commerce`'s accepted `ADR-017 §8 item 8` cancellation direction on this side.
 
-- [ ] **DP-03 — Freeze the API contract (`docs/api/CONTRACT-v1.md`)** *(do not create prematurely)*
-  - Jointly approve OpenAPI/JSON schemas for `create`, `cancel`, `setHandoverVerifier`, and `read`, including required/optional fields, HTTP statuses (`401`, `409`, `422`), error codes, idempotency retention, and retry semantics.
-  - **Recorded cross-repo direction (`DEC-107`–`DEC-112`, docs only in `edu-commerce` PR #124 `cf3bd37`):**
+- [ ] **DP-03 — Freeze the API contract (`docs/api/CONTRACT-v1.md`)** *(promote from `CONTRACT-v1-CANDIDATE.md` only after freeze gates close)*
+  - **Accepted cross-repo decisions (`DEC-107`–`DEC-113`, `edu-commerce` PR #124 merged + PR #125 merged):**
     - **`DEC-107`:** Saa9vi picks the lane; Driver Platform picks partner and driver; Saa9vi-owned drivers are a Saa9vi-owned fleet partner; `providerLane` leaves the cross-repo contract.
     - **`DEC-108`:** Live checkout quote out of v1; optional nullable `quoteRef` reserved and unused.
     - **`DEC-109`:** Driver Platform wire names adopted (`schemaVersion`, `saa9viFulfillmentRef`, flat `addressLine`, `location {lat, lng}`).
-    - **`DEC-110` (limits & formats):** `maxDeliveryAttempts` is `min(request, zone)`; IDs cross as prefixed opaque strings (`ful_`, `ch_`); `addressLines[]` joined with `", "` and rejected over `240` chars (never truncated); `phone` must be E.164; `accuracyM` stays optional.
-    - **`DEC-111` (strictness & semantics):** v1 rejects unknown fields with `quoteRef` explicitly declared; `create` response means durably accepted (`202` new, `200` replay); `DELIVERY_ASSIGNED_V1` is evidence only; `DELIVERY_CANCEL_REFUSED_V1` fires once per refused cancel; reused idempotency key with a different payload returns `409 IDEMPOTENCY_CONFLICT` on every mutating command.
-    - **`DEC-112` (allowlist):** Saa9vi's commercial zone config is authoritative; Driver Platform operational zone is defense in depth; Operations follows one checklist whenever a zone or pincode changes.
-  - **Still undecided / to implement in `saa9vi-driver-platform`:**
-    - Domestic 10-digit Indian phone normalization rule to E.164 (default `+91` candidate not yet formally recorded).
-    - `providerLane` schema/column migration approach (`shared/schemas.ts:26`, `src/db/schema.ts:147`).
-    - Enforce `z.strict()` on `CreateDeliveryCommandSchema` (currently strips unknown fields silently), add reserved nullable `quoteRef`, and enforce `min(request, zone)` for `maxDeliveryAttempts`.
-    - Add shared cross-repo conformance fixtures.
+    - **`DEC-110` (limits & formats):** `maxDeliveryAttempts` is `min(request, zone)`; IDs cross as prefixed opaque strings (`ful_`, `ch_`); `addressLines[]` joined with `", "` and rejected over `240` chars (never truncated); `phone` must be E.164 (**Saa9vi owns `+91` / `0`-prefix / `91`-prefix normalization**; Driver Platform validates E.164 only); `accuracyM` stays optional.
+    - **`DEC-111` (strictness & semantics):** v1 rejects unknown fields (top-level & nested) with `quoteRef` explicitly declared; `create` response means durably accepted (`202` new, `200` replay); `DELIVERY_ASSIGNED_V1` is evidence only; `DELIVERY_CANCEL_REFUSED_V1` fires once per refused cancel; reused idempotency key with a different payload returns `409 IDEMPOTENCY_CONFLICT` on `create`, `cancel`, and `setHandoverVerifier` (with `200` replay on identical `(deliveryId, verifierGeneration)`).
+    - **`DEC-112` (allowlist):** Saa9vi's commercial zone config is authoritative; Driver Platform operational zone is defense in depth; Operations checklist recorded in `docs/api/CONTRACT-v1-CANDIDATE.md` §8.
+    - **`DEC-113` (accepted via merged PR #125):** Direct single-leg local delivery is the only v1 workflow; two-leg hub and courier shipping are separate gated designs; automated dispatch is a milestone before scaling past one supervised partner.
+  - **Still open before freezing `CONTRACT-v1.md`:**
+    - Pilot Partner #1 call (Rider PWA vs. API, OTP ownership, live GPS/webhooks, rate card/SLA/distance/cancel cutoff).
+    - Saa9vi decision on domestic Indian phone normalization (`+91`, `0`-prefix, bare `91`-prefix).
+    - Security confirmation on HMAC-SHA256 canonical signing string (query string + SHA-256 body digest + `timingSafeEqual` + separate outbound/inbound keys) and peppered handover-verifier construction.
+    - Operations staffing sign-off for `SUPERVISED_SINGLE_PARTNER` mode vs. waiting for PR 5 automated dispatch.
 
-- [ ] **DP-04 — Freeze request-signing & credential security**
-  - Finalize `keyId` header, signature encoding (`hex` vs `base64url`), canonicalization rules, HMAC-SHA256 test vectors, credential scopes, timestamp/replay behavior, and key rotation/revocation protocol.
+- [ ] **DP-04 — Freeze request-signing & credential security** *(pending Security confirmation; draft in `CONTRACT-v1-CANDIDATE.md` §4)*
+  - Finalize `X-Key-Id`, `X-Timestamp`, lowercase `hex` `X-Signature`, query-string canonicalization, SHA-256 body digest, `timingSafeEqual`, separate outbound/inbound keys, scopes, and `current` + `previous` key rotation/revocation protocol.
 
 - [ ] **DP-05 — Freeze the event contract**
   - Approve canonical event envelope, JSON Schemas, canonical event catalogue (confirming `DELIVERY_CANCEL_REFUSED_V1` fires once per refused cancel per `DEC-111`), event-to-Saa9vi mapping, signing, ordering, delivery guarantees, deduplication, and quarantine rules.
@@ -157,6 +167,7 @@
 
 - `AGENT.md` — open backlog (`DP-01`–`DP-12`) and change-control rules
 - `docs/adr/ADR-001-boundary.md` — independent facts-only boundary ADR (`Proposed`)
-- `docs/api/CONTRACT-PENDING.md` — pending Stage 0 integration contract
+- `docs/api/CONTRACT-v1-CANDIDATE.md` — Stage 0 candidate draft (NOT frozen)
+- `docs/api/CONTRACT-PENDING.md` — active pending integration contract status
 - `docs/production-readiness-gates.md` — cutover gate status and verified Cloud SQL schema state
-- `edu-commerce` PR #124 (`cf3bd37`, `docs/implementation/DISPATCH-DRIVER-CONTRACT-ALIGNMENT.md`, `DEC-107`–`DEC-112`) — cross-repo alignment decisions (docs only)
+- `edu-commerce` PR #124 (merged, `DEC-107`–`DEC-112`) and PR #125 (merged, `DEC-113`) — cross-repo alignment decisions

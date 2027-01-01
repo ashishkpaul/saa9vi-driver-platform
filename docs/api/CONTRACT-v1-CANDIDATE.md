@@ -1,0 +1,133 @@
+# Saa9vi Driver Platform — Integration Contract v1 (Candidate / Draft)
+
+**Status:** **CANDIDATE / DRAFT — NOT FROZEN**  
+**Last updated:** 1 January 2027  
+**Repository:** `saa9vi-driver-platform`  
+**Live Saa9vi Shipping integration:** **DISABLED** (`503 LIVE_INTEGRATION_DISABLED`, fail-closed)  
+**Production cutover:** **NOT APPROVED**  
+**Companion status:** `docs/api/CONTRACT-PENDING.md` remains active until this candidate is formally frozen as `docs/api/CONTRACT-v1.md`.
+
+> **Freeze Gate:** Do **not** rename or promote this file to `docs/api/CONTRACT-v1.md` until:
+> 1. Pilot Partner #1 confirms handover OTP ownership (our verifier vs. partner OTP),
+> 2. Security confirms the HMAC-SHA256 signing details (§4) and the peppered handover-verifier construction (§5), and
+> 3. The owner explicitly ratifies `docs/adr/ADR-001-boundary.md` and authorizes the freeze.
+
+---
+
+## 1. System Boundary & Workflow Scope (`DEC-107`, `DEC-113`)
+
+- **Lane vs. partner (`DEC-107`):** Saa9vi Shipping selects the **lane/provider type** and sends **one create request per delivery**. Inside the local lane, the Driver Platform selects the **fleet partner and driver**. Drivers Saa9vi itself hires belong to a **Saa9vi-owned fleet partner** (no special hub-direct case; `providerLane` leaves the cross-repository wire contract).
+- **Workflow scope (`DEC-113`, accepted via merged `edu-commerce` PR #125):** **Direct single-leg local delivery** (`seller → one rider → buyer`, within the `7 km` cap; Saa9vi historical provider code `local-hub`) is the **only workflow in v1**. Two-leg local hubs and national/courier shipping are separate, gated workflows.
+- **No money movement (`DEC-108`):** No buyer charges, fees, commissions, rider payouts, or partner settlements exist in the Driver Platform (`ADR-018` remains `Proposed`). Live checkout quotes are **out of v1**; optional nullable `quoteRef` is reserved and carries no meaning.
+- **Provisional OTP ownership:** Saa9vi Shipping owns handover-code generation by default (`ADR-017`). Revisit before freezing if Pilot Partner #1 requires generating its own OTP via API.
+
+---
+
+## 2. Service Operations (Wire Names per `DEC-109`)
+
+All four operations remain gated behind `503 LIVE_INTEGRATION_DISABLED` until contract freeze and explicit owner cutover approval.
+
+| Operation | Method & Route | Success Status | Idempotency Key & Conflict Rule (`DEC-111`) |
+|---|---|---|---|
+| `create` | `POST /api/integration/v1/deliveries` | `202 Accepted` (new), `200 OK` (idempotent replay) | `dispatchRequestId` (permanently `UNIQUE` on `deliveries.dispatch_request_id`!). Matching payload hash replays `200`; mismatched payload hash returns `409 IDEMPOTENCY_CONFLICT`. |
+| `cancel` | `POST /api/integration/v1/deliveries/cancel` | `200 OK` | `cancel:${dispatchRequestId}`. Matching payload hash replays `200` with `idempotentReplay: true` (no duplicate events); mismatched payload hash returns `409 IDEMPOTENCY_CONFLICT`. |
+| `setHandoverVerifier` | `POST /api/integration/v1/handover-verifiers` | `200 OK` | `${deliveryId}:gen:${verifierGeneration}`. **Approved replay rule:** identical payload hash returns `200` idempotent replay; mismatched payload hash returns `409 IDEMPOTENCY_CONFLICT`; strictly lower generation returns `409 STALE_VERIFIER_GENERATION`. Never resets wrong-code counter or lockout. |
+| `read` | `GET /api/integration/v1/deliveries/:ref` | `200 OK` | Read-only summary (`deliveryId`, `dispatchRequestId`, `channelId`, `state`, `lifecycleCursor`, counters, evidence refs). Never exposes buyer address/phone dump, plaintext code, or verifier digest. |
+
+### Create Receipt Semantics (`DEC-106`, `DEC-111`)
+
+- A verified `202` (new) or `200` (idempotent replay) response from `POST /api/integration/v1/deliveries` means the Driver Platform has **durably accepted** the dispatch request (`QUEUED`). On the Saa9vi side, this sets `dispatchStatus = ACCEPTED`.
+- **`DELIVERY_ASSIGNED_V1` is assignment/tracking evidence only** and **never** changes `dispatchStatus` on the Saa9vi side.
+
+---
+
+## 3. Payload Contract, Limits & Strictness (`DEC-108`–`DEC-111`)
+
+### Create Request Candidate Fields (`schemaVersion: 1`)
+
+- **Strict validation (`DEC-111`):** Reject unknown fields at the top level **and** inside nested `pickup`, `drop`, and `location` objects (`z.strict()`). New fields are introduced only by bumping `schemaVersion`.
+- **`providerLane`:** **Removed** from the cross-repository wire contract (`DEC-107`). *(Database column deprecation/migration in `deliveries.provider_lane` is handled separately in PR 4.)*
+- **`quoteRef`:** Optional nullable `string | null`, reserved and unused in v1 (`DEC-108`).
+- **`maxDeliveryAttempts`:** Optional positive integer on request (`DEC-110`). Effective limit is `min(request.maxDeliveryAttempts, zone.maxDeliveryAttempts)`; when omitted, `zone.maxDeliveryAttempts` applies.
+- **Prefixed opaque IDs (`DEC-110`):** Keep `min(2).max(120)` on `saa9viFulfillmentRef` and `channelId`; Saa9vi sends prefixed opaque strings (e.g., `ful_<id>`, `ch_<token>`), never raw internal database IDs.
+- **`dispatchRequestId`:** `min(3).max(120)` (`edu-commerce` stores `varchar(64)`, generating `dr_<uuid>` at 39 chars).
+- **`addressLine` (`DEC-110`):** Flat `string`, `min(3).max(240)`. Saa9vi joins non-empty address lines with `", "` and refuses payloads over 240 characters (`PAYLOAD_INVALID`) — **never truncated**.
+- **`label`:** `min(1).max(120)`.
+- **`phone` (`DEC-110`):** Must be **E.164** (`^\+[1-9]\d{6,14}$`). **The Driver Platform validates E.164 only and never guesses a country code.** Country-code normalization (e.g., India `+91`, `0`-prefix, and bare `91`-prefix rules) belongs on the **Saa9vi side** when building the request and must be recorded as a decision there.
+- **`location` & `accuracyM` (`DEC-110`):** `{ lat, lng, accuracyM? }` or `null`, with `coordSource` in `BUYER_PIN | GEOCODED | MISSING`. `accuracyM` stays optional until the coordinate source (`coordAccuracyM`) is approved under Legal gates.
+
+---
+
+## 4. Request Signing — DRAFT (Pending Security Confirmation)
+
+**Candidate baseline (NOT frozen until Security signs off):**
+- Algorithm: `HMAC-SHA256` with constant-time comparison (`crypto.timingSafeEqual`).
+- Separate key pairs for **outbound Saa9vi → Driver Platform** commands and **inbound Driver Platform → Saa9vi** events (never share one secret across both directions).
+- Headers: `X-Key-Id`, `X-Timestamp` (integer unix seconds, max `±300 s` skew, atomic replay protection), `X-Signature` (lowercase `hex`).
+- Dual-key rotation: `current` + `previous` active signing secrets (matching Saa9vi's `DEC-106` env naming).
+- **Canonical signing string (draft — Security to confirm exact details before freeze):**
+  `<keyId>.<timestamp>.<method>.<path-with-canonical-query>.<sha256-hex-of-exact-raw-body>`
+  - Must explicitly pin down: query-string normalization/inclusion rule, using SHA-256 hex digest of the exact raw body (preferred over embedding raw body bytes), and credential scopes/revocation SLA.
+
+---
+
+## 5. Handover Verifier — DRAFT (Pending Security Confirmation & Partner #1 Call)
+
+- **Plaintext code is never sent to or stored by the Driver Platform**, and riders never receive it.
+- **Approved invariants:** Strictly increasing `(deliveryId, verifierGeneration)` for new codes, single use, expiry, constant-time comparison, delivery-wide wrong-code counter and lockout (default 5 tries / 15 min), and **never resetting counters or lockouts on resend**.
+- **Critical Security gap to close before freeze:** A 6-digit numeric code has only `1,000,000` possibilities, so a slow hash alone (`scrypt`) **can still be brute-forced offline if the database leaks**.
+  - **Required direction:** Use a **server-side peppered HMAC** (pepper held **outside** the database in secret manager/KMS), on top of or alongside a memory-hard KDF (`scrypt`), with versioned `algorithmLabel` and pepper rotation.
+  - **Do not implement PR 3** until Security confirms the exact construction, byte encoding, and rotation protocol.
+- **Partner #1 dependency:** Provisional default is Saa9vi-owned OTP (`ADR-017`). If Pilot Partner #1 requires generating its own OTP via API, amend this section before freezing.
+
+---
+
+## 6. Event Contract & Cancellation Semantics
+
+- Canonical v1 event envelope: `{ event, version: 1, eventId, timestamp, dispatchRequestId, deliveryId, channelId, payload }`.
+- Canonical events:
+  - `DELIVERY_ASSIGNED_V1` — **evidence/tracking only**; never changes `dispatchStatus`.
+  - `DELIVERY_PICKUP_CONFIRMED_V1`
+  - `DELIVERY_OUT_FOR_DELIVERY_V1` (optional)
+  - `DELIVERY_ATTEMPT_FAILED_V1`
+  - `DELIVERY_DROPOFF_CONFIRMED_V1`
+  - `DELIVERY_RETURNED_V1` — **evidence-only** until `ADR-011` defines commercial returns.
+  - `DELIVERY_FAILED_V1`
+  - `DELIVERY_CANCELLED_V1`
+  - `DELIVERY_CANCEL_REFUSED_V1` — **canonical v1 event (`DEC-111`)**, emitted **strictly once** per refused cancel command.
+- **Cancellation alignment:** `edu-commerce` records acknowledgement-first cancellation as accepted direction in `ADR-017 §8 item 8`. This repository continues to note formal cross-repo alignment status in `docs/adr/ADR-001-boundary.md` and `shared/stateMachine.ts` until owner ratification closes `DP-01`/`DP-02`.
+
+---
+
+## 7. Operational Timings, Retention & Pilot Mode
+
+| Setting | Candidate Value | Guardrail / Note |
+|---|---|---|
+| Idempotency record retention | `30 days` | Safe **only** because `deliveries.dispatch_request_id` remains **permanently `UNIQUE`** in PostgreSQL so a late replay can never create a duplicate delivery. |
+| Outbound Driver → Saa9vi webhook timeout | `10 s` | Configurable at cutover; external calls never run inside DB transactions. |
+| Outbound Driver → Saa9vi max retries | `5` (exponential backoff → quarantine/DLQ) | **Separate** from Saa9vi's own outbound sender retry count (`8`). |
+| Pilot dispatch mode | `SUPERVISED_SINGLE_PARTNER` (provisional) | Because automated dispatch (Section D / PR 5) is not yet built, supervised mode requires a **named Operations owner** starting each offer until PR 5 lands. |
+
+---
+
+## 8. Two-Allowlist Operations Checklist (`DEC-112`)
+
+`edu-commerce` commercial zone configuration is **authoritative** for commercial eligibility. Driver Platform operational zones act as **defense in depth** (no live auto-sync API in v1). Whenever Operations adds, modifies, or disables a zone or pincode:
+
+1. Update and approve the commercial zone in `edu-commerce` (source of truth).
+2. Mirror the matching `pincodes`, `localDistanceCapKm` (`<= 7 km`), `maxDeliveryAttempts`, and `enabled` flag in Driver Platform's `OperationalZone`.
+3. Verify the `saa9viDispatchZoneRef` link matches and record the change reason in audit logs on both sides.
+4. Confirm at least one active, approved fleet partner and eligible drivers cover the zone before enabling commercial traffic.
+5. Re-run the zone serviceability sanity check and record sign-off date and operator name.
+
+---
+
+## 9. Still Open (Blocking Final Freeze)
+
+1. Pilot Partner #1 call answers (Rider PWA vs. API, OTP ownership, live GPS/webhooks, rate card/SLA/distance/cancel cutoff).
+2. Saa9vi decision on domestic phone normalization to E.164 (`+91`, `0`-prefix, and bare `91`-prefix rules).
+3. Security confirmation on HMAC-SHA256 query-string/body-digest canonical string and separate outbound/inbound keys (§4).
+4. Security confirmation on peppered handover-verifier construction and rotation (§5).
+5. Owner ratification of `docs/adr/ADR-001-boundary.md` (`DP-01`).
+6. Operations staffing confirmation for `SUPERVISED_SINGLE_PARTNER` mode vs. waiting for automated dispatch (PR 5).
+7. Legal (`DP-10`, coordinate source, retention/masking), Finance (`ADR-018` cap), and `ADR-011` return workflow (`DP-09`).

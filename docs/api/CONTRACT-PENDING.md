@@ -1,6 +1,7 @@
 # Integration Contract Status (Pending Stage 0 Freeze)
 
-**Status:** Pending contract freeze — live integration is **disabled**.
+**Status:** Pending contract freeze — live integration is **disabled**.  
+**Candidate draft:** See [`CONTRACT-v1-CANDIDATE.md`](CONTRACT-v1-CANDIDATE.md) (draft only, **not frozen**; this file remains active until Security sign-off, Pilot Partner #1 OTP confirmation, and owner freeze approval).
 
 ## Four Service Operations
 
