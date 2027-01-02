@@ -1,0 +1,2541 @@
+{
+  "openapi": "3.1.0",
+  "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
+  "info": {
+    "title": "Saa9vi Driver Platform Integration API (Candidate Draft)",
+    "version": "1.0.0-candidate",
+    "summary": "Draft OpenAPI 3.1 contract — NOT FROZEN; live integration disabled (503 LIVE_INTEGRATION_DISABLED).",
+    "description": "**Status: CANDIDATE / DRAFT — NOT FROZEN.** Companion machine-readable spec to `docs/api/CONTRACT-v1-CANDIDATE.md`.\n\nAll four `/api/integration/v1/*` routes remain fail-closed behind `503 LIVE_INTEGRATION_DISABLED` (before HMAC checks and before any DB write) until Stage 0 contract freeze and explicit owner cutover approval.\n\n### Request Signing (`DEC-117`)\nCanonical 5-segment dot-separated signing string:\n`<keyId>.<timestamp>.<METHOD>.<path-with-canonical-query>.<sha256-hex-of-exact-raw-body>`\n- `X-Key-Id`: 1–64 chars `[A-Za-z0-9_-]` (unknown key IDs rejected generically).\n- `X-Timestamp`: 10-digit Unix seconds (`±300 s` skew).\n- `X-Signature`: `v1=<64 lowercase hex>` (HMAC-SHA256, constant-time compare).\n- Separate key pairs per direction (outbound commands vs. inbound events); dual-key rotation (`current` + `previous`).\n- **Synchronous HTTP responses are unsigned over TLS 1.2+** and echo `dispatchRequestId` where applicable (no legacy `<timestamp>.<rawBody>` response signing).\n\n### Still Open Before Freeze\n- Inbound event signing env var names and signed-push transport URL confirmation.\n- Legal sign-off on 30-day handover-verifier purge (`DP-10`).\n- `edu-commerce` `ADR-017 §8.3` payload/signing reference alignment.\n- Operations staffing confirmation for `SUPERVISED_SINGLE_PARTNER` mode vs. PR 5 `autoDispatch`.\n- Explicit owner freeze authorization and GitHub push of accepted `ADR-001`."
+  },
+  "servers": [
+    {
+      "url": "https://{driverPlatformHost}",
+      "description": "Placeholder host — live integration is DISABLED (`503 LIVE_INTEGRATION_DISABLED`).",
+      "variables": {
+        "driverPlatformHost": {
+          "default": "driver-platform.example.invalid"
+        }
+      }
+    }
+  ],
+  "tags": [
+    {
+      "name": "Commands",
+      "description": "Signed outbound commands from Saa9vi Shipping to Saa9vi Driver Platform."
+    },
+    {
+      "name": "Queries",
+      "description": "Signed read-only delivery summaries (no buyer phone/address dump, plaintext code, or verifier digest)."
+    },
+    {
+      "name": "Events (Candidate Webhook)",
+      "description": "Canonical v1 Driver Platform → Saa9vi Shipping event envelopes. Push URL and inbound env var names remain open before freeze."
+    }
+  ],
+  "security": [
+    {
+      "HmacKeyId": [],
+      "HmacTimestamp": [],
+      "HmacSignature": []
+    }
+  ],
+  "paths": {
+    "/api/integration/v1/deliveries": {
+      "post": {
+        "operationId": "createDelivery",
+        "tags": [
+          "Commands"
+        ],
+        "summary": "Accept a new single-leg local delivery dispatch request (`create`)",
+        "description": "Idempotency key: `dispatchRequestId` (permanently `UNIQUE` on `deliveries.dispatch_request_id`).\n- `202 Accepted` (`idempotentReplay: false`): durably accepted in `QUEUED` (sets `dispatchStatus = ACCEPTED` on Saa9vi).\n- `200 OK` (`idempotentReplay: true`): exact raw-body hash matches prior accepted request.\n- `409 IDEMPOTENCY_CONFLICT`: mismatched raw-body hash, or late replay after 30-day inbox retention where the permanent delivery row already exists.\n- Unknown fields (top-level or nested) are rejected by strict validation, including removed legacy fields (`providerLane`, `orderId`, `itemCount`, `requestedAt`).",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/XKeyId"
+          },
+          {
+            "$ref": "#/components/parameters/XTimestamp"
+          },
+          {
+            "$ref": "#/components/parameters/XSignature"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "Strict v1 create payload. Retries must resend the byte-identical raw body.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateDeliveryCommand"
+              },
+              "example": {
+                "schemaVersion": 1,
+                "dispatchRequestId": "dr_01950f4b-8a22-7c10-9f0e-4b1d2e3f4a5b",
+                "saa9viFulfillmentRef": "ful_01950f4b8a22",
+                "channelId": "ch_pilot_blr_01",
+                "saa9viZoneId": "sa9-dz-blr-central",
+                "pincode": "560038",
+                "distanceKm": 3.4,
+                "pickup": {
+                  "label": "Example Book Store",
+                  "phone": "+919800001001",
+                  "addressLine": "18 MG Road, Bengaluru",
+                  "pincode": "560001",
+                  "location": {
+                    "lat": 12.9756,
+                    "lng": 77.6066,
+                    "accuracyM": 16
+                  },
+                  "coordSource": "GEOCODED"
+                },
+                "drop": {
+                  "label": "Example Recipient",
+                  "phone": "+919800002002",
+                  "addressLine": "100 Feet Road, Indiranagar, Bengaluru",
+                  "pincode": "560038",
+                  "location": {
+                    "lat": 12.9718,
+                    "lng": 77.6411,
+                    "accuracyM": 12
+                  },
+                  "coordSource": "BUYER_PIN"
+                },
+                "acceptanceWindowMinutes": 15,
+                "maxDeliveryAttempts": 2,
+                "quoteRef": null,
+                "constraintsNote": "Candidate v1 fixture only (not frozen).",
+                "correlationId": "corr_example_create_001"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Idempotent replay of an already-accepted dispatch request (exact same 6-field shape as `202`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateDeliveryResponse"
+                },
+                "example": {
+                  "idempotentReplay": true,
+                  "deliveryId": "del_example01",
+                  "dispatchRequestId": "dr_01950f4b-8a22-7c10-9f0e-4b1d2e3f4a5b",
+                  "state": "QUEUED",
+                  "operationalZoneCode": "BLR-CTR",
+                  "lifecycleCursor": 1
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Dispatch request durably accepted (`QUEUED`). Unsigned over TLS 1.2+.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateDeliveryResponse"
+                },
+                "example": {
+                  "idempotentReplay": false,
+                  "deliveryId": "del_example01",
+                  "dispatchRequestId": "dr_01950f4b-8a22-7c10-9f0e-4b1d2e3f4a5b",
+                  "state": "QUEUED",
+                  "operationalZoneCode": "BLR-CTR",
+                  "lifecycleCursor": 1
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Schema validation failed (`INVALID_CREATE_PAYLOAD`), including unknown fields or non-E.164 phone numbers.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "INVALID_CREATE_PAYLOAD",
+                    "message": "Expected E.164 phone number (e.g. +919876543210)",
+                    "correlationId": "req_example001"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "DEC-117 HMAC-SHA256 verification or replay check failed (`MISSING_HEADERS`, `INVALID_TIMESTAMP`, `TIMESTAMP_SKEW_EXCEEDED`, `INVALID_SIGNATURE`, or `REPLAY_DETECTED`). Unknown key IDs return generic `INVALID_SIGNATURE`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "INVALID_SIGNATURE",
+                    "message": "Service request signature rejected (INVALID_SIGNATURE). Live integration remains disabled.",
+                    "correlationId": "req_example001"
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Reused `dispatchRequestId` with mismatched raw-body SHA-256 hash, or permanent delivery row already exists past 30-day inbox retention.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "IDEMPOTENCY_CONFLICT",
+                    "message": "dispatchRequestId was already used with a different request payload.",
+                    "correlationId": "req_example001"
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "No enabled operational zone covers the requested pincode or `distanceKm` exceeds the zone/7 km cap (`OUT_OF_RANGE`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "OUT_OF_RANGE",
+                    "message": "No enabled operational zone covers pincode 560038.",
+                    "correlationId": "req_example001"
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal server error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "INTERNAL_ERROR",
+                    "message": "An unexpected server error occurred. Please try again later.",
+                    "correlationId": "req_example001"
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Fail-closed live integration gate. Returned before signature verification and before any database write until contract freeze and explicit owner cutover approval.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "LIVE_INTEGRATION_DISABLED",
+                    "message": "Live Saa9vi Shipping integration is disabled pending Stage 0 contract freeze and owner approval.",
+                    "correlationId": "req_example001"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/integration/v1/deliveries/cancel": {
+      "post": {
+        "operationId": "cancelDelivery",
+        "tags": [
+          "Commands"
+        ],
+        "summary": "Request cancellation of an existing delivery (`cancel`)",
+        "description": "One-shot per `dispatchRequestId` (idempotency key: `cancel:${dispatchRequestId}`).\n- `QUEUED` / `ASSIGNING`: transitions immediately to `CANCELLED` and emits `DELIVERY_CANCELLED_V1`.\n- `ACCEPTED` / `CANCEL_REQUESTED`: acknowledgement-first transition to `CANCEL_REQUESTED` pending Ops/rider decision.\n- Non-terminal post-pickup states: returns `outcome: \"CANCEL_REFUSED\"` and emits `DELIVERY_CANCEL_REFUSED_V1` strictly once with `{ reason, finalRefusal: true }`.\n- Terminal states (`DELIVERED`, `RETURNED`, `FAILED`): first-ever cancel returns synchronous `200` with `outcome: \"CANCEL_REFUSED\"` and emits **no** `DELIVERY_CANCEL_REFUSED_V1` event.\n- Already `CANCELLED`: returns `200` with `outcome: \"CANCELLED\"`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/XKeyId"
+          },
+          {
+            "$ref": "#/components/parameters/XTimestamp"
+          },
+          {
+            "$ref": "#/components/parameters/XSignature"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "Strict v1 cancel payload. Retries must resend the byte-identical raw body.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CancelDeliveryCommand"
+              },
+              "example": {
+                "schemaVersion": 1,
+                "dispatchRequestId": "dr_01950f4b-8a22-7c10-9f0e-4b1d2e3f4a5b",
+                "reason": "Buyer cancelled before pickup",
+                "correlationId": "corr_example_cancel_001"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Cancellation outcome or idempotent replay (`idempotentReplay: true`). Unsigned over TLS 1.2+.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelDeliveryResponse"
+                },
+                "example": {
+                  "idempotentReplay": false,
+                  "deliveryId": "del_example01",
+                  "state": "CANCELLED",
+                  "outcome": "CANCELLED",
+                  "policyNote": "Immediate cancel before rider acceptance."
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Schema validation failed (`INVALID_CANCEL_PAYLOAD`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "INVALID_CANCEL_PAYLOAD",
+                    "message": "Invalid cancel request payload.",
+                    "correlationId": "req_example001"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "DEC-117 HMAC-SHA256 verification or replay check failed (`MISSING_HEADERS`, `INVALID_TIMESTAMP`, `TIMESTAMP_SKEW_EXCEEDED`, `INVALID_SIGNATURE`, or `REPLAY_DETECTED`). Unknown key IDs return generic `INVALID_SIGNATURE`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "INVALID_SIGNATURE",
+                    "message": "Service request signature rejected (INVALID_SIGNATURE). Live integration remains disabled.",
+                    "correlationId": "req_example001"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No delivery found for `dispatchRequestId` (`DELIVERY_NOT_FOUND`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "DELIVERY_NOT_FOUND",
+                    "message": "No delivery found for dr_01950f4b-8a22-7c10-9f0e-4b1d2e3f4a5b.",
+                    "correlationId": "req_example001"
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Reused `cancel:${dispatchRequestId}` idempotency key with a different raw-body hash (`IDEMPOTENCY_CONFLICT`). Refusals are final.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "IDEMPOTENCY_CONFLICT",
+                    "message": "Cancel command idempotency key was already used with a different request payload.",
+                    "correlationId": "req_example001"
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal server error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "INTERNAL_ERROR",
+                    "message": "An unexpected server error occurred. Please try again later.",
+                    "correlationId": "req_example001"
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Fail-closed live integration gate. Returned before signature verification and before any database write until contract freeze and explicit owner cutover approval.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "LIVE_INTEGRATION_DISABLED",
+                    "message": "Live Saa9vi Shipping integration is disabled pending Stage 0 contract freeze and owner approval.",
+                    "correlationId": "req_example001"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/integration/v1/handover-verifiers": {
+      "post": {
+        "operationId": "setHandoverVerifier",
+        "tags": [
+          "Commands"
+        ],
+        "summary": "Register a peppered handover-code verifier (`setHandoverVerifier`)",
+        "description": "Idempotency key: `${deliveryId}:gen:${verifierGeneration}`.\nPlaintext buyer handover codes are **never** accepted, stored, or logged.\n- `DEC-117` Option A construction (`hmac-sha256-pepper-v1`): `HMAC-SHA256(pepper, \"saa9vi-handover-v1\" 0x1F deliveryId 0x1F verifierGeneration 0x1F saltHex 0x1F code)`.\n- `verifierGeneration` must be strictly increasing for new codes.\n- Never resets wrong-code attempt counter or lockout (5 tries / 15 min).",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/XKeyId"
+          },
+          {
+            "$ref": "#/components/parameters/XTimestamp"
+          },
+          {
+            "$ref": "#/components/parameters/XSignature"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "Strict v1 verifier payload (`algorithmLabel: \"hmac-sha256-pepper-v1\"`).",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetHandoverVerifierCommand"
+              },
+              "example": {
+                "schemaVersion": 1,
+                "deliveryId": "del_example01",
+                "verifierGeneration": 1,
+                "saltHex": "0123456789abcdef0123456789abcdef",
+                "verifierHex": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "expiresAt": "2027-01-01T18:00:00.000Z",
+                "algorithmLabel": "hmac-sha256-pepper-v1",
+                "correlationId": "corr_example_verifier_001"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Verifier accepted or idempotent replay (`idempotentReplay: true`). Unsigned over TLS 1.2+.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SetHandoverVerifierResponse"
+                },
+                "example": {
+                  "idempotentReplay": false,
+                  "deliveryId": "del_example01",
+                  "acceptedGeneration": 1,
+                  "outcome": "VERIFIER_SET",
+                  "wrongCodeAttemptCountPreserved": 0
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Schema validation failed (`INVALID_VERIFIER_PAYLOAD`), e.g. wrong `algorithmLabel` or non-lowercase hex.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "INVALID_VERIFIER_PAYLOAD",
+                    "message": "Invalid verifier payload.",
+                    "correlationId": "req_example001"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "DEC-117 HMAC-SHA256 verification or replay check failed (`MISSING_HEADERS`, `INVALID_TIMESTAMP`, `TIMESTAMP_SKEW_EXCEEDED`, `INVALID_SIGNATURE`, or `REPLAY_DETECTED`). Unknown key IDs return generic `INVALID_SIGNATURE`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "INVALID_SIGNATURE",
+                    "message": "Service request signature rejected (INVALID_SIGNATURE). Live integration remains disabled.",
+                    "correlationId": "req_example001"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Delivery not found (`DELIVERY_NOT_FOUND`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "DELIVERY_NOT_FOUND",
+                    "message": "Delivery del_example01 not found.",
+                    "correlationId": "req_example001"
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`IDEMPOTENCY_CONFLICT` (same `${deliveryId}:gen:${verifierGeneration}` with different body hash) or `STALE_VERIFIER_GENERATION` (generation `<=` current generation).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "examples": {
+                  "idempotencyConflict": {
+                    "value": {
+                      "error": {
+                        "code": "IDEMPOTENCY_CONFLICT",
+                        "message": "Verifier generation idempotency key was already used with a different request payload.",
+                        "correlationId": "req_example001"
+                      }
+                    }
+                  },
+                  "staleGeneration": {
+                    "value": {
+                      "error": {
+                        "code": "STALE_VERIFIER_GENERATION",
+                        "message": "Verifier generation 1 must be strictly greater than current generation 2.",
+                        "correlationId": "req_example001"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal server error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "INTERNAL_ERROR",
+                    "message": "An unexpected server error occurred. Please try again later.",
+                    "correlationId": "req_example001"
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Fail-closed live integration gate. Returned before signature verification and before any database write until contract freeze and explicit owner cutover approval.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "LIVE_INTEGRATION_DISABLED",
+                    "message": "Live Saa9vi Shipping integration is disabled pending Stage 0 contract freeze and owner approval.",
+                    "correlationId": "req_example001"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/integration/v1/deliveries/{ref}": {
+      "get": {
+        "operationId": "readDelivery",
+        "tags": [
+          "Queries"
+        ],
+        "summary": "Read non-PII delivery status summary (`read`)",
+        "description": "Accepts either `deliveryId` (`del_...`) or `dispatchRequestId` (`dr_...`). Never exposes buyer address/phone dump, plaintext code, or verifier digest.",
+        "parameters": [
+          {
+            "name": "ref",
+            "in": "path",
+            "required": true,
+            "description": "Driver Platform `deliveryId` or Saa9vi `dispatchRequestId`.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 120
+            },
+            "example": "dr_01950f4b-8a22-7c10-9f0e-4b1d2e3f4a5b"
+          },
+          {
+            "$ref": "#/components/parameters/XKeyId"
+          },
+          {
+            "$ref": "#/components/parameters/XTimestamp"
+          },
+          {
+            "$ref": "#/components/parameters/XSignature"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Read-only delivery summary. Unsigned over TLS 1.2+.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadDeliveryResponse"
+                },
+                "example": {
+                  "deliveryId": "del_example01",
+                  "dispatchRequestId": "dr_01950f4b-8a22-7c10-9f0e-4b1d2e3f4a5b",
+                  "channelId": "ch_pilot_blr_01",
+                  "state": "QUEUED",
+                  "lifecycleCursor": 1,
+                  "physicalAttemptCount": 0,
+                  "wrongCodeAttemptCount": 0,
+                  "handoverVerifiedAt": null,
+                  "lastProximityOutcome": null,
+                  "overrideApplied": false,
+                  "attemptsCount": 0,
+                  "verificationEvidence": [],
+                  "updatedAt": "2027-01-01T12:00:00.000Z"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "DEC-117 HMAC-SHA256 verification or replay check failed (`MISSING_HEADERS`, `INVALID_TIMESTAMP`, `TIMESTAMP_SKEW_EXCEEDED`, `INVALID_SIGNATURE`, or `REPLAY_DETECTED`). Unknown key IDs return generic `INVALID_SIGNATURE`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "INVALID_SIGNATURE",
+                    "message": "Service request signature rejected (INVALID_SIGNATURE). Live integration remains disabled.",
+                    "correlationId": "req_example001"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No delivery found for the supplied `ref` (`DELIVERY_NOT_FOUND`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "DELIVERY_NOT_FOUND",
+                    "message": "No delivery found for dr_01950f4b-8a22-7c10-9f0e-4b1d2e3f4a5b.",
+                    "correlationId": "req_example001"
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal server error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "INTERNAL_ERROR",
+                    "message": "An unexpected server error occurred. Please try again later.",
+                    "correlationId": "req_example001"
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Fail-closed live integration gate. Returned before signature verification and before any database write until contract freeze and explicit owner cutover approval.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": {
+                    "code": "LIVE_INTEGRATION_DISABLED",
+                    "message": "Live Saa9vi Shipping integration is disabled pending Stage 0 contract freeze and owner approval.",
+                    "correlationId": "req_example001"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "webhooks": {
+    "deliveryLifecycleEvent": {
+      "post": {
+        "operationId": "onDeliveryLifecycleEvent",
+        "tags": [
+          "Events (Candidate Webhook)"
+        ],
+        "summary": "Canonical v1 lifecycle event pushed from Driver Platform to Saa9vi Shipping",
+        "description": "**Draft webhook contract — push URL and inbound signing env var names are still open before freeze.**\nSigned using the separate inbound `DEC-117` HMAC-SHA256 key pair (`X-Key-Id`, `X-Timestamp`, `X-Signature: v1=...`).\n- `DELIVERY_ASSIGNED_V1` is evidence/tracking only; never changes `dispatchStatus`.\n- `DELIVERY_RETURNED_V1` is evidence-only until `ADR-011 §8` closes.\n- `DELIVERY_CANCEL_REFUSED_V1` fires strictly once per refused non-terminal cancel command with `{ reason, finalRefusal: true }`.\n- Driver Platform outbound retries: `5` attempts with exponential backoff before quarantine/DLQ (`10 s` timeout).",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/XKeyId"
+          },
+          {
+            "$ref": "#/components/parameters/XTimestamp"
+          },
+          {
+            "$ref": "#/components/parameters/XSignature"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CanonicalEventEnvelope"
+              },
+              "examples": {
+                "deliveryAssigned": {
+                  "value": {
+                    "event": "DELIVERY_ASSIGNED_V1",
+                    "version": 1,
+                    "eventId": "11111111-1111-4111-8111-111111111111",
+                    "timestamp": "2027-01-01T12:05:00.000Z",
+                    "dispatchRequestId": "dr_01950f4b-8a22-7c10-9f0e-4b1d2e3f4a5b",
+                    "deliveryId": "del_example01",
+                    "channelId": "ch_pilot_blr_01",
+                    "payload": {
+                      "driverId": "drv_example01",
+                      "driverCode": "DRV-EX-01",
+                      "partnerId": "prt_example01",
+                      "note": "Evidence/tracking only; does not change dispatchStatus."
+                    }
+                  }
+                },
+                "deliveryCancelRefused": {
+                  "value": {
+                    "event": "DELIVERY_CANCEL_REFUSED_V1",
+                    "version": 1,
+                    "eventId": "22222222-2222-4222-8222-222222222222",
+                    "timestamp": "2027-01-01T12:25:00.000Z",
+                    "dispatchRequestId": "dr_01950f4b-8a22-7c10-9f0e-4b1d2e3f4a5b",
+                    "deliveryId": "del_example01",
+                    "channelId": "ch_pilot_blr_01",
+                    "payload": {
+                      "reason": "Cannot cancel after state PICKED_UP",
+                      "finalRefusal": true
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Event accepted and deduplicated by `eventId`."
+          },
+          "401": {
+            "description": "Inbound HMAC-SHA256 verification or replay check failed."
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "HmacKeyId": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Key-Id",
+        "description": "Active signing key identifier (1–64 chars `[A-Za-z0-9_-]`)."
+      },
+      "HmacTimestamp": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Timestamp",
+        "description": "10-digit Unix timestamp in seconds (`±300 s` allowed skew)."
+      },
+      "HmacSignature": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Signature",
+        "description": "DEC-117 signature `v1=<64 lowercase hex>` computed via HMAC-SHA256 over `<keyId>.<timestamp>.<METHOD>.<path-with-canonical-query>.<sha256-hex-of-exact-raw-body>`."
+      }
+    },
+    "parameters": {
+      "XKeyId": {
+        "name": "X-Key-Id",
+        "in": "header",
+        "required": true,
+        "description": "Key identifier (`1–64` chars `[A-Za-z0-9_-]`). Unknown key IDs fail generically.",
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        },
+        "example": "sa9_out_2027_01"
+      },
+      "XTimestamp": {
+        "name": "X-Timestamp",
+        "in": "header",
+        "required": true,
+        "description": "10-digit Unix seconds timestamp within `±300 s` of server clock.",
+        "schema": {
+          "type": "string",
+          "pattern": "^\\d{10}$"
+        },
+        "example": "1798761600"
+      },
+      "XSignature": {
+        "name": "X-Signature",
+        "in": "header",
+        "required": true,
+        "description": "Lowercase hex HMAC-SHA256 prefixed with `v1=`.",
+        "schema": {
+          "type": "string",
+          "pattern": "^v1=[0-9a-f]{64}$"
+        },
+        "example": "v1=00096fa7aa17044e359ded035627fc47acbd7da2848f55bba9eb266d8c2e8f6b"
+      }
+    },
+    "schemas": {
+      "GeoPoint": {
+        "description": "Optional geographic coordinates with optional accuracy in meters.",
+        "type": "object",
+        "properties": {
+          "lat": {
+            "type": "number",
+            "minimum": -90,
+            "maximum": 90
+          },
+          "lng": {
+            "type": "number",
+            "minimum": -180,
+            "maximum": 180
+          },
+          "accuracyM": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 50000
+          }
+        },
+        "required": [
+          "lat",
+          "lng"
+        ],
+        "additionalProperties": false
+      },
+      "ContactRef": {
+        "description": "Strict pickup/drop contact reference. Phone must already be E.164 (country-code normalization belongs on Saa9vi per DEC-114).",
+        "type": "object",
+        "properties": {
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "phone": {
+            "type": "string",
+            "pattern": "^\\+[1-9]\\d{6,14}$"
+          },
+          "addressLine": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 240
+          },
+          "pincode": {
+            "type": "string",
+            "pattern": "^\\d{5,8}$"
+          },
+          "location": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "lat": {
+                    "type": "number",
+                    "minimum": -90,
+                    "maximum": 90
+                  },
+                  "lng": {
+                    "type": "number",
+                    "minimum": -180,
+                    "maximum": 180
+                  },
+                  "accuracyM": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 50000
+                  }
+                },
+                "required": [
+                  "lat",
+                  "lng"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "coordSource": {
+            "type": "string",
+            "enum": [
+              "BUYER_PIN",
+              "GEOCODED",
+              "MISSING"
+            ]
+          }
+        },
+        "required": [
+          "label",
+          "phone",
+          "addressLine",
+          "pincode",
+          "location",
+          "coordSource"
+        ],
+        "additionalProperties": false
+      },
+      "CreateDeliveryCommand": {
+        "description": "Candidate v1 DTO for POST /api/integration/v1/deliveries (`DEC-107`–`DEC-114`). Rejects unknown fields including removed `providerLane`, `orderId`, `itemCount`, and `requestedAt`.",
+        "type": "object",
+        "properties": {
+          "schemaVersion": {
+            "default": 1,
+            "type": "number",
+            "const": 1
+          },
+          "dispatchRequestId": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 120
+          },
+          "saa9viFulfillmentRef": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 120
+          },
+          "channelId": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 120
+          },
+          "saa9viZoneId": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 100
+          },
+          "pincode": {
+            "type": "string",
+            "pattern": "^\\d{5,8}$"
+          },
+          "distanceKm": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 100
+          },
+          "pickup": {
+            "type": "object",
+            "properties": {
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120
+              },
+              "phone": {
+                "type": "string",
+                "pattern": "^\\+[1-9]\\d{6,14}$"
+              },
+              "addressLine": {
+                "type": "string",
+                "minLength": 3,
+                "maxLength": 240
+              },
+              "pincode": {
+                "type": "string",
+                "pattern": "^\\d{5,8}$"
+              },
+              "location": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "lat": {
+                        "type": "number",
+                        "minimum": -90,
+                        "maximum": 90
+                      },
+                      "lng": {
+                        "type": "number",
+                        "minimum": -180,
+                        "maximum": 180
+                      },
+                      "accuracyM": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 50000
+                      }
+                    },
+                    "required": [
+                      "lat",
+                      "lng"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "coordSource": {
+                "type": "string",
+                "enum": [
+                  "BUYER_PIN",
+                  "GEOCODED",
+                  "MISSING"
+                ]
+              }
+            },
+            "required": [
+              "label",
+              "phone",
+              "addressLine",
+              "pincode",
+              "location",
+              "coordSource"
+            ],
+            "additionalProperties": false
+          },
+          "drop": {
+            "type": "object",
+            "properties": {
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120
+              },
+              "phone": {
+                "type": "string",
+                "pattern": "^\\+[1-9]\\d{6,14}$"
+              },
+              "addressLine": {
+                "type": "string",
+                "minLength": 3,
+                "maxLength": 240
+              },
+              "pincode": {
+                "type": "string",
+                "pattern": "^\\d{5,8}$"
+              },
+              "location": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "lat": {
+                        "type": "number",
+                        "minimum": -90,
+                        "maximum": 90
+                      },
+                      "lng": {
+                        "type": "number",
+                        "minimum": -180,
+                        "maximum": 180
+                      },
+                      "accuracyM": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 50000
+                      }
+                    },
+                    "required": [
+                      "lat",
+                      "lng"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "coordSource": {
+                "type": "string",
+                "enum": [
+                  "BUYER_PIN",
+                  "GEOCODED",
+                  "MISSING"
+                ]
+              }
+            },
+            "required": [
+              "label",
+              "phone",
+              "addressLine",
+              "pincode",
+              "location",
+              "coordSource"
+            ],
+            "additionalProperties": false
+          },
+          "acceptanceWindowMinutes": {
+            "default": 15,
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 120
+          },
+          "maxDeliveryAttempts": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 5
+          },
+          "quoteRef": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "constraintsNote": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "correlationId": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 120
+          }
+        },
+        "required": [
+          "schemaVersion",
+          "dispatchRequestId",
+          "saa9viFulfillmentRef",
+          "channelId",
+          "saa9viZoneId",
+          "pincode",
+          "distanceKm",
+          "pickup",
+          "drop",
+          "acceptanceWindowMinutes"
+        ],
+        "additionalProperties": false
+      },
+      "CreateDeliveryResponse": {
+        "description": "Locked 6-field JSON response shared by both HTTP 202 (new) and HTTP 200 (idempotent replay).",
+        "type": "object",
+        "properties": {
+          "idempotentReplay": {
+            "type": "boolean"
+          },
+          "deliveryId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "dispatchRequestId": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 120
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "QUEUED",
+              "ASSIGNING",
+              "ACCEPTED",
+              "CANCEL_REQUESTED",
+              "PICKED_UP",
+              "OUT_FOR_DELIVERY",
+              "ATTEMPT_FAILED",
+              "DELIVERED",
+              "RETURNED",
+              "FAILED",
+              "CANCELLED"
+            ]
+          },
+          "operationalZoneCode": {
+            "type": "string",
+            "minLength": 1
+          },
+          "lifecycleCursor": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "idempotentReplay",
+          "deliveryId",
+          "dispatchRequestId",
+          "state",
+          "operationalZoneCode",
+          "lifecycleCursor"
+        ],
+        "additionalProperties": false
+      },
+      "CancelDeliveryCommand": {
+        "description": "Candidate v1 DTO for POST /api/integration/v1/deliveries/cancel (one-shot per dispatchRequestId).",
+        "type": "object",
+        "properties": {
+          "schemaVersion": {
+            "default": 1,
+            "type": "number",
+            "const": 1
+          },
+          "dispatchRequestId": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 120
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 240
+          },
+          "correlationId": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 120
+          }
+        },
+        "required": [
+          "schemaVersion",
+          "dispatchRequestId",
+          "reason"
+        ],
+        "additionalProperties": false
+      },
+      "CancelDeliveryResponse": {
+        "description": "Synchronous response returned by POST /api/integration/v1/deliveries/cancel.",
+        "type": "object",
+        "properties": {
+          "idempotentReplay": {
+            "type": "boolean"
+          },
+          "deliveryId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "QUEUED",
+              "ASSIGNING",
+              "ACCEPTED",
+              "CANCEL_REQUESTED",
+              "PICKED_UP",
+              "OUT_FOR_DELIVERY",
+              "ATTEMPT_FAILED",
+              "DELIVERED",
+              "RETURNED",
+              "FAILED",
+              "CANCELLED"
+            ]
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "CANCELLED",
+              "CANCEL_REQUESTED",
+              "CANCEL_REFUSED"
+            ]
+          },
+          "policyNote": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "idempotentReplay",
+          "deliveryId",
+          "state",
+          "outcome",
+          "policyNote"
+        ],
+        "additionalProperties": false
+      },
+      "SetHandoverVerifierCommand": {
+        "description": "Candidate v1 DTO for POST /api/integration/v1/handover-verifiers (`hmac-sha256-pepper-v1`). Never accepts plaintext codes.",
+        "type": "object",
+        "properties": {
+          "schemaVersion": {
+            "default": 1,
+            "type": "number",
+            "const": 1
+          },
+          "deliveryId": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 120
+          },
+          "verifierGeneration": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "saltHex": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          },
+          "verifierHex": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+          },
+          "algorithmLabel": {
+            "default": "hmac-sha256-pepper-v1",
+            "type": "string",
+            "const": "hmac-sha256-pepper-v1"
+          },
+          "correlationId": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 120
+          }
+        },
+        "required": [
+          "schemaVersion",
+          "deliveryId",
+          "verifierGeneration",
+          "saltHex",
+          "verifierHex",
+          "expiresAt",
+          "algorithmLabel"
+        ],
+        "additionalProperties": false
+      },
+      "SetHandoverVerifierResponse": {
+        "description": "Synchronous response returned by POST /api/integration/v1/handover-verifiers.",
+        "type": "object",
+        "properties": {
+          "idempotentReplay": {
+            "type": "boolean"
+          },
+          "deliveryId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "acceptedGeneration": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "outcome": {
+            "type": "string",
+            "const": "VERIFIER_SET"
+          },
+          "wrongCodeAttemptCountPreserved": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "idempotentReplay",
+          "deliveryId",
+          "acceptedGeneration",
+          "outcome",
+          "wrongCodeAttemptCountPreserved"
+        ],
+        "additionalProperties": false
+      },
+      "ReadDeliveryResponse": {
+        "description": "Non-PII delivery status summary returned by GET /api/integration/v1/deliveries/{ref}.",
+        "type": "object",
+        "properties": {
+          "deliveryId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "dispatchRequestId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "channelId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "QUEUED",
+              "ASSIGNING",
+              "ACCEPTED",
+              "CANCEL_REQUESTED",
+              "PICKED_UP",
+              "OUT_FOR_DELIVERY",
+              "ATTEMPT_FAILED",
+              "DELIVERED",
+              "RETURNED",
+              "FAILED",
+              "CANCELLED"
+            ]
+          },
+          "lifecycleCursor": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "physicalAttemptCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "wrongCodeAttemptCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "handoverVerifiedAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lastProximityOutcome": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "WITHIN_RADIUS",
+                  "OUTSIDE_RADIUS_BLOCKED",
+                  "OUTSIDE_RADIUS_WARNED",
+                  "LOW_ACCURACY_UNVERIFIED",
+                  "MISSING_COORDS_UNVERIFIED"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "overrideApplied": {
+            "type": "boolean"
+          },
+          "attemptsCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "verificationEvidence": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "PICKUP_PHOTO",
+                    "DROPOFF_PHOTO",
+                    "VERIFIED_HANDOVER",
+                    "FAILED_ATTEMPT_NOTE",
+                    "RETURN_PROOF",
+                    "ADMIN_OVERRIDE"
+                  ]
+                },
+                "contentHashSha256": {
+                  "type": "string",
+                  "pattern": "^[0-9a-fA-F]{64}$"
+                },
+                "proximityOutcome": {
+                  "type": "string",
+                  "enum": [
+                    "WITHIN_RADIUS",
+                    "OUTSIDE_RADIUS_BLOCKED",
+                    "OUTSIDE_RADIUS_WARNED",
+                    "LOW_ACCURACY_UNVERIFIED",
+                    "MISSING_COORDS_UNVERIFIED"
+                  ]
+                },
+                "reviewEligible": {
+                  "type": "boolean"
+                },
+                "capturedAt": {
+                  "type": "string",
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                }
+              },
+              "required": [
+                "id",
+                "type",
+                "contentHashSha256",
+                "reviewEligible",
+                "capturedAt"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+          }
+        },
+        "required": [
+          "deliveryId",
+          "dispatchRequestId",
+          "channelId",
+          "state",
+          "lifecycleCursor",
+          "physicalAttemptCount",
+          "wrongCodeAttemptCount",
+          "handoverVerifiedAt",
+          "lastProximityOutcome",
+          "overrideApplied",
+          "attemptsCount",
+          "verificationEvidence",
+          "updatedAt"
+        ],
+        "additionalProperties": false
+      },
+      "VerificationEvidenceSummary": {
+        "description": "Summary metadata for an evidence record (no blob URL or buyer PII).",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "PICKUP_PHOTO",
+              "DROPOFF_PHOTO",
+              "VERIFIED_HANDOVER",
+              "FAILED_ATTEMPT_NOTE",
+              "RETURN_PROOF",
+              "ADMIN_OVERRIDE"
+            ]
+          },
+          "contentHashSha256": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{64}$"
+          },
+          "proximityOutcome": {
+            "type": "string",
+            "enum": [
+              "WITHIN_RADIUS",
+              "OUTSIDE_RADIUS_BLOCKED",
+              "OUTSIDE_RADIUS_WARNED",
+              "LOW_ACCURACY_UNVERIFIED",
+              "MISSING_COORDS_UNVERIFIED"
+            ]
+          },
+          "reviewEligible": {
+            "type": "boolean"
+          },
+          "capturedAt": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "contentHashSha256",
+          "reviewEligible",
+          "capturedAt"
+        ],
+        "additionalProperties": false
+      },
+      "ErrorResponse": {
+        "description": "Standard JSON error envelope emitted by Express error middleware.",
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string",
+                "minLength": 1
+              },
+              "message": {
+                "type": "string",
+                "minLength": 1
+              },
+              "correlationId": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "correlationId"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false
+      },
+      "DeliveryAssignedPayload": {
+        "description": "Evidence/tracking only; never changes dispatchStatus on Saa9vi.",
+        "type": "object",
+        "properties": {
+          "driverId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "driverCode": {
+            "type": "string",
+            "minLength": 1
+          },
+          "partnerId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "note": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "driverId",
+          "driverCode",
+          "partnerId"
+        ],
+        "additionalProperties": false
+      },
+      "DeliveryPickupConfirmedPayload": {
+        "type": "object",
+        "properties": {
+          "driverId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "evidenceId": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "driverId",
+          "evidenceId"
+        ],
+        "additionalProperties": false
+      },
+      "DeliveryOutForDeliveryPayload": {
+        "type": "object",
+        "properties": {
+          "driverId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "optionalEvent": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "driverId"
+        ],
+        "additionalProperties": false
+      },
+      "DeliveryAttemptFailedPayload": {
+        "type": "object",
+        "properties": {
+          "attemptNumber": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "maxDeliveryAttempts": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "reasonCode": {
+            "type": "string",
+            "enum": [
+              "RECIPIENT_UNAVAILABLE",
+              "ADDRESS_UNREACHABLE",
+              "CODE_NOT_AVAILABLE",
+              "ACCESS_DENIED",
+              "OTHER_OPERATIONAL"
+            ]
+          },
+          "evidenceId": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "attemptNumber",
+          "maxDeliveryAttempts",
+          "reasonCode",
+          "evidenceId"
+        ],
+        "additionalProperties": false
+      },
+      "DeliveryDropoffConfirmedPayload": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "evidenceType": {
+                "type": "string",
+                "const": "VERIFIED_HANDOVER"
+              },
+              "evidenceId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "verifierGeneration": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991
+              },
+              "proximityOutcome": {
+                "type": "string",
+                "enum": [
+                  "WITHIN_RADIUS",
+                  "OUTSIDE_RADIUS_BLOCKED",
+                  "OUTSIDE_RADIUS_WARNED",
+                  "LOW_ACCURACY_UNVERIFIED",
+                  "MISSING_COORDS_UNVERIFIED"
+                ]
+              },
+              "distanceFromDropM": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "evidenceType",
+              "evidenceId",
+              "verifierGeneration",
+              "proximityOutcome",
+              "distanceFromDropM"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "evidenceType": {
+                "type": "string",
+                "const": "ADMIN_OVERRIDE"
+              },
+              "evidenceId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "reviewEligible": {
+                "type": "boolean",
+                "const": false
+              }
+            },
+            "required": [
+              "evidenceType",
+              "evidenceId",
+              "reviewEligible"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "DeliveryReturnedPayload": {
+        "description": "Evidence-only until ADR-011 defines commercial returns.",
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": "string",
+            "minLength": 1
+          },
+          "evidenceId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "evidenceOnlyPendingAdr011": {
+            "type": "boolean",
+            "const": true
+          }
+        },
+        "required": [
+          "reason",
+          "evidenceOnlyPendingAdr011"
+        ],
+        "additionalProperties": false
+      },
+      "DeliveryFailedPayload": {
+        "type": "object",
+        "properties": {
+          "failureReason": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "failureReason"
+        ],
+        "additionalProperties": false
+      },
+      "DeliveryCancelledPayload": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": "string",
+            "minLength": 1
+          },
+          "acknowledgedBy": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "additionalProperties": false
+      },
+      "DeliveryCancelRefusedPayload": {
+        "description": "Emitted strictly once per refused non-terminal cancel command.",
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": "string",
+            "minLength": 1
+          },
+          "finalRefusal": {
+            "type": "boolean",
+            "const": true
+          }
+        },
+        "required": [
+          "reason",
+          "finalRefusal"
+        ],
+        "additionalProperties": false
+      },
+      "CanonicalEventEnvelope": {
+        "description": "Strict discriminated union over all 9 canonical v1 events (`DP-05`).",
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "version": {
+                "type": "number",
+                "const": 1
+              },
+              "eventId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              },
+              "dispatchRequestId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "deliveryId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "channelId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "event": {
+                "type": "string",
+                "const": "DELIVERY_ASSIGNED_V1"
+              },
+              "payload": {
+                "type": "object",
+                "properties": {
+                  "driverId": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "driverCode": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "partnerId": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "note": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "driverId",
+                  "driverCode",
+                  "partnerId"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "version",
+              "eventId",
+              "timestamp",
+              "dispatchRequestId",
+              "deliveryId",
+              "channelId",
+              "event",
+              "payload"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "version": {
+                "type": "number",
+                "const": 1
+              },
+              "eventId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              },
+              "dispatchRequestId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "deliveryId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "channelId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "event": {
+                "type": "string",
+                "const": "DELIVERY_PICKUP_CONFIRMED_V1"
+              },
+              "payload": {
+                "type": "object",
+                "properties": {
+                  "driverId": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "evidenceId": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "driverId",
+                  "evidenceId"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "version",
+              "eventId",
+              "timestamp",
+              "dispatchRequestId",
+              "deliveryId",
+              "channelId",
+              "event",
+              "payload"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "version": {
+                "type": "number",
+                "const": 1
+              },
+              "eventId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              },
+              "dispatchRequestId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "deliveryId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "channelId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "event": {
+                "type": "string",
+                "const": "DELIVERY_OUT_FOR_DELIVERY_V1"
+              },
+              "payload": {
+                "type": "object",
+                "properties": {
+                  "driverId": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "optionalEvent": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "driverId"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "version",
+              "eventId",
+              "timestamp",
+              "dispatchRequestId",
+              "deliveryId",
+              "channelId",
+              "event",
+              "payload"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "version": {
+                "type": "number",
+                "const": 1
+              },
+              "eventId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              },
+              "dispatchRequestId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "deliveryId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "channelId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "event": {
+                "type": "string",
+                "const": "DELIVERY_ATTEMPT_FAILED_V1"
+              },
+              "payload": {
+                "type": "object",
+                "properties": {
+                  "attemptNumber": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "maxDeliveryAttempts": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "reasonCode": {
+                    "type": "string",
+                    "enum": [
+                      "RECIPIENT_UNAVAILABLE",
+                      "ADDRESS_UNREACHABLE",
+                      "CODE_NOT_AVAILABLE",
+                      "ACCESS_DENIED",
+                      "OTHER_OPERATIONAL"
+                    ]
+                  },
+                  "evidenceId": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "attemptNumber",
+                  "maxDeliveryAttempts",
+                  "reasonCode",
+                  "evidenceId"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "version",
+              "eventId",
+              "timestamp",
+              "dispatchRequestId",
+              "deliveryId",
+              "channelId",
+              "event",
+              "payload"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "version": {
+                "type": "number",
+                "const": 1
+              },
+              "eventId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              },
+              "dispatchRequestId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "deliveryId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "channelId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "event": {
+                "type": "string",
+                "const": "DELIVERY_DROPOFF_CONFIRMED_V1"
+              },
+              "payload": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "evidenceType": {
+                        "type": "string",
+                        "const": "VERIFIED_HANDOVER"
+                      },
+                      "evidenceId": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "verifierGeneration": {
+                        "type": "integer",
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "proximityOutcome": {
+                        "type": "string",
+                        "enum": [
+                          "WITHIN_RADIUS",
+                          "OUTSIDE_RADIUS_BLOCKED",
+                          "OUTSIDE_RADIUS_WARNED",
+                          "LOW_ACCURACY_UNVERIFIED",
+                          "MISSING_COORDS_UNVERIFIED"
+                        ]
+                      },
+                      "distanceFromDropM": {
+                        "type": [
+                          "number",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "evidenceType",
+                      "evidenceId",
+                      "verifierGeneration",
+                      "proximityOutcome",
+                      "distanceFromDropM"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "evidenceType": {
+                        "type": "string",
+                        "const": "ADMIN_OVERRIDE"
+                      },
+                      "evidenceId": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "reviewEligible": {
+                        "type": "boolean",
+                        "const": false
+                      }
+                    },
+                    "required": [
+                      "evidenceType",
+                      "evidenceId",
+                      "reviewEligible"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            },
+            "required": [
+              "version",
+              "eventId",
+              "timestamp",
+              "dispatchRequestId",
+              "deliveryId",
+              "channelId",
+              "event",
+              "payload"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "version": {
+                "type": "number",
+                "const": 1
+              },
+              "eventId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              },
+              "dispatchRequestId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "deliveryId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "channelId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "event": {
+                "type": "string",
+                "const": "DELIVERY_RETURNED_V1"
+              },
+              "payload": {
+                "type": "object",
+                "properties": {
+                  "reason": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "evidenceId": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "evidenceOnlyPendingAdr011": {
+                    "type": "boolean",
+                    "const": true
+                  }
+                },
+                "required": [
+                  "reason",
+                  "evidenceOnlyPendingAdr011"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "version",
+              "eventId",
+              "timestamp",
+              "dispatchRequestId",
+              "deliveryId",
+              "channelId",
+              "event",
+              "payload"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "version": {
+                "type": "number",
+                "const": 1
+              },
+              "eventId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              },
+              "dispatchRequestId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "deliveryId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "channelId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "event": {
+                "type": "string",
+                "const": "DELIVERY_FAILED_V1"
+              },
+              "payload": {
+                "type": "object",
+                "properties": {
+                  "failureReason": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "failureReason"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "version",
+              "eventId",
+              "timestamp",
+              "dispatchRequestId",
+              "deliveryId",
+              "channelId",
+              "event",
+              "payload"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "version": {
+                "type": "number",
+                "const": 1
+              },
+              "eventId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              },
+              "dispatchRequestId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "deliveryId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "channelId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "event": {
+                "type": "string",
+                "const": "DELIVERY_CANCELLED_V1"
+              },
+              "payload": {
+                "type": "object",
+                "properties": {
+                  "reason": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "acknowledgedBy": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "reason"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "version",
+              "eventId",
+              "timestamp",
+              "dispatchRequestId",
+              "deliveryId",
+              "channelId",
+              "event",
+              "payload"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "version": {
+                "type": "number",
+                "const": 1
+              },
+              "eventId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              },
+              "dispatchRequestId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "deliveryId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "channelId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "event": {
+                "type": "string",
+                "const": "DELIVERY_CANCEL_REFUSED_V1"
+              },
+              "payload": {
+                "type": "object",
+                "properties": {
+                  "reason": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "finalRefusal": {
+                    "type": "boolean",
+                    "const": true
+                  }
+                },
+                "required": [
+                  "reason",
+                  "finalRefusal"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "version",
+              "eventId",
+              "timestamp",
+              "dispatchRequestId",
+              "deliveryId",
+              "channelId",
+              "event",
+              "payload"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      }
+    }
+  }
+}
