@@ -5,7 +5,7 @@
 **Governance status:**
 - Production cutover: **NOT APPROVED**
 - Live Saa9vi Shipping integration: **DISABLED**
-- `docs/adr/ADR-001-boundary.md`: **Proposed**
+- `docs/adr/ADR-001-boundary.md`: **Accepted (2 January 2027, owner `ashishkpaul`)**
 - `docs/api/CONTRACT-PENDING.md`: **Active (pending freeze)** · Candidate draft: `docs/api/CONTRACT-v1-CANDIDATE.md`
 
 > **Notice:** This roadmap is a planning and tracking checklist only. It does **not** authorize code changes, contract freeze, database migrations, infrastructure provisioning, deployment, pilot activation, or live Saa9vi Shipping integration. Follow the approval and change-control rules in `AGENT.md` before executing any task.
@@ -38,7 +38,7 @@
 
 1. **[x] PR 1 — Docs (done, commit `4bdaecb` on `main`; branch protection still pending):** `docs/api/CONTRACT-v1-CANDIDATE.md` (draft, **not frozen**), `docs/api/CONTRACT-PENDING.md` cross-link, `docs/adr/ADR-001-boundary.md` wording aligned to `DEC-107` / `DEC-113` / `ADR-017 §8 item 8` (remains **`Proposed`** for owner ratification), and `roadmap.md`. Follow-up PR 1 review refinements (key custody & plaintext wording, exact-body retry & one-shot cancel, excluded legacy fields, `saa9viZoneId` = `saa9viDispatchZoneRef`, route path verification note) folded in alongside PR 2.
 2. **[x] PR 2 — Schema, state-machine text, and `setHandoverVerifier` replay (implemented locally; awaiting PR/branch review):** `shared/stateMachine.ts` (`DELIVERY_ASSIGNED_V1` evidence-only, `DELIVERY_CANCEL_REFUSED_V1` canonical baseline); `shared/schemas.ts` (remove `providerLane` from `CreateDeliveryCommandSchema`, `.strict()` on `CreateDeliveryCommandSchema` + `CancelDeliveryCommandSchema` + `SetHandoverVerifierCommandSchema` + `ContactRefSchema` + `GeoPointSchema`, optional `maxDeliveryAttempts`, optional nullable `quoteRef`, E.164 regex only on `ContactRefSchema.phone`); `min(request, zone)` enforcement; post-30-day permanent-unique `409 IDEMPOTENCY_CONFLICT` guard on `create`; `setHandoverVerifier` `200` replay / `409 IDEMPOTENCY_CONFLICT` / `409 STALE_VERIFIER_GENERATION`; temporary internal `'LOCAL_FLEET_PARTNER'` default for `NOT NULL` DB column until PR 4; `docs/api/fixtures/`; updated tests (keeping `503 LIVE_INTEGRATION_DISABLED` enforced).
-3. **[ ] PR 3 — Handover verifier (`DEC-117` design & Secret Manager pepper procedure approved; still gated on Partner #1 OTP ownership):** Implement `Option A` 32-byte pepper, `0x1F` domain-separated HMAC-SHA256 layout, `algorithmLabel` `hmac-sha256-pepper-v1` (max 2 live versions, 90-day rotation), lockout/expiry tests, and replace `DEMO_ONLY_PENDING_APPROVED_KDF` in `shared/schemas.ts` + `docs/api/fixtures/set-handover-verifier.request.json` before freeze. *(Legal sign-off still pending on 30-day verifier purge.)*
+3. **[ ] PR 3 — Handover verifier (unblocked for implementation — `DEC-117`, Secret Manager pepper procedure, and Saa9vi-owned OTP for Pilot #1 Rider PWA all confirmed on 2 Jan 2027):** Implement `Option A` 32-byte pepper, `0x1F` domain-separated HMAC-SHA256 layout, `algorithmLabel` `hmac-sha256-pepper-v1` (max 2 live versions, 90-day rotation), lockout/expiry tests, and replace `DEMO_ONLY_PENDING_APPROVED_KDF` in `shared/schemas.ts` + `docs/api/fixtures/set-handover-verifier.request.json` before freeze. *(Legal sign-off still pending on 30-day verifier purge.)*
 4. **[x] PR 4 — `providerLane` data migration (`c7be830` + partner-required follow-up; admin apply of `0002` pending on shared DBs under `DP-11a`):** Forward Drizzle migration `drizzle/0002_nullable_provider_lane.sql` + journal entry making `deliveries.provider_lane` nullable/deprecated; nullable/optional `Delivery.providerLane` and `SnapshotDeliverySchema.providerLane`; `LOCAL_HUB` special case removed and offer eligibility now requires every driver to belong to an `APPROVED` fleet partner covering the delivery zone per `DEC-107` (partner-less drivers excluded). Pre-`0002` Postgres write fallback (`'LOCAL_FLEET_PARTNER'`) stays in `pgIntegrationRepository.ts`, `pgRepository.ts`, and `import-json-to-pg.ts` until an authorized DB admin applies `0002` after `DP-11a`.
 5. **[x] PR 5 — Section D automated dispatch (implemented locally; awaiting PR/branch review; managed Redis gated on `DP-11d`):** Shared `server/modules/dispatch/policy.ts` (`PresenceStore` interface, fail-closed unknown-presence & `BUSY` exclusion, partner `dailyCapacity` accounting, deterministic capacity-ratio/heartbeat ranking, clamped offer expiry); opt-in `autoDispatch` wave dispatch + offer-expiry reassignment + `ESCALATED_TO_OPS` audit wired across both `server/modules/worker/processor.ts` and `src/db/pgWorker.ts` (`autoDispatch` defaults `false` so supervised pilot mode remains safe); unit + PostgreSQL integration tests.
 
@@ -46,10 +46,10 @@
 
 ## P0 — Governance & Contract Freeze (Must Close First)
 
-- [ ] **DP-01 — Ratify `docs/adr/ADR-001-boundary.md`** *(owner sign-off)*
+- [x] **DP-01 — Ratify `docs/adr/ADR-001-boundary.md`** *(accepted by owner `ashishkpaul`, 2 Jan 2027)*
   - Wording aligned in PR 1 with `DEC-107` (lane vs. partner; Saa9vi-owned fleet partner) and `DEC-113` (direct single-leg workflow in v1).
-  - Pending owner acceptance: record approving owner, acceptance date, accepted commit SHA, and any superseding ADR/decision references.
-  - *Note:* ADR acceptance alone does not enable live integration.
+  - Approving owner and date recorded; record accepted commit SHA once pushed to GitHub `main`.
+  - *Note:* ADR acceptance alone does not enable live integration (`503 LIVE_INTEGRATION_DISABLED` stays enforced).
 
 - [ ] **DP-02 — Resolve dispatch & cancellation semantics**
   - Update `DELIVERY_ASSIGNED_V1` in `shared/stateMachine.ts` (lines 54–56) in PR 2 so it no longer maps to `dispatchStatus=ACCEPTED` (`DEC-106`, `DEC-111`); document durable-receipt create response semantics (`202` new, `200` replay).
@@ -66,7 +66,7 @@
     - **`DEC-113` (accepted via merged PR #125):** Direct single-leg local delivery is the only v1 workflow; two-leg hub and courier shipping are separate gated designs; automated dispatch is a milestone before scaling past one supervised partner.
     - **`DEC-114` (accepted via merged PR #126; confirmed for pilot v1 in PR #129):** Saa9vi converts bare 10-digit Indian mobiles (`^[6-9]\d{9}$`) to `+91...` before sending and passes valid E.164 unchanged; leading-`0` and bare `91`-prefix forms stay **refused for pilot v1** with `PAYLOAD_INVALID` (revisit only if pilot traffic hits them). Driver Platform validates E.164 only.
   - **Still open before freezing `CONTRACT-v1.md`:**
-    - Pilot Partner #1 call (Rider PWA vs. API, OTP ownership, live GPS/webhooks, rate card/SLA/distance/cancel cutoff).
+    - Pilot #1 OTP ownership confirmed (2 Jan 2027): Saa9vi-owned OTP (`ADR-017 §8.1`) via Saa9vi Rider PWA. *(Rate card/SLA/distance/cancel cutoff still open for any external fleet partner.)*
     - Security defaults signed off (`DEC-117`, `edu-commerce` PR `#133`, `93eb454`; owner acting as Security reviewer, no external audit): 5-segment string, `X-Signature: v1=<64 lowercase hex>`, separate keys, PG replay store, Option A pepper, `0x1F` layout, `hmac-sha256-pepper-v1`. Option A pepper provisioning/handoff procedure approved (2 Jan 2027: Secret Manager per env, IAM-scoped, KMS/encrypted cross-project copy if needed, never Git/DB/logs/chat). **Still open:** exact outbound/inbound env var names, signed-push transport, Driver Platform `v1=` prefix update, Legal retention sign-off, and replacing `DEMO_ONLY_PENDING_APPROVED_KDF` in PR 3.
     - Operations staffing sign-off for `SUPERVISED_SINGLE_PARTNER` mode vs. waiting for PR 5 automated dispatch.
 
@@ -99,7 +99,7 @@
   - Replace simulated outbox delivery (`deliverEventToFakeSaa9viShipping` in `src/db/pgWorker.ts`) **only after** contract freeze and owner approval; until then, `PUBLISHED` does not prove receipt by Saa9vi Shipping.
   - Keep current broadcast offer dispatch explicitly classified as prototype behavior until multi-partner selection, ranking, and partner `dailyCapacity` policy are approved and implemented.
 
-- [ ] **DP-08 — Complete handover-verifier conformance** *(`DEC-117` design & Secret Manager pepper procedure approved; blocked on Partner #1 OTP ownership)*
+- [ ] **DP-08 — Complete handover-verifier conformance** *(unblocked for PR 3 implementation — `DEC-117`, Secret Manager pepper procedure, and Saa9vi-owned OTP confirmed on 2 Jan 2027)*
   - Replace `DEMO_ONLY_PENDING_APPROVED_KDF` with `hmac-sha256-pepper-v1` (Option A 32-byte pepper, `0x1F` domain-separated HMAC-SHA256 layout).
   - Test stale/concurrent generations, expiry, single use, constant-time comparison, wrong-attempt lockout, resend without counter reset, and zero plaintext/verifier leakage.
 
@@ -166,7 +166,7 @@
 ## Authoritative Sources
 
 - `AGENT.md` — open backlog (`DP-01`–`DP-12`) and change-control rules
-- `docs/adr/ADR-001-boundary.md` — independent facts-only boundary ADR (`Proposed`)
+- `docs/adr/ADR-001-boundary.md` — independent facts-only boundary ADR (`Accepted`, 2 Jan 2027)
 - `docs/api/CONTRACT-v1-CANDIDATE.md` — Stage 0 candidate draft (NOT frozen)
 - `docs/api/CONTRACT-PENDING.md` — active pending integration contract status
 - `docs/production-readiness-gates.md` — cutover gate status and verified Cloud SQL schema state

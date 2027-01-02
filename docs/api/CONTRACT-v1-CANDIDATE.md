@@ -8,9 +8,9 @@
 **Companion status:** `docs/api/CONTRACT-PENDING.md` remains active until this candidate is formally frozen as `docs/api/CONTRACT-v1.md`.
 
 > **Freeze Gate:** Do **not** rename or promote this file to `docs/api/CONTRACT-v1.md` until:
-> 1. Pilot Partner #1 confirms handover OTP ownership (our verifier vs. partner OTP),
-> 2. ~~Security confirms the HMAC-SHA256 signing details (§4) and the peppered handover-verifier construction (§5)~~ — **Owner-approved defaults recorded in `DEC-117` (`edu-commerce` PR `#133`, `93eb454`, acting as Security reviewer; no external audit); Option A pepper provisioning/handoff procedure approved (2 Jan 2027).** Still open: exact outbound/inbound env var names, Legal sign-off on 30-day verifier purge, and signed-push transport, and
-> 3. The owner explicitly ratifies `docs/adr/ADR-001-boundary.md` and authorizes the freeze.
+> 1. ~~Pilot Partner #1 confirms handover OTP ownership~~ — **Confirmed (2 Jan 2027): Saa9vi-owned OTP (`ADR-017 §8.1`) for Pilot #1 via the Saa9vi Rider PWA.** *(External partner-owned OTP requires a future v2/adapter ADR.)*
+> 2. ~~Security confirms the HMAC-SHA256 signing details (§4) and the peppered handover-verifier construction (§5)~~ — **Owner-approved defaults recorded in `DEC-117` (`edu-commerce` PR `#133`, `93eb454`, acting as Security reviewer; no external audit); Option A pepper provisioning/handoff procedure approved (2 Jan 2027).** Still open before freeze: exact outbound/inbound env var names, Driver Platform `v1=` prefix update, PR 3 replacing `DEMO_ONLY_PENDING_APPROVED_KDF`, Legal sign-off on 30-day verifier purge, and signed-push transport, and
+> 3. ~~The owner explicitly ratifies `docs/adr/ADR-001-boundary.md`~~ — **Accepted by owner (`ashishkpaul`, 2 Jan 2027; commit SHA pending push to GitHub `main`).** Separate explicit owner authorization is still required to freeze `CONTRACT-v1.md`.
 
 ---
 
@@ -19,7 +19,7 @@
 - **Lane vs. partner (`DEC-107`):** Saa9vi Shipping selects the **lane/provider type** and sends **one create request per delivery**. Inside the local lane, the Driver Platform selects the **fleet partner and driver**. Drivers Saa9vi itself hires belong to a **Saa9vi-owned fleet partner** (no special hub-direct case; `providerLane` leaves the cross-repository wire contract).
 - **Workflow scope (`DEC-113`, accepted via merged `edu-commerce` PR #125):** **Direct single-leg local delivery** (`seller → one rider → buyer`, within the `7 km` cap; Saa9vi historical provider code `local-hub`) is the **only workflow in v1**. Two-leg local hubs and national/courier shipping are separate, gated workflows.
 - **No money movement (`DEC-108`):** No buyer charges, fees, commissions, rider payouts, or partner settlements exist in the Driver Platform (`ADR-018` remains `Proposed`). Live checkout quotes are **out of v1**; optional nullable `quoteRef` is reserved and carries no meaning.
-- **Provisional OTP ownership:** Saa9vi Shipping owns handover-code generation by default (`ADR-017`). Revisit before freezing if Pilot Partner #1 requires generating its own OTP via API.
+- **Confirmed Pilot #1 OTP ownership (2 Jan 2027):** **Saa9vi Shipping owns handover-code generation (`ADR-017 §8.1`)** for Pilot #1 running on the Saa9vi Rider PWA. *(If a later external fleet insists on generating its own OTP via API, handle it as a separate v2/adapter ADR.)*
 
 ---
 
@@ -91,7 +91,7 @@ All four operations remain gated behind `503 LIVE_INTEGRATION_DISABLED` until co
   3. **Construction & byte layout (UTF-8):** `verifier = HMAC-SHA256(pepper, msg)` → 64 lowercase hex chars, where `msg = "saa9vi-handover-v1" 0x1F deliveryId 0x1F verifierGeneration 0x1F saltHex 0x1F code` (`0x1F` = ASCII unit separator; `verifierGeneration` = base-10 integer string with no leading zeros; `saltHex` = 32 lowercase hex chars / 16 random bytes; `code` = 6 ASCII digits).
   4. **`algorithmLabel` & rotation:** `hmac-sha256-pepper-v1` (replaces `DEMO_ONLY_PENDING_APPROVED_KDF` in PR 3). Max **2 live versions** during rotation; issued codes verify under their original label until expiry. 90-day scheduled rotation; immediate new label + secret on suspected leak.
   5. **Retention:** purge/null verifier rows 30 days after terminal state (aligned with proposed `DP-10`; **still subject to Legal sign-off**).
-- **Still blocks PR 3 implementation & freeze:** (a) **Partner #1 confirmation** of OTP ownership (provisional default: Saa9vi-owned per `ADR-017 §8.1`), and (b) replacing the temporary `DEMO_ONLY_PENDING_APPROVED_KDF` literal in `shared/schemas.ts` + `docs/api/fixtures/set-handover-verifier.request.json` once PR 3 is authorized.
+- **PR 3 unblocked for implementation (2 Jan 2027):** `DEC-117` design, Option A Secret Manager pepper procedure, and Saa9vi-owned OTP for Pilot #1 Rider PWA are all confirmed. Remaining work before freeze: implement PR 3 to replace `DEMO_ONLY_PENDING_APPROVED_KDF` in `shared/schemas.ts` + `docs/api/fixtures/set-handover-verifier.request.json` and pass conformance tests. *(Legal sign-off on 30-day verifier purge stays open.)*
 
 ---
 
@@ -139,10 +139,10 @@ All four operations remain gated behind `503 LIVE_INTEGRATION_DISABLED` until co
 
 ## 9. Still Open (Blocking Final Freeze)
 
-1. Pilot Partner #1 call answers (Rider PWA vs. API, OTP ownership, live GPS/webhooks, rate card/SLA/distance/cancel cutoff).
+1. ~~Pilot Partner #1 OTP ownership~~ **Confirmed (2 Jan 2027): Saa9vi-owned OTP (`ADR-017 §8.1`) for Pilot #1 Rider PWA.** *(Still open for pilot ops: live GPS/webhooks, rate card/SLA/distance/cancel cutoff for any external fleet partner.)*
 2. ~~Phone forms (`DEC-114`)~~ **Settled for pilot v1:** leading-`0` and bare `91`-prefix numbers stay refused with `PAYLOAD_INVALID` (revisit only if pilot traffic hits them).
 3. ~~Security confirmation on HMAC-SHA256 signing details (§4)~~ **Signed off in `DEC-117` (`edu-commerce` PR `#133`, `93eb454`; owner acting as Security reviewer).** Still open: exact outbound/inbound env var names, Driver Platform `v1=` prefix update, and signed-push transport confirmation.
-4. ~~Security confirmation on handover-verifier custody & byte layout (§5)~~ **Signed off in `DEC-117` (`Option A`, `0x1F` layout, `hmac-sha256-pepper-v1`); Secret Manager provisioning/handoff procedure approved (2 Jan 2027).** Still open for **PR 3**: Partner #1 OTP ownership, Legal retention sign-off, and replacing `DEMO_ONLY_PENDING_APPROVED_KDF`.
-5. Owner ratification of `docs/adr/ADR-001-boundary.md` (`DP-01`).
+4. ~~Security confirmation on handover-verifier custody & byte layout (§5)~~ **Signed off in `DEC-117` (`Option A`, `0x1F` layout, `hmac-sha256-pepper-v1`); Secret Manager provisioning/handoff procedure & Saa9vi-owned OTP confirmed (2 Jan 2027).** Still open before freeze: implement PR 3 (replace `DEMO_ONLY_PENDING_APPROVED_KDF`) and Legal retention sign-off.
+5. ~~Owner ratification of `docs/adr/ADR-001-boundary.md` (`DP-01`)~~ **Accepted by owner (`ashishkpaul`, 2 Jan 2027; commit SHA pending push to GitHub `main`).**
 6. Operations staffing confirmation for `SUPERVISED_SINGLE_PARTNER` mode vs. waiting for automated dispatch (PR 5).
 7. Legal (`DP-10`, coordinate source, retention/masking), Finance (`ADR-018` cap), and `ADR-011` return workflow (`DP-09`).

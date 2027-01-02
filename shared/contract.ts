@@ -20,7 +20,7 @@ export const INTEGRATION_CONTRACT = {
     'Confirm exact outbound vs inbound signing secret env var names in each repo PR before coding (DP-04)',
     'Frozen OpenAPI 3.1 contract, shared JSON Schema fixtures, and signed-push event delivery confirmation',
     'DEC-117 selected Option A (32-byte shared pepper per env), 0x1F-separated HMAC-SHA256 layout, algorithmLabel hmac-sha256-pepper-v1 (max 2 live versions, 90d rotation), 5 tries / 15-min lock, and 30d purge (Legal still pending). Provisioning/handoff approved: owner/Ops generates 32-byte pepper directly in Secret Manager per env (IAM-scoped, KMS/encrypted transfer if cross-project, never Git/DB/logs/chat)',
-    'PR 3 still requires Partner #1 OTP ownership confirmation and replacing DEMO_ONLY_PENDING_APPROVED_KDF in code/fixtures',
+    'Partner #1 OTP ownership confirmed (2 Jan 2027): Saa9vi-owned OTP (ADR-017 §8.1) for Pilot #1 via Saa9vi Rider PWA. PR 3 is unblocked to replace DEMO_ONLY_PENDING_APPROVED_KDF in code/fixtures',
     'Webhook/event delivery endpoint URLs & acknowledgement timeout policy',
   ],
 } as const;
@@ -29,9 +29,9 @@ export const OPEN_GOVERNANCE_GATES: readonly GovernanceGate[] = [
   {
     id: 'GATE-01',
     gate: 'Facts-only boundary ADR (saa9vi-driver-platform/ADR-001)',
-    status: 'PENDING',
+    status: 'ACCEPTED',
     owner: 'Architecture / Repo Owner',
-    requiredClosure: 'Owner ratification required for facts-only boundary (distinct from accepted edu-commerce/ADR-001 Seller/Channel tenancy).',
+    requiredClosure: 'Accepted by owner (ashishkpaul) on 2 Jan 2027 (commit SHA pending push to GitHub main). Live integration remains disabled (503 LIVE_INTEGRATION_DISABLED). Distinct from accepted edu-commerce/ADR-001.',
   },
   {
     id: 'GATE-02',
@@ -45,7 +45,7 @@ export const OPEN_GOVERNANCE_GATES: readonly GovernanceGate[] = [
     gate: 'Event contract & handover verifier (PR 3)',
     status: 'PENDING',
     owner: 'Security + Partner #1 + Saa9vi Shipping',
-    requiredClosure: 'DEC-117 (PR #133, 93eb454) approved Option A pepper, 0x1F layout, hmac-sha256-pepper-v1, 5 tries/15-min lock, and 30d purge (Legal pending). Pepper provisioning/handoff procedure approved (Secret Manager per env, IAM-scoped, never Git/DB/logs/chat; 90d rotation, max 2 labels). Still open: Partner #1 OTP ownership and replacing DEMO_ONLY_PENDING_APPROVED_KDF.',
+    requiredClosure: 'DEC-117 (PR #133, 93eb454), Secret Manager pepper procedure, and Saa9vi-owned OTP for Pilot #1 Rider PWA (2 Jan 2027) approved. Still open: replacing DEMO_ONLY_PENDING_APPROVED_KDF in PR 3 code/fixtures and Legal sign-off on 30d purge.',
   },
   {
     id: 'GATE-04',
@@ -59,7 +59,7 @@ export const OPEN_GOVERNANCE_GATES: readonly GovernanceGate[] = [
     gate: 'edu-commerce dispatch plugin (C2b & PR D)',
     status: 'PLAN_ONLY',
     owner: 'Saa9vi Commerce Owner',
-    requiredClosure: 'A, B, C1, C2a, #128, #129, #130, and #131 (2fe2a00, DEC-116: dr_<uuid>, full-qty v1 review rule, ManageSellerDispatch off base role until pilot) merged; C2b and PR D stay blocked until Stage 0 freeze. Rebuild worker RequestContext marker after JobQueue deserialize.',
+    requiredClosure: 'A, B, C1, C2a, #128-#133 merged (DEC-116, CI, DEC-117). C2b approved for fake driver only (DISPATCH_ENABLED off by default); PR D and live driver cutover remain blocked until Stage 0 freeze. Rebuild worker RequestContext marker after JobQueue deserialize.',
   },
   {
     id: 'GATE-06',

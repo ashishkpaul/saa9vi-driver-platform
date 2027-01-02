@@ -433,7 +433,7 @@ export interface FakeShippingRecord {
 export interface GovernanceGate {
   id: string;
   gate: string;
-  status: 'PENDING' | 'CONFLICT_AMENDMENT_REQUIRED' | 'PLAN_ONLY' | 'NOT_DECIDED';
+  status: 'ACCEPTED' | 'PENDING' | 'CONFLICT_AMENDMENT_REQUIRED' | 'PLAN_ONLY' | 'NOT_DECIDED';
   owner: string;
   requiredClosure: string;
 }
