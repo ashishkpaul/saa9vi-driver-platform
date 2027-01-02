@@ -57,41 +57,69 @@ export function deliverEventToFakeSaa9viShipping(
   rec.lastEvent = envelope.event;
   rec.updatedAt = nowIso;
 
+  const previousState = rec.lastKnownDriverState;
+  const terminalStates = new Set(['DELIVERED', 'RETURNED', 'FAILED', 'CANCELLED']);
+  const stateRank: Record<string, number> = {
+    QUEUED: 0,
+    ASSIGNING: 1,
+    ACCEPTED: 2,
+    CANCEL_REQUESTED: 3,
+    PICKED_UP: 4,
+    OUT_FOR_DELIVERY: 5,
+    ATTEMPT_FAILED: 5,
+    DELIVERED: 7,
+    RETURNED: 7,
+    FAILED: 7,
+    CANCELLED: 7,
+  };
+  const applyNonRegressingState = (next: NonNullable<typeof rec.lastKnownDriverState>) => {
+    if (!previousState) {
+      rec.lastKnownDriverState = next;
+      return;
+    }
+    if (terminalStates.has(previousState)) {
+      return;
+    }
+    if ((stateRank[next] ?? 0) >= (stateRank[previousState] ?? 0)) {
+      rec.lastKnownDriverState = next;
+    }
+  };
+
   switch (envelope.event) {
     case 'DELIVERY_ASSIGNED_V1':
-      rec.lastKnownDriverState = 'ACCEPTED';
+      applyNonRegressingState('ACCEPTED');
       rec.note = 'Recorded rider assignment evidence only (no dispatchStatus change; no Fulfillment transition).';
       break;
     case 'DELIVERY_PICKUP_CONFIRMED_V1':
-      rec.lastKnownDriverState = 'PICKED_UP';
+      applyNonRegressingState('PICKED_UP');
       rec.note = 'Simulated Pending -> Shipped transition in fake adapter. Ready to send handover verifier.';
       break;
     case 'DELIVERY_OUT_FOR_DELIVERY_V1':
-      rec.lastKnownDriverState = 'OUT_FOR_DELIVERY';
+      applyNonRegressingState('OUT_FOR_DELIVERY');
       rec.note = 'Operational visibility updated.';
       break;
     case 'DELIVERY_ATTEMPT_FAILED_V1':
-      rec.lastKnownDriverState = 'ATTEMPT_FAILED';
+      applyNonRegressingState('ATTEMPT_FAILED');
       rec.note = 'Recorded physical attempt failure fact (no Fulfillment transition).';
       break;
     case 'DELIVERY_DROPOFF_CONFIRMED_V1':
-      rec.lastKnownDriverState = 'DELIVERED';
+      applyNonRegressingState('DELIVERED');
       rec.note = 'Simulated Shipped -> Delivered with verified handover evidence (buyer notification simulated).';
       break;
     case 'DELIVERY_RETURNED_V1':
-      rec.lastKnownDriverState = 'RETURNED';
+      applyNonRegressingState('RETURNED');
       rec.note = 'Held as evidence only; no commercial return transition until ADR-011.';
       break;
     case 'DELIVERY_FAILED_V1':
-      rec.lastKnownDriverState = 'FAILED';
+      applyNonRegressingState('FAILED');
       rec.note = 'Alerted Saa9vi ops. Saa9vi alone decides retry, fallback, or cancellation.';
       break;
     case 'DELIVERY_CANCELLED_V1':
-      rec.lastKnownDriverState = 'CANCELLED';
+      applyNonRegressingState('CANCELLED');
       rec.note = 'Cancellation acknowledged (subject to formal ADR-017 amendment).';
       break;
     case 'DELIVERY_CANCEL_REFUSED_V1':
-      rec.note = 'Cancellation refused (proposed event). Delivery continues.';
+      rec.note = 'Cancellation refused (canonical v1 event, final refusal). Delivery continues.';
       break;
   }
 

@@ -63,7 +63,17 @@ export async function claimPendingOutboxEvents(
       WHERE status IN ('PENDING', 'RETRYING')
         AND next_retry_at <= ${now}
         AND (locked_at IS NULL OR locked_at < ${staleLockCutoff})
-      ORDER BY next_retry_at ASC, created_at ASC
+        AND NOT EXISTS (
+          SELECT 1
+          FROM outbox_events earlier
+          WHERE earlier.delivery_id = outbox_events.delivery_id
+            AND earlier.status IN ('PENDING', 'RETRYING')
+            AND (
+              earlier.created_at < outbox_events.created_at
+              OR (earlier.created_at = outbox_events.created_at AND earlier.event_id < outbox_events.event_id)
+            )
+        )
+      ORDER BY next_retry_at ASC, created_at ASC, event_id ASC
       LIMIT ${batchSize}
       FOR UPDATE SKIP LOCKED
     `);
@@ -330,8 +340,16 @@ export async function runPgWorkerCycle(
     let outboxPublished = 0;
     let outboxRetried = 0;
     let outboxQuarantined = 0;
+    const blockedDeliveryIds = new Set<string>();
 
     for (const item of claimed) {
+      if (blockedDeliveryIds.has(item.deliveryId)) {
+        await db
+          .update(outboxEvents)
+          .set({ lockedAt: null, lockedBy: null })
+          .where(eq(outboxEvents.eventId, item.eventId));
+        continue;
+      }
       const nextAttempts = item.attempts + 1;
       await db.transaction(async (tx) => {
         const fakeRows = await tx
@@ -448,6 +466,7 @@ export async function runPgWorkerCycle(
             })
             .where(eq(outboxEvents.eventId, item.eventId));
           outboxRetried += 1;
+          blockedDeliveryIds.add(item.deliveryId);
         }
       });
     }

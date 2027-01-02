@@ -2010,3 +2010,124 @@ test('PR 5: Automated dispatch enforces BUSY/unknown presence, dailyCapacity ran
     );
   });
 });
+
+test('DP-07: local worker holds back later events for a delivery while an earlier event retries, and fake inbox resists state regression', () => {
+  withTempStore((store) => {
+    const baseMs = Date.parse('2027-01-02T10:00:00.000Z');
+    const e1Id = '11111111-1111-4111-8111-111111111101';
+    const e2Id = '11111111-1111-4111-8111-111111111102';
+    const eLateId = '11111111-1111-4111-8111-111111111103';
+    const eAttemptId = '11111111-1111-4111-8111-111111111104';
+    const eRetryOfdId = '11111111-1111-4111-8111-111111111105';
+    const drId = 'dr_dp07_fifo_01';
+
+    store.runTransaction((db) => {
+      db.outbox.push(
+        {
+          eventId: e1Id,
+          deliveryId: 'del_dp07_1',
+          envelope: {
+            event: 'DELIVERY_PICKUP_CONFIRMED_V1',
+            version: 1,
+            eventId: e1Id,
+            timestamp: new Date(baseMs).toISOString(),
+            dispatchRequestId: drId,
+            deliveryId: 'del_dp07_1',
+            channelId: 'ch_test',
+            payload: { driverId: 'drv_1', evidenceId: 'ev_1' },
+          },
+          status: 'RETRYING',
+          attempts: 1,
+          maxAttempts: 5,
+          nextRetryAt: new Date(baseMs + 30_000).toISOString(),
+          publishedAt: null,
+          createdAt: new Date(baseMs).toISOString(),
+        },
+        {
+          eventId: e2Id,
+          deliveryId: 'del_dp07_1',
+          envelope: {
+            event: 'DELIVERY_DROPOFF_CONFIRMED_V1',
+            version: 1,
+            eventId: e2Id,
+            timestamp: new Date(baseMs + 1_000).toISOString(),
+            dispatchRequestId: drId,
+            deliveryId: 'del_dp07_1',
+            channelId: 'ch_test',
+            payload: {
+              evidenceType: 'VERIFIED_HANDOVER',
+              evidenceId: 'ev_2',
+              verifierGeneration: 1,
+              proximityOutcome: 'WITHIN_RADIUS',
+              distanceFromDropM: 8,
+            },
+          },
+          status: 'PENDING',
+          attempts: 0,
+          maxAttempts: 5,
+          nextRetryAt: new Date(baseMs + 1_000).toISOString(),
+          publishedAt: null,
+          createdAt: new Date(baseMs + 1_000).toISOString(),
+        }
+      );
+    });
+
+    // While e1 is retrying in the future, e2 must NOT overtake it
+    runWorkerCycle(store, { nowMs: baseMs + 5_000 });
+    assert.equal(store.read().outbox.find((o) => o.eventId === e1Id)?.status, 'RETRYING');
+    assert.equal(store.read().outbox.find((o) => o.eventId === e2Id)?.status, 'PENDING');
+
+    // Once e1 becomes due, both publish cleanly in FIFO order
+    runWorkerCycle(store, { nowMs: baseMs + 31_000 });
+    assert.equal(store.read().outbox.find((o) => o.eventId === e1Id)?.status, 'PUBLISHED');
+    assert.equal(store.read().outbox.find((o) => o.eventId === e2Id)?.status, 'PUBLISHED');
+
+    // Late DELIVERY_ASSIGNED_V1 after DELIVERED must NOT regress lastKnownDriverState
+    store.runTransaction((db) => {
+      const res = deliverEventToFakeSaa9viShipping(db, {
+        event: 'DELIVERY_ASSIGNED_V1',
+        version: 1,
+        eventId: eLateId,
+        timestamp: new Date(baseMs + 40_000).toISOString(),
+        dispatchRequestId: drId,
+        deliveryId: 'del_dp07_1',
+        channelId: 'ch_test',
+        payload: { driverId: 'drv_1', driverCode: 'DRV-1', partnerId: 'prt_1' },
+      });
+      assert.equal(res.accepted, true);
+      const rec = db.fakeShippingInbox.find((r) => r.dispatchRequestId === drId)!;
+      assert.equal(rec.lastKnownDriverState, 'DELIVERED');
+
+      // Re-attempt transition ATTEMPT_FAILED -> OUT_FOR_DELIVERY stays allowed on a non-terminal delivery
+      const drRetry = 'dr_dp07_retry_01';
+      deliverEventToFakeSaa9viShipping(db, {
+        event: 'DELIVERY_ATTEMPT_FAILED_V1',
+        version: 1,
+        eventId: eAttemptId,
+        timestamp: new Date(baseMs).toISOString(),
+        dispatchRequestId: drRetry,
+        deliveryId: 'del_dp07_2',
+        channelId: 'ch_test',
+        payload: {
+          attemptNumber: 1,
+          maxDeliveryAttempts: 3,
+          reasonCode: 'RECIPIENT_UNAVAILABLE',
+          evidenceId: 'ev_att_1',
+        },
+      });
+      deliverEventToFakeSaa9viShipping(db, {
+        event: 'DELIVERY_OUT_FOR_DELIVERY_V1',
+        version: 1,
+        eventId: eRetryOfdId,
+        timestamp: new Date(baseMs + 10_000).toISOString(),
+        dispatchRequestId: drRetry,
+        deliveryId: 'del_dp07_2',
+        channelId: 'ch_test',
+        payload: { driverId: 'drv_1' },
+      });
+      const retryRec = db.fakeShippingInbox.find((r) => r.dispatchRequestId === drRetry)!;
+      assert.equal(retryRec.lastKnownDriverState, 'OUT_FOR_DELIVERY');
+    });
+  });
+});
+

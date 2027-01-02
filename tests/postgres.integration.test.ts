@@ -28,6 +28,7 @@ import {
   deliveryEvidence,
   driverOffers,
   drivers,
+  fakeShippingInbox,
   fleetPartners,
   handoverVerifiers,
   operationalZones,
@@ -261,10 +262,10 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
     offerRaceA: `${P}_offRaceA`,
     offerRaceB: `${P}_offRaceB`,
     verifierRace: `${P}_verRace`,
-    outbox1: `${P}_out1`,
-    outbox2: `${P}_out2`,
-    outboxStale: `${P}_outStale`,
-    outboxFail: `${P}_outFail`,
+    outbox1: crypto.randomUUID(),
+    outbox2: crypto.randomUUID(),
+    outboxStale: crypto.randomUUID(),
+    outboxFail: crypto.randomUUID(),
     workerA: `${P}_wkA`,
     workerB: `${P}_wkB`,
   };
@@ -583,6 +584,7 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
         ])
       );
       await db.delete(workerHeartbeats).where(inArray(workerHeartbeats.workerId, [ids.workerA, ids.workerB]));
+      await db.delete(fakeShippingInbox).where(eq(fakeShippingInbox.dispatchRequestId, `${P}_dispA`));
       await db.delete(deliveries).where(inArray(deliveries.id, allDeliveryIds));
       const userIdsToRemove = [
         ids.superUser,
@@ -822,28 +824,51 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
     }
   });
 
-  it('Worker safely claims disjoint outbox events via SKIP LOCKED, recovers stale locks, retries, and quarantines', async () => {
-    const past = new Date(Date.now() - 10_000);
+  it('Worker enforces FIFO per-delivery ordering, SKIP LOCKED claiming, stale-lock recovery, retries, and quarantine', async () => {
+    const baseMs = Date.now() - 20_000;
+    const t1 = new Date(baseMs);
+    const t2 = new Date(baseMs + 1_000);
+    const t3 = new Date(baseMs + 2_000);
+    const t4 = new Date(baseMs + 3_000);
     const staleLock = new Date(Date.now() - 120_000);
-    const mkEnvelope = (eventId: string) => ({
+    const mkPickupEnvelope = (eventId: string, ts: Date) => ({
       event: 'DELIVERY_PICKUP_CONFIRMED_V1' as const,
       version: 1 as const,
       eventId,
-      timestamp: past.toISOString(),
+      timestamp: ts.toISOString(),
       dispatchRequestId: `${P}_dispA`,
       deliveryId: ids.delZoneA,
       channelId: 'ch_test',
-      payload: {},
+      payload: {
+        driverId: ids.driverA,
+        evidenceId: `ev_pickup_${eventId.slice(0, 8)}`,
+      },
+    });
+    const mkDropoffEnvelope = (eventId: string, ts: Date) => ({
+      event: 'DELIVERY_DROPOFF_CONFIRMED_V1' as const,
+      version: 1 as const,
+      eventId,
+      timestamp: ts.toISOString(),
+      dispatchRequestId: `${P}_dispA`,
+      deliveryId: ids.delZoneA,
+      channelId: 'ch_test',
+      payload: {
+        evidenceType: 'VERIFIED_HANDOVER' as const,
+        evidenceId: `ev_dropoff_${eventId.slice(0, 8)}`,
+        verifierGeneration: 1,
+        proximityOutcome: 'WITHIN_RADIUS' as const,
+        distanceFromDropM: 12,
+      },
     });
 
     await db.insert(outboxEvents).values([
-      { eventId: ids.outbox1, deliveryId: ids.delZoneA, envelopeJson: mkEnvelope(ids.outbox1), status: 'PENDING', attempts: 0, maxAttempts: 5, nextRetryAt: past },
-      { eventId: ids.outbox2, deliveryId: ids.delZoneA, envelopeJson: mkEnvelope(ids.outbox2), status: 'PENDING', attempts: 0, maxAttempts: 5, nextRetryAt: past },
-      { eventId: ids.outboxStale, deliveryId: ids.delZoneA, envelopeJson: mkEnvelope(ids.outboxStale), status: 'RETRYING', attempts: 1, maxAttempts: 5, nextRetryAt: past, lockedAt: staleLock, lockedBy: 'crashed_worker' },
-      { eventId: ids.outboxFail, deliveryId: ids.delZoneA, envelopeJson: mkEnvelope(ids.outboxFail), status: 'RETRYING', attempts: 4, maxAttempts: 5, nextRetryAt: past },
+      { eventId: ids.outbox1, deliveryId: ids.delZoneA, envelopeJson: mkPickupEnvelope(ids.outbox1, t1), status: 'PENDING', attempts: 0, maxAttempts: 5, nextRetryAt: t1, createdAt: t1 },
+      { eventId: ids.outbox2, deliveryId: ids.delZoneA, envelopeJson: mkDropoffEnvelope(ids.outbox2, t2), status: 'PENDING', attempts: 0, maxAttempts: 5, nextRetryAt: t2, createdAt: t2 },
+      { eventId: ids.outboxStale, deliveryId: ids.delZoneA, envelopeJson: mkPickupEnvelope(ids.outboxStale, t3), status: 'RETRYING', attempts: 1, maxAttempts: 5, nextRetryAt: t3, createdAt: t3, lockedAt: staleLock, lockedBy: 'crashed_worker' },
+      { eventId: ids.outboxFail, deliveryId: ids.delZoneA, envelopeJson: mkPickupEnvelope(ids.outboxFail, t4), status: 'RETRYING', attempts: 4, maxAttempts: 5, nextRetryAt: t4, createdAt: t4 },
     ]);
 
-    // Concurrent claiming by two workers returns disjoint sets
+    // Concurrent claiming by two workers returns disjoint sets AND only the earliest event for delZoneA
     const [claimA, claimB] = await Promise.all([
       claimPendingOutboxEvents(ids.workerA, { batchSize: 2, leaseMs: 60_000 }),
       claimPendingOutboxEvents(ids.workerB, { batchSize: 2, leaseMs: 60_000 }),
@@ -853,28 +878,63 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
     for (const id of setA) {
       assert.equal(setB.has(id), false, `Event ${id} was claimed by both workers!`);
     }
+    const delZoneAClaimed = [...claimA, ...claimB].filter((r) => r.deliveryId === ids.delZoneA);
+    assert.equal(delZoneAClaimed.length, 1);
+    assert.equal(delZoneAClaimed[0].eventId, ids.outbox1);
 
-    // Release locks so runPgWorkerCycle tests stale-lock recovery + DLQ quarantine
+    // Release locks and prove head-of-line blocking: transient failure on outbox1 holds back outbox2
     await db
       .update(outboxEvents)
       .set({ lockedAt: null, lockedBy: null })
       .where(inArray(outboxEvents.eventId, [ids.outbox1, ids.outbox2, ids.outboxFail]));
+
+    const blockedCycle = await runPgWorkerCycle(ids.workerA, {
+      batchSize: 50,
+      simulateFailureEventIds: new Set([ids.outbox1]),
+    });
+    assert.ok(blockedCycle.outboxRetried >= 1);
+    const [afterBlocked1] = await db.select().from(outboxEvents).where(eq(outboxEvents.eventId, ids.outbox1));
+    const [afterBlocked2] = await db.select().from(outboxEvents).where(eq(outboxEvents.eventId, ids.outbox2));
+    assert.equal(afterBlocked1.status, 'RETRYING');
+    assert.equal(afterBlocked2.status, 'PENDING');
+
+    // Make outbox1 due again and drain in FIFO order; stale lock recovers and outboxFail quarantines
+    await db
+      .update(outboxEvents)
+      .set({ nextRetryAt: t1, lockedAt: null, lockedBy: null })
+      .where(eq(outboxEvents.eventId, ids.outbox1));
     await db
       .update(outboxEvents)
       .set({ lockedAt: staleLock, lockedBy: 'crashed_worker' })
       .where(eq(outboxEvents.eventId, ids.outboxStale));
 
-    const summary = await runPgWorkerCycle(ids.workerA, {
-      batchSize: 50,
-      simulateFailureEventIds: new Set([ids.outboxFail]),
-    });
-    assert.ok(summary.outboxClaimed >= 4);
-    assert.ok(summary.outboxQuarantined >= 1);
+    for (let i = 0; i < 4; i++) {
+      await runPgWorkerCycle(ids.workerA, {
+        batchSize: 50,
+        simulateFailureEventIds: new Set([ids.outboxFail]),
+      });
+    }
 
+    const [row1] = await db.select().from(outboxEvents).where(eq(outboxEvents.eventId, ids.outbox1));
+    const [row2] = await db.select().from(outboxEvents).where(eq(outboxEvents.eventId, ids.outbox2));
+    const [staleRow] = await db.select().from(outboxEvents).where(eq(outboxEvents.eventId, ids.outboxStale));
     const [failRow] = await db.select().from(outboxEvents).where(eq(outboxEvents.eventId, ids.outboxFail));
+    assert.equal(row1.status, 'PUBLISHED');
+    assert.equal(row2.status, 'PUBLISHED');
+    assert.equal(staleRow.status, 'PUBLISHED');
     assert.equal(failRow.status, 'QUARANTINED');
+
     const [qRow] = await db.select().from(quarantinedEvents).where(eq(quarantinedEvents.eventId, ids.outboxFail));
     assert.ok(qRow);
+    assert.equal(qRow.source, 'OUTBOX_DLQ');
+
+    // Fake Saa9vi inbox must NOT have regressed from DELIVERED back to PICKED_UP after outboxStale published
+    const [fakeRow] = await db
+      .select()
+      .from(fakeShippingInbox)
+      .where(eq(fakeShippingInbox.dispatchRequestId, `${P}_dispA`));
+    assert.ok(fakeRow);
+    assert.equal(fakeRow.lastKnownDriverState, 'DELIVERED');
 
     const [hb] = await db.select().from(workerHeartbeats).where(eq(workerHeartbeats.workerId, ids.workerA));
     assert.ok(hb);

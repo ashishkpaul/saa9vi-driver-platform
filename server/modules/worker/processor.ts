@@ -166,10 +166,18 @@ export function runWorkerCycle(store: LocalDurableStore, options?: RunWorkerCycl
       }
     }
 
-    // 3. Publish pending transactional outbox events to fake Saa9vi Shipping adapter
-    for (const item of db.outbox) {
-      if (item.status !== 'PENDING' && item.status !== 'RETRYING') continue;
-      if (Date.parse(item.nextRetryAt) > nowMs) continue;
+    // 3. Publish pending transactional outbox events to fake Saa9vi Shipping adapter (FIFO per delivery)
+    const blockedDeliveryIds = new Set<string>();
+    const dueOutbox = db.outbox
+      .filter((item) => item.status === 'PENDING' || item.status === 'RETRYING')
+      .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.eventId.localeCompare(b.eventId));
+
+    for (const item of dueOutbox) {
+      if (blockedDeliveryIds.has(item.deliveryId)) continue;
+      if (Date.parse(item.nextRetryAt) > nowMs) {
+        blockedDeliveryIds.add(item.deliveryId);
+        continue;
+      }
 
       item.attempts += 1;
       const result = deliverEventToFakeSaa9viShipping(db, item.envelope);
@@ -199,6 +207,7 @@ export function runWorkerCycle(store: LocalDurableStore, options?: RunWorkerCycl
         const backoffMs = Math.min(60_000, 1000 * Math.pow(2, item.attempts));
         item.nextRetryAt = new Date(nowMs + backoffMs).toISOString();
         outboxRetried += 1;
+        blockedDeliveryIds.add(item.deliveryId);
       }
     }
 
