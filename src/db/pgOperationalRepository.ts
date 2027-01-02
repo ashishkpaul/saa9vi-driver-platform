@@ -1461,7 +1461,7 @@ export async function pgResolveCancelRequest(
         tx,
         delivery,
         'DELIVERY_CANCEL_REFUSED_V1',
-        { reason, proposedEventPendingContractFreeze: true },
+        { reason, finalRefusal: true },
         nowIso
       );
     }

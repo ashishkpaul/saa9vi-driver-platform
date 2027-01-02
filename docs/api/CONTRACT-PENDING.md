@@ -1,47 +1,16 @@
-# Integration Contract Status (Pending Stage 0 Freeze)
+# Integration Contract Status (Superseded Pointer — Not Frozen)
 
-**Status:** Pending contract freeze — live integration is **disabled**.  
-**Candidate draft:** See [`CONTRACT-v1-CANDIDATE.md`](CONTRACT-v1-CANDIDATE.md) (draft only, **not frozen**; this file remains active until Security sign-off, Pilot Partner #1 OTP confirmation, and owner freeze approval).
+**Status:** **Superseded by [`CONTRACT-v1-CANDIDATE.md`](CONTRACT-v1-CANDIDATE.md)** — do **not** treat this file as an active wire specification.  
+**Live Saa9vi Shipping integration:** **DISABLED** (`503 LIVE_INTEGRATION_DISABLED`, fail-closed).  
+**Production cutover:** **NOT APPROVED**.
 
-## Four Service Operations
+## Current Summary (Read `CONTRACT-v1-CANDIDATE.md` for Authoritative Draft Details)
 
-| Operation | Route (Prototype) | Idempotency / Ordering | Notes |
-|---|---|---|---|
-| `create` | `POST /api/integration/v1/deliveries` | Unique `dispatchRequestId` | Durable command inbox written before processing; checks operational zone & 7 km cap |
-| `cancel` | `POST /api/integration/v1/deliveries/cancel` | State-aware by `dispatchRequestId` | Current immediate cancel on `QUEUED`/`ASSIGNING` is **prototype behavior only**, not an approved commercial cancellation policy; acknowledgement-first cancellation remains pending ADR-017 amendment |
-| `setHandoverVerifier` | `POST /api/integration/v1/handover-verifiers` | Strictly increasing `(deliveryId, verifierGeneration)` | **Invariant:** Never accepts plaintext code and **never resets wrong-code counters or handover lockouts** (must be enforced in conformance tests) |
-| `read` | `GET /api/integration/v1/deliveries/:ref` | Read-only | Returns state, counters, evidence refs, and cursor without PII dump |
-
-## Security & Signing (Pending Details)
-
-- Mandatory `HMAC-SHA256` with `X-Timestamp` and `X-Signature`.
-- Proposed signing string: `<unix-timestamp>.<exact-raw-http-body>`.
-- Timestamp skew limit: 300 seconds (5 minutes) with replay cache.
-- **Pending freeze:** exact key identifier header, signature encoding (`hex` vs `base64url`), canonicalisation rules, credential scopes, rotation/revocation protocol, and approved cryptographic KDF for handover verifier derivation.
-
-## Canonical Event Envelope
-
-```json
-{
-  "event": "DELIVERY_ASSIGNED_V1",
-  "version": 1,
-  "eventId": "uuid",
-  "timestamp": "RFC3339 UTC timestamp",
-  "dispatchRequestId": "FUL-8421:1",
-  "deliveryId": "del_1001",
-  "channelId": "opaque-routing-context",
-  "payload": {}
-}
-```
-
-## Required Elements Before Freezing `docs/api/CONTRACT-v1.md`
-
-Live integration remains **disabled** until the frozen versioned specification covers:
-- Request and response JSON schemas (required vs. optional fields) for all four operations.
-- HTTP status and error-code mapping (including `401`, `409`, `422`).
-- Authentication headers, canonical signature bytes, and key identifier (`keyId`).
-- Credential scopes and key rotation/revocation protocol.
-- Idempotency retention window and retry semantics.
-- Event envelope schema, ordering expectations, delivery guarantees, and consumer deduplication rules.
-- Timeouts, retry policy, and reconciliation behavior.
-- Handover-verifier derivation (approved KDF), storage, expiration rules, and wrong-code counter/lockout preservation invariant.
+- **Four operations (all gated behind `503 LIVE_INTEGRATION_DISABLED`):**
+  - `POST /api/integration/v1/deliveries` (`202 Accepted` new / `200 OK` replay; locked 6-field `CreateDeliveryResponseSchema`)
+  - `POST /api/integration/v1/deliveries/cancel` (`200 OK`; one-shot `cancel:${dispatchRequestId}`; terminal states return synchronous `CANCEL_REFUSED` without emitting `DELIVERY_CANCEL_REFUSED_V1`)
+  - `POST /api/integration/v1/handover-verifiers` (`200 OK`; `hmac-sha256-pepper-v1`, Option A 32-byte pepper, `0x1F` UTF-8 layout, max 2 live versions)
+  - `GET /api/integration/v1/deliveries/:ref` (`200 OK`; read-only summary, no PII dump or verifier digest)
+- **Request signing (`DEC-117`, implemented locally):** 5-segment canonical string `<keyId>.<timestamp>.<method>.<path-with-canonical-query>.<sha256-hex-of-exact-raw-body>`, headers `X-Key-Id`, 10-digit `X-Timestamp` (`±300 s`), and `X-Signature: v1=<64 lowercase hex>`. Synchronous HTTP responses are unsigned over TLS 1.2+ with echoed `dispatchRequestId`.
+- **Canonical event envelope (`DP-05`):** Strict per-event discriminated union in `shared/schemas.ts` (`CanonicalEventEnvelopeSchema`). `DELIVERY_CANCEL_REFUSED_V1` carries `{ reason, finalRefusal: true }` across all refusal paths.
+- **Still open before freezing `docs/api/CONTRACT-v1.md`:** inbound event signing env var names and signed-push endpoint URL (`PR D`), `edu-commerce` `ADR-017 §8.3` payload/signing reference alignment (`DP-02`), Legal retention/masking/consent approval (`DP-10`), Ops staffing confirmation (`SUPERVISED_SINGLE_PARTNER` vs. PR 5), and explicit owner freeze authorization.

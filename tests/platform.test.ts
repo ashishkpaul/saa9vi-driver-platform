@@ -297,6 +297,48 @@ test('PR 2 schema strictness rejects unknown top-level/nested keys, enforces E.1
     assert.equal(replay.operationalZoneCode, first.operationalZoneCode);
   });
 
+  // Strict per-event payload schemas reject stale legacy fields and wrong event payloads
+  assert.equal(
+    CanonicalEventEnvelopeSchema.safeParse({
+      ...refusedEventFixture,
+      payload: { reason: 'Legacy refused', proposedEventPendingContractFreeze: true },
+    }).success,
+    false
+  );
+  assert.equal(
+    CanonicalEventEnvelopeSchema.safeParse({
+      ...assignedEventFixture,
+      event: 'DELIVERY_FAILED_V1',
+    }).success,
+    false
+  );
+  assert.equal(
+    CanonicalEventEnvelopeSchema.safeParse({
+      ...assignedEventFixture,
+      event: 'DELIVERY_DROPOFF_CONFIRMED_V1',
+      payload: {
+        evidenceType: 'VERIFIED_HANDOVER',
+        evidenceId: 'ev_1',
+        verifierGeneration: 1,
+        proximityOutcome: 'WITHIN_RADIUS',
+        distanceFromDropM: 42,
+      },
+    }).success,
+    true
+  );
+  assert.equal(
+    CanonicalEventEnvelopeSchema.safeParse({
+      ...assignedEventFixture,
+      event: 'DELIVERY_DROPOFF_CONFIRMED_V1',
+      payload: {
+        evidenceType: 'ADMIN_OVERRIDE',
+        evidenceId: 'ev_2',
+        reviewEligible: false,
+      },
+    }).success,
+    true
+  );
+
   // quoteRef accepts nullable string (DEC-108)
   assert.equal(CreateDeliveryCommandSchema.safeParse({ ...createFixture, quoteRef: 'qt_reserved_1' }).success, true);
 

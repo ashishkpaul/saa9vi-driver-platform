@@ -30,7 +30,7 @@ All four operations remain gated behind `503 LIVE_INTEGRATION_DISABLED` until co
 | Operation | Method & Route | Success Status | Idempotency Key & Conflict Rule (`DEC-111`) |
 |---|---|---|---|
 | `create` | `POST /api/integration/v1/deliveries` | `202 Accepted` (new), `200 OK` (idempotent replay) | `dispatchRequestId` (permanently `UNIQUE` on `deliveries.dispatch_request_id`!). Matching payload hash replays `200`; mismatched payload hash returns `409 IDEMPOTENCY_CONFLICT`. **After 30-day inbox retention**, a late `create` replay finds the permanent delivery row and returns a clear `409 IDEMPOTENCY_CONFLICT` (never a `500`) — Saa9vi C2b treats this as **"read the delivery, do not re-create"**. |
-| `cancel` | `POST /api/integration/v1/deliveries/cancel` | `200 OK` | `cancel:${dispatchRequestId}` — **one-shot per `dispatchRequestId`**. Matching payload hash replays `200` with `idempotentReplay: true` (no duplicate events); mismatched payload hash returns `409 IDEMPOTENCY_CONFLICT`. A **`CANCEL_REFUSED` (`DELIVERY_CANCEL_REFUSED_V1`) outcome is final** (matching `ADR-017 §8 item 8`), so a later cancel with different content gets `409`, not a second attempt. |
+| `cancel` | `POST /api/integration/v1/deliveries/cancel` | `200 OK` | `cancel:${dispatchRequestId}` — **one-shot per `dispatchRequestId`**. Matching payload hash replays `200` with `idempotentReplay: true` (no duplicate events); mismatched payload hash returns `409 IDEMPOTENCY_CONFLICT`. A **`CANCEL_REFUSED` (`DELIVERY_CANCEL_REFUSED_V1`) outcome is final** (matching `ADR-017 §8 item 8`), so a later cancel with different content gets `409`, not a second attempt. On a **first-ever** cancel arriving when the delivery is already in a terminal state (`DELIVERED`, `RETURNED`, `FAILED`), the API returns synchronous `200` with `outcome: "CANCEL_REFUSED"` and emits **no** `DELIVERY_CANCEL_REFUSED_V1` event. |
 | `setHandoverVerifier` | `POST /api/integration/v1/handover-verifiers` | `200 OK` | `${deliveryId}:gen:${verifierGeneration}`. **Approved replay rule:** identical payload hash returns `200` idempotent replay (`idempotentReplay: true`); mismatched payload hash returns `409 IDEMPOTENCY_CONFLICT`; strictly lower generation returns `409 STALE_VERIFIER_GENERATION`. Never resets wrong-code counter or lockout. |
 | `read` | `GET /api/integration/v1/deliveries/:ref` | `200 OK` | Read-only summary (`deliveryId`, `dispatchRequestId`, `channelId`, `state`, `lifecycleCursor`, counters, evidence refs). Never exposes buyer address/phone dump, plaintext code, or verifier digest. |
 
@@ -111,8 +111,9 @@ All four operations remain gated behind `503 LIVE_INTEGRATION_DISABLED` until co
   - `DELIVERY_RETURNED_V1` — **evidence-only** until `ADR-011` defines commercial returns.
   - `DELIVERY_FAILED_V1`
   - `DELIVERY_CANCELLED_V1`
-  - `DELIVERY_CANCEL_REFUSED_V1` — **canonical v1 event (`DEC-111`)**, emitted **strictly once** per refused cancel command.
-- **Cancellation alignment:** `edu-commerce` records acknowledgement-first cancellation as accepted direction in `ADR-017 §8 item 8`. This repository continues to note formal cross-repo alignment status in `docs/adr/ADR-001-boundary.md` and `shared/stateMachine.ts` until owner ratification closes `DP-01`/`DP-02`.
+  - `DELIVERY_CANCEL_REFUSED_V1` — **canonical v1 event (`DEC-111`)**, emitted **strictly once** per refused non-terminal cancel command with `{ reason, finalRefusal: true }` (both post-pickup cancel and manual `CANCEL_REQUESTED` refusal paths). Terminal deliveries (`DELIVERED`, `RETURNED`, `FAILED`) return synchronous `outcome: "CANCEL_REFUSED"` without emitting a refusal event.
+- **Strict per-event validation (`DP-05`):** `CanonicalEventEnvelopeSchema` validates every event via a strict discriminated union on `event` (rejecting unknown or legacy payload keys).
+- **Cancellation alignment:** `edu-commerce` records acknowledgement-first cancellation as accepted direction in `ADR-017 §8 item 8`. Formal cross-repo alignment still tracks `edu-commerce` `ADR-017 §8.3` payload/signing reference updates (`DP-02`).
 
 ---
 

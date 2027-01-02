@@ -77,26 +77,99 @@ export const SetHandoverVerifierCommandSchema = z.object({
   correlationId: z.string().trim().min(2).max(120).optional(),
 }).strict();
 
-export const CanonicalEventEnvelopeSchema = z.object({
-  event: z.enum([
-    'DELIVERY_ASSIGNED_V1',
-    'DELIVERY_PICKUP_CONFIRMED_V1',
-    'DELIVERY_OUT_FOR_DELIVERY_V1',
-    'DELIVERY_ATTEMPT_FAILED_V1',
-    'DELIVERY_DROPOFF_CONFIRMED_V1',
-    'DELIVERY_RETURNED_V1',
-    'DELIVERY_FAILED_V1',
-    'DELIVERY_CANCELLED_V1',
-    'DELIVERY_CANCEL_REFUSED_V1',
-  ]),
+const ProximityOutcomeEnum = z.enum([
+  'WITHIN_RADIUS',
+  'OUTSIDE_RADIUS_BLOCKED',
+  'OUTSIDE_RADIUS_WARNED',
+  'LOW_ACCURACY_UNVERIFIED',
+  'MISSING_COORDS_UNVERIFIED',
+]);
+
+const DeliveryEventBaseSchema = z.object({
   version: z.literal(1),
   eventId: z.string().uuid(),
   timestamp: z.string().datetime(),
   dispatchRequestId: z.string().min(1),
   deliveryId: z.string().min(1),
   channelId: z.string().min(1),
-  payload: z.record(z.string(), z.unknown()),
 });
+
+export const DeliveryAssignedPayloadSchema = z.object({
+  driverId: z.string().min(1),
+  driverCode: z.string().min(1),
+  partnerId: z.string().min(1),
+  note: z.string().min(1).optional(),
+}).strict();
+
+export const DeliveryPickupConfirmedPayloadSchema = z.object({
+  driverId: z.string().min(1),
+  evidenceId: z.string().min(1),
+}).strict();
+
+export const DeliveryOutForDeliveryPayloadSchema = z.object({
+  driverId: z.string().min(1),
+  optionalEvent: z.boolean().optional(),
+}).strict();
+
+export const DeliveryAttemptFailedPayloadSchema = z.object({
+  attemptNumber: z.number().int().positive(),
+  maxDeliveryAttempts: z.number().int().positive(),
+  reasonCode: z.enum([
+    'RECIPIENT_UNAVAILABLE',
+    'ADDRESS_UNREACHABLE',
+    'CODE_NOT_AVAILABLE',
+    'ACCESS_DENIED',
+    'OTHER_OPERATIONAL',
+  ]),
+  evidenceId: z.string().min(1),
+}).strict();
+
+export const DeliveryDropoffConfirmedPayloadSchema = z.discriminatedUnion('evidenceType', [
+  z.object({
+    evidenceType: z.literal('VERIFIED_HANDOVER'),
+    evidenceId: z.string().min(1),
+    verifierGeneration: z.number().int().positive(),
+    proximityOutcome: ProximityOutcomeEnum,
+    distanceFromDropM: z.number().nullable(),
+  }).strict(),
+  z.object({
+    evidenceType: z.literal('ADMIN_OVERRIDE'),
+    evidenceId: z.string().min(1),
+    reviewEligible: z.literal(false),
+  }).strict(),
+]);
+
+export const DeliveryReturnedPayloadSchema = z.object({
+  reason: z.string().min(1),
+  evidenceId: z.string().min(1).optional(),
+  evidenceOnlyPendingAdr011: z.literal(true),
+}).strict();
+
+export const DeliveryFailedPayloadSchema = z.object({
+  failureReason: z.string().min(1),
+}).strict();
+
+export const DeliveryCancelledPayloadSchema = z.object({
+  reason: z.string().min(1),
+  acknowledgedBy: z.string().min(1).optional(),
+}).strict();
+
+export const DeliveryCancelRefusedPayloadSchema = z.object({
+  reason: z.string().min(1),
+  finalRefusal: z.literal(true),
+}).strict();
+
+export const CanonicalEventEnvelopeSchema = z.discriminatedUnion('event', [
+  DeliveryEventBaseSchema.extend({ event: z.literal('DELIVERY_ASSIGNED_V1'), payload: DeliveryAssignedPayloadSchema }).strict(),
+  DeliveryEventBaseSchema.extend({ event: z.literal('DELIVERY_PICKUP_CONFIRMED_V1'), payload: DeliveryPickupConfirmedPayloadSchema }).strict(),
+  DeliveryEventBaseSchema.extend({ event: z.literal('DELIVERY_OUT_FOR_DELIVERY_V1'), payload: DeliveryOutForDeliveryPayloadSchema }).strict(),
+  DeliveryEventBaseSchema.extend({ event: z.literal('DELIVERY_ATTEMPT_FAILED_V1'), payload: DeliveryAttemptFailedPayloadSchema }).strict(),
+  DeliveryEventBaseSchema.extend({ event: z.literal('DELIVERY_DROPOFF_CONFIRMED_V1'), payload: DeliveryDropoffConfirmedPayloadSchema }).strict(),
+  DeliveryEventBaseSchema.extend({ event: z.literal('DELIVERY_RETURNED_V1'), payload: DeliveryReturnedPayloadSchema }).strict(),
+  DeliveryEventBaseSchema.extend({ event: z.literal('DELIVERY_FAILED_V1'), payload: DeliveryFailedPayloadSchema }).strict(),
+  DeliveryEventBaseSchema.extend({ event: z.literal('DELIVERY_CANCELLED_V1'), payload: DeliveryCancelledPayloadSchema }).strict(),
+  DeliveryEventBaseSchema.extend({ event: z.literal('DELIVERY_CANCEL_REFUSED_V1'), payload: DeliveryCancelRefusedPayloadSchema }).strict(),
+]);
 
 export const HandoverVerifyInputSchema = z.object({
   code: z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit recipient code'),
@@ -346,14 +419,6 @@ const DeliveryStateEnum = z.enum([
   'RETURNED',
   'FAILED',
   'CANCELLED',
-]);
-
-const ProximityOutcomeEnum = z.enum([
-  'WITHIN_RADIUS',
-  'OUTSIDE_RADIUS_BLOCKED',
-  'OUTSIDE_RADIUS_WARNED',
-  'LOW_ACCURACY_UNVERIFIED',
-  'MISSING_COORDS_UNVERIFIED',
 ]);
 
 const EvidenceTypeEnum = z.enum([

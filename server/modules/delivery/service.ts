@@ -1524,7 +1524,7 @@ export function resolveCancelRequestAction(
         db,
         delivery,
         'DELIVERY_CANCEL_REFUSED_V1',
-        { reason, proposedEventPendingContractFreeze: true },
+        { reason, finalRefusal: true },
         nowIso
       );
     }
