@@ -1,38 +1,150 @@
 import crypto from 'node:crypto';
-import type { CoordSource, GeoPoint, ProximityOutcome } from '../../../shared/types.ts';
+import type { CoordSource, GeoPoint, HandoverVerifierAlgorithmLabel, ProximityOutcome } from '../../../shared/types.ts';
 import { STATE_TRANSITION_RULES } from '../../../shared/stateMachine.ts';
 
 /**
- * DEMO-ONLY handover verifier helper.
+ * DEC-117 Option A handover verifier helper (PR 3).
  *
- * IMPORTANT: The architecture requires the exact cryptographic KDF and byte encoding
- * to be frozen in the Stage 0 security contract before production implementation.
- * Do NOT treat this demo derivation as the approved production construction.
+ * Construction (UTF-8, ASCII Unit Separator 0x1F = '\x1f'):
+ *   msg = "saa9vi-handover-v1" 0x1F deliveryId 0x1F verifierGeneration 0x1F saltHex 0x1F code
+ *   verifier = HMAC-SHA256(pepper, msg) -> 64 lowercase hex chars
+ *
+ * Custody:
+ *   - Dedicated 32-byte random pepper per environment from Secret Manager (never Git, DB, or logs).
+ *   - Separate from request-signing HMAC keys.
+ *   - Max 2 live `algorithmLabel` versions during 90-day rotation; issued codes verify under
+ *     their original label until expiry.
  */
+
+export const HANDOVER_VERIFIER_ALGORITHM_V1 = 'hmac-sha256-pepper-v1' as const;
+export const HANDOVER_VERIFIER_DOMAIN = 'saa9vi-handover-v1';
+export const HANDOVER_VERIFIER_SEPARATOR = '\x1f';
+export const MAX_LIVE_VERIFIER_VERSIONS = 2;
+
+const PEPPER_HEX_PATTERN = /^[0-9a-fA-F]{64}$/;
+const SALT_HEX_PATTERN = /^[0-9a-f]{32}$/;
+const CODE_PATTERN = /^\d{6}$/;
+
 const EPHEMERAL_DEMO_VERIFIER_PEPPER = crypto.randomBytes(32);
 
-function getDemoVerifierKey(): Buffer {
-  const envVal = process.env.DEMO_HANDOVER_VERIFIER_KEY?.trim();
-  if (envVal && envVal.length >= 16) {
-    return crypto.createHash('sha256').update(envVal, 'utf8').digest();
-  }
-  return EPHEMERAL_DEMO_VERIFIER_PEPPER;
+function isProductionMode(): boolean {
+  return process.env.APP_MODE === 'production';
 }
 
-export function computeDemoVerifierDigest(code: string, saltHex: string, deliveryId: string, generation: number): string {
-  const saltBytes = Buffer.from(saltHex, 'hex');
-  const derivedSubkey = crypto.hkdfSync(
-    'sha256',
-    getDemoVerifierKey(),
-    saltBytes,
-    Buffer.from(`saa9vi-demo-handover-v0:${deliveryId}:${generation}`, 'utf8'),
-    32
-  );
-  return crypto.createHmac('sha256', Buffer.from(derivedSubkey)).update(code, 'utf8').digest('hex');
+function parsePepperHex(raw: string, varName: string): Buffer {
+  const trimmed = raw.trim();
+  if (!PEPPER_HEX_PATTERN.test(trimmed)) {
+    throw new Error(`${varName} must be a 32-byte hex string (64 hex characters).`);
+  }
+  return Buffer.from(trimmed, 'hex');
+}
+
+/**
+ * Loads the active handover verifier pepper registry (max 2 live versions).
+ * Falls back to an in-memory random 32-byte pepper only outside production mode.
+ */
+export function getConfiguredHandoverPeppers(
+  env: NodeJS.ProcessEnv = process.env
+): Map<string, Buffer> {
+  const registry = new Map<string, Buffer>();
+
+  const primaryLabel = env.HANDOVER_VERIFIER_ACTIVE_LABEL?.trim() || HANDOVER_VERIFIER_ALGORITHM_V1;
+  const primaryRaw = env.HANDOVER_VERIFIER_PEPPER_V1?.trim();
+  if (primaryRaw) {
+    registry.set(primaryLabel, parsePepperHex(primaryRaw, 'HANDOVER_VERIFIER_PEPPER_V1'));
+  } else if (isProductionMode()) {
+    throw new Error('HANDOVER_VERIFIER_PEPPER_V1 must be configured (32-byte hex) in production mode.');
+  } else {
+    registry.set(primaryLabel, EPHEMERAL_DEMO_VERIFIER_PEPPER);
+  }
+
+  const prevLabel = env.HANDOVER_VERIFIER_PREVIOUS_LABEL?.trim();
+  const prevRaw = env.HANDOVER_VERIFIER_PREVIOUS_PEPPER?.trim();
+  if (prevLabel || prevRaw) {
+    if (!prevLabel || !prevRaw) {
+      throw new Error(
+        'HANDOVER_VERIFIER_PREVIOUS_LABEL and HANDOVER_VERIFIER_PREVIOUS_PEPPER must both be set when rotating.'
+      );
+    }
+    if (!registry.has(prevLabel)) {
+      if (registry.size >= MAX_LIVE_VERIFIER_VERSIONS) {
+        throw new Error(`At most ${MAX_LIVE_VERIFIER_VERSIONS} live handover verifier versions are allowed.`);
+      }
+      registry.set(prevLabel, parsePepperHex(prevRaw, 'HANDOVER_VERIFIER_PREVIOUS_PEPPER'));
+    }
+  }
+
+  return registry;
+}
+
+export function buildHandoverVerifierMessage(params: {
+  deliveryId: string;
+  generation: number;
+  saltHex: string;
+  code: string;
+}): Buffer {
+  const { deliveryId, generation, saltHex, code } = params;
+  if (!deliveryId || deliveryId.includes(HANDOVER_VERIFIER_SEPARATOR)) {
+    throw new Error('deliveryId must be non-empty and must not contain separator byte 0x1F.');
+  }
+  if (!Number.isSafeInteger(generation) || generation <= 0) {
+    throw new Error('verifierGeneration must be a positive integer.');
+  }
+  const normalizedSalt = saltHex.toLowerCase();
+  if (!SALT_HEX_PATTERN.test(normalizedSalt)) {
+    throw new Error('saltHex must be 32 lowercase hex characters (16 random bytes).');
+  }
+  if (!CODE_PATTERN.test(code)) {
+    throw new Error('Handover code must be exactly 6 ASCII digits.');
+  }
+
+  const payload = [
+    HANDOVER_VERIFIER_DOMAIN,
+    deliveryId,
+    String(generation),
+    normalizedSalt,
+    code,
+  ].join(HANDOVER_VERIFIER_SEPARATOR);
+  return Buffer.from(payload, 'utf8');
+}
+
+export function computeHandoverVerifierDigest(params: {
+  code: string;
+  saltHex: string;
+  deliveryId: string;
+  generation: number;
+  algorithmLabel?: HandoverVerifierAlgorithmLabel | string;
+  pepper?: Buffer;
+  pepperRegistry?: Map<string, Buffer>;
+}): string {
+  const label = params.algorithmLabel ?? HANDOVER_VERIFIER_ALGORITHM_V1;
+  let pepper = params.pepper;
+
+  if (!pepper) {
+    const registry = params.pepperRegistry ?? getConfiguredHandoverPeppers();
+    if (registry.size > MAX_LIVE_VERIFIER_VERSIONS) {
+      throw new Error(`At most ${MAX_LIVE_VERIFIER_VERSIONS} live handover verifier versions are allowed.`);
+    }
+    pepper = registry.get(label);
+    if (!pepper) {
+      throw new Error(`Unsupported or retired handover verifier algorithmLabel: ${label}`);
+    }
+  } else if (pepper.length !== 32) {
+    throw new Error('Handover verifier pepper must be exactly 32 bytes.');
+  }
+
+  const message = buildHandoverVerifierMessage({
+    deliveryId: params.deliveryId,
+    generation: params.generation,
+    saltHex: params.saltHex,
+    code: params.code,
+  });
+
+  return crypto.createHmac('sha256', pepper).update(message).digest('hex');
 }
 
 export function verifyCodeConstantTime(candidateHex: string, expectedHex: string): boolean {
-  if (!/^[0-9a-fA-F]{64}$/.test(candidateHex) || !/^[0-9a-fA-F]{64}$/.test(expectedHex)) {
+  if (!/^[0-9a-f]{64}$/.test(candidateHex) || !/^[0-9a-f]{64}$/.test(expectedHex)) {
     return false;
   }
   const a = Buffer.from(candidateHex, 'hex');

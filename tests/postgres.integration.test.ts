@@ -41,8 +41,11 @@ import {
 import { hashSessionToken, revokeAllDurableSessionsForUser } from '../src/db/authRepository.ts';
 import { withPgTransaction } from '../src/db/pgRepository.ts';
 import { claimPendingOutboxEvents, runPgWorkerCycle } from '../src/db/pgWorker.ts';
-import { computeDemoVerifierDigest } from '../server/modules/handover/verifier.ts';
-import { signPayloadHmacSha256 } from '../server/modules/signing/hmac.ts';
+import {
+  computeHandoverVerifierDigest,
+  HANDOVER_VERIFIER_ALGORITHM_V1,
+} from '../server/modules/handover/verifier.ts';
+import { getServiceSigningKeyId, signPayloadHmacSha256 } from '../server/modules/signing/hmac.ts';
 import { runJsonImportToPostgres, validateSnapshotForImport } from '../scripts/import-json-to-pg.ts';
 import {
   parseExpectedSchemaFromMigrations,
@@ -983,14 +986,20 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
       // 3. Handover verifier check: wrong code persists counter durably, valid code completes delivery
       const saltHex = crypto.randomBytes(16).toString('hex');
       const code = '482913';
-      const verifierHex = computeDemoVerifierDigest(code, saltHex, ids.delRace, 1);
+      const verifierHex = computeHandoverVerifierDigest({
+        code,
+        saltHex,
+        deliveryId: ids.delRace,
+        generation: 1,
+        algorithmLabel: HANDOVER_VERIFIER_ALGORITHM_V1,
+      });
       await db.insert(handoverVerifiers).values({
         id: ids.verifierRace,
         deliveryId: ids.delRace,
         generation: 1,
         saltHex,
         verifierHex,
-        algorithmLabel: 'DEMO_HMAC_SHA256_V1',
+        algorithmLabel: HANDOVER_VERIFIER_ALGORITHM_V1,
         expiresAt: new Date(Date.now() + 3600_000),
       });
       await db.update(deliveries).set({ currentVerifierGeneration: 1 }).where(eq(deliveries.id, ids.delRace));
@@ -1045,14 +1054,22 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
 
     try {
       const before = await countRows();
+      const keyId = getServiceSigningKeyId();
       const postSigned = (urlPath: string, payload: Record<string, unknown>, offset: number) => {
         const rawBody = JSON.stringify(payload);
         const ts = nowTs + offset;
         return jsonReq(srv.baseUrl, urlPath, {
           method: 'POST',
           headers: {
+            'X-Key-Id': keyId,
             'X-Timestamp': String(ts),
-            'X-Signature': signPayloadHmacSha256(ts, rawBody),
+            'X-Signature': signPayloadHmacSha256({
+              keyId,
+              unixTimestamp: ts,
+              method: 'POST',
+              target: urlPath,
+              rawBody,
+            }),
           },
           body: rawBody,
         });
@@ -1079,11 +1096,19 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
       assert.equal(r3.body.error.code, 'LIVE_INTEGRATION_DISABLED');
 
       const readTs = nowTs + 3;
-      const r4 = await jsonReq(srv.baseUrl, `/api/integration/v1/deliveries/${ids.delZoneA}`, {
+      const readPath = `/api/integration/v1/deliveries/${ids.delZoneA}`;
+      const r4 = await jsonReq(srv.baseUrl, readPath, {
         method: 'GET',
         headers: {
+          'X-Key-Id': keyId,
           'X-Timestamp': String(readTs),
-          'X-Signature': signPayloadHmacSha256(readTs, ''),
+          'X-Signature': signPayloadHmacSha256({
+            keyId,
+            unixTimestamp: readTs,
+            method: 'GET',
+            target: readPath,
+            rawBody: '',
+          }),
         },
       });
       assert.equal(r4.status, 503);
@@ -1116,14 +1141,22 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
       tsCounter += 1;
       return tsCounter;
     };
+    const keyId = getServiceSigningKeyId();
     const signedPost = (urlPath: string, payload: Record<string, unknown>, explicitTs?: number, tsHeaderOverride?: string) => {
       const rawBody = JSON.stringify(payload);
       const ts = explicitTs ?? nextTs();
-      const sig = signPayloadHmacSha256(ts, rawBody);
-      createdReplayKeys.push(`${ts}:${sig}`);
+      const sig = signPayloadHmacSha256({
+        keyId,
+        unixTimestamp: ts,
+        method: 'POST',
+        target: urlPath,
+        rawBody,
+      });
+      createdReplayKeys.push(`${keyId}:${ts}:${sig.slice(3)}`);
       return jsonReq(srv.baseUrl, urlPath, {
         method: 'POST',
         headers: {
+          'X-Key-Id': keyId,
           'X-Timestamp': tsHeaderOverride ?? String(ts),
           'X-Signature': sig,
         },
@@ -1132,11 +1165,18 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
     };
     const signedGet = (urlPath: string) => {
       const ts = nextTs();
-      const sig = signPayloadHmacSha256(ts, '');
-      createdReplayKeys.push(`${ts}:${sig}`);
+      const sig = signPayloadHmacSha256({
+        keyId,
+        unixTimestamp: ts,
+        method: 'GET',
+        target: urlPath,
+        rawBody: '',
+      });
+      createdReplayKeys.push(`${keyId}:${ts}:${sig.slice(3)}`);
       return jsonReq(srv.baseUrl, urlPath, {
         method: 'GET',
         headers: {
+          'X-Key-Id': keyId,
           'X-Timestamp': String(ts),
           'X-Signature': sig,
         },
@@ -1190,8 +1230,9 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
       const badSig = await jsonReq(srv.baseUrl, '/api/integration/v1/deliveries', {
         method: 'POST',
         headers: {
+          'X-Key-Id': keyId,
           'X-Timestamp': String(nextTs()),
-          'X-Signature': '0'.repeat(64),
+          'X-Signature': `v1=${'0'.repeat(64)}`,
         },
         body: JSON.stringify(baseCreatePayload),
       });
@@ -1215,7 +1256,7 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
       createdIntegrationDeliveryIds.push(createdDeliveryId);
       createdCommandIdempotencyKeys.push(`${createdDeliveryId}:gen:1`, `${createdDeliveryId}:gen:2`);
 
-      // 3. Leading-zero timestamp replay bypass blocked
+      // 3. Leading-zero timestamp bypass rejected strictly as non-10-digit timestamp
       const leadingZeroReplay = await signedPost(
         '/api/integration/v1/deliveries',
         baseCreatePayload,
@@ -1223,7 +1264,7 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
         `0${raceTs}`
       );
       assert.equal(leadingZeroReplay.status, 401);
-      assert.equal(leadingZeroReplay.body.error.code, 'REPLAY_DETECTED');
+      assert.equal(leadingZeroReplay.body.error.code, 'INVALID_TIMESTAMP');
 
       // 4. Fresh valid signature + identical payload -> 200 idempotent replay
       const idemp = await signedPost('/api/integration/v1/deliveries', baseCreatePayload);
@@ -1266,7 +1307,7 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
         saltHex: crypto.randomBytes(16).toString('hex'),
         verifierHex: crypto.randomBytes(32).toString('hex'),
         expiresAt: new Date(Date.now() + 3600_000).toISOString(),
-        algorithmLabel: 'DEMO_ONLY_PENDING_APPROVED_KDF' as const,
+        algorithmLabel: HANDOVER_VERIFIER_ALGORITHM_V1,
       };
       const verOk = await signedPost('/api/integration/v1/handover-verifiers', verifierPayload);
       assert.equal(verOk.status, 200);

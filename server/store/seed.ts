@@ -1,5 +1,5 @@
 import type { DemoDatabase, PlatformSettings } from '../../shared/types.ts';
-import { computeDemoVerifierDigest } from '../modules/handover/verifier.ts';
+import { computeHandoverVerifierDigest, HANDOVER_VERIFIER_ALGORITHM_V1 } from '../modules/handover/verifier.ts';
 import { sha256Hex } from '../modules/signing/hmac.ts';
 
 function isoOffset(minutesOffset: number): string {
@@ -70,7 +70,13 @@ export function createSeedDatabase(): DemoDatabase {
   const initialSettings = createDefaultPlatformSettings(createdAt);
   const verifierSalt1 = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
   const verifierDemoCode1 = '482913';
-  const verifierHash1 = computeDemoVerifierDigest(verifierDemoCode1, verifierSalt1, 'del_1001', 1);
+  const verifierHash1 = computeHandoverVerifierDigest({
+    code: verifierDemoCode1,
+    saltHex: verifierSalt1,
+    deliveryId: 'del_1001',
+    generation: 1,
+    algorithmLabel: HANDOVER_VERIFIER_ALGORITHM_V1,
+  });
 
   return {
     regions: [
@@ -1006,7 +1012,7 @@ export function createSeedDatabase(): DemoDatabase {
         generation: 1,
         saltHex: verifierSalt1,
         verifierHex: verifierHash1,
-        algorithmLabel: 'DEMO_ONLY_PENDING_APPROVED_KDF',
+        algorithmLabel: HANDOVER_VERIFIER_ALGORITHM_V1,
         expiresAt: isoOffset(60 * 6),
         consumedAt: null,
         createdAt: isoOffset(-23),

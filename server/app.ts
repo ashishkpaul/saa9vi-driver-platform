@@ -312,14 +312,21 @@ export function createApiRouter(storeOrOptions?: LocalDurableStore | ApiRouterOp
     }
   };
 
-  // Mandatory HMAC-SHA256 verification on service-to-service endpoints
+  // Mandatory DEC-117 HMAC-SHA256 verification on service-to-service endpoints
   const requireSignedService = async (req: RequestWithContext, _res: Response, next: NextFunction) => {
     try {
       const rawBody = req.rawBody ?? '';
+      const keyIdHeader = req.header('X-Key-Id');
+      const timestampHeader = req.header('X-Timestamp');
+      const signatureHeader = req.header('X-Signature');
+      const target = req.originalUrl;
       if (usePg) {
         await pgVerifyAndRecordSignature({
-          timestampHeader: req.header('X-Timestamp'),
-          signatureHeader: req.header('X-Signature'),
+          keyIdHeader,
+          timestampHeader,
+          signatureHeader,
+          method: req.method,
+          target,
           rawBody,
         });
         next();
@@ -328,8 +335,11 @@ export function createApiRouter(storeOrOptions?: LocalDurableStore | ApiRouterOp
       await runTx((s) => {
         const db = s.read();
         const check = verifySignedRequest({
-          timestampHeader: req.header('X-Timestamp'),
-          signatureHeader: req.header('X-Signature'),
+          keyIdHeader,
+          timestampHeader,
+          signatureHeader,
+          method: req.method,
+          target,
           rawBody,
           seenSignatures: db.seenSignatures,
         });
@@ -340,9 +350,9 @@ export function createApiRouter(storeOrOptions?: LocalDurableStore | ApiRouterOp
             `Service request signature rejected (${check.reason}). Live integration remains disabled.`
           );
         }
-        if (check.signatureHex) {
+        if (check.replayKey) {
           s.runTransaction((tx) => {
-            tx.seenSignatures[`${req.header('X-Timestamp')}:${check.signatureHex}`] = new Date().toISOString();
+            tx.seenSignatures[check.replayKey!] = new Date().toISOString();
           });
         }
       });

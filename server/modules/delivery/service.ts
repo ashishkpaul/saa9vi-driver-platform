@@ -38,7 +38,7 @@ import {
   DomainError,
 } from '../auth/rbac.ts';
 import {
-  computeDemoVerifierDigest,
+  computeHandoverVerifierDigest,
   evaluateHandoverProximity,
   verifyCodeConstantTime,
 } from '../handover/verifier.ts';
@@ -1244,14 +1244,24 @@ export function verifyHandoverAction(
       throw new DomainError(409, 'VERIFIER_EXPIRED', 'Handover verifier has expired. Request a resend via Saa9vi.');
     }
 
-    // Verify code digest in constant time
-    const candidateHex = computeDemoVerifierDigest(
-      input.code,
-      latestVerifier.saltHex,
-      delivery.id,
-      latestVerifier.generation
-    );
-    const codeMatches = verifyCodeConstantTime(candidateHex, latestVerifier.verifierHex);
+    // Verify code digest in constant time using the stored verifier's algorithmLabel
+    let codeMatches = false;
+    try {
+      const candidateHex = computeHandoverVerifierDigest({
+        code: input.code,
+        saltHex: latestVerifier.saltHex,
+        deliveryId: delivery.id,
+        generation: latestVerifier.generation,
+        algorithmLabel: latestVerifier.algorithmLabel,
+      });
+      codeMatches = verifyCodeConstantTime(candidateHex, latestVerifier.verifierHex);
+    } catch {
+      throw new DomainError(
+        409,
+        'VERIFIER_ALGORITHM_UNSUPPORTED',
+        'Stored handover verifier version is not active. Request a new code via Saa9vi.'
+      );
+    }
 
     if (!codeMatches) {
       delivery.wrongCodeAttemptCount += 1;

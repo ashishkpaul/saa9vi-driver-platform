@@ -5,6 +5,6 @@
   "saltHex": "0123456789abcdef0123456789abcdef",
   "verifierHex": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
   "expiresAt": "2027-01-01T18:00:00.000Z",
-  "algorithmLabel": "DEMO_ONLY_PENDING_APPROVED_KDF",
+  "algorithmLabel": "hmac-sha256-pepper-v1",
   "correlationId": "corr_example_verifier_001"
 }

@@ -15,7 +15,7 @@ import {
 import { sanitizeLogText } from '../src/lib/log-sanitize.ts';
 import { createApiRouter } from '../server/app.ts';
 import { LocalDurableStore } from '../server/store/db.ts';
-import { signPayloadHmacSha256 } from '../server/modules/signing/hmac.ts';
+import { getServiceSigningKeyId, signPayloadHmacSha256 } from '../server/modules/signing/hmac.ts';
 
 function invokeMiddleware(
   middleware: ReturnType<typeof createFirebaseAuthMiddleware>,
@@ -320,14 +320,22 @@ describe('Auth mode, revocation policy, and demo guard', () => {
       }
 
       const nowTs = Math.floor(Date.now() / 1000);
+      const keyId = getServiceSigningKeyId();
       const postSigned = async (urlPath: string, payload: Record<string, unknown>, offset: number) => {
         const rawBody = JSON.stringify(payload);
         const ts = nowTs + offset;
-        const sig = signPayloadHmacSha256(ts, rawBody);
+        const sig = signPayloadHmacSha256({
+          keyId,
+          unixTimestamp: ts,
+          method: 'POST',
+          target: urlPath,
+          rawBody,
+        });
         return fetch(`http://127.0.0.1:${addr.port}${urlPath}`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
+            'X-Key-Id': keyId,
             'X-Timestamp': String(ts),
             'X-Signature': sig,
           },
@@ -349,11 +357,19 @@ describe('Auth mode, revocation policy, and demo guard', () => {
         assert.equal(((await verifierRes.json()) as { error: { code: string } }).error.code, 'LIVE_INTEGRATION_DISABLED');
 
         const readTs = nowTs + 3;
-        const readRes = await fetch(`http://127.0.0.1:${addr.port}/api/integration/v1/deliveries/del_1001`, {
+        const readPath = '/api/integration/v1/deliveries/del_1001';
+        const readRes = await fetch(`http://127.0.0.1:${addr.port}${readPath}`, {
           method: 'GET',
           headers: {
+            'X-Key-Id': keyId,
             'X-Timestamp': String(readTs),
-            'X-Signature': signPayloadHmacSha256(readTs, ''),
+            'X-Signature': signPayloadHmacSha256({
+              keyId,
+              unixTimestamp: readTs,
+              method: 'GET',
+              target: readPath,
+              rawBody: '',
+            }),
           },
         });
         assert.equal(readRes.status, 503);

@@ -59,7 +59,7 @@ import {
   toScopedDeliveryDTO,
 } from '../../server/modules/auth/rbac.ts';
 import {
-  computeDemoVerifierDigest,
+  computeHandoverVerifierDigest,
   evaluateHandoverProximity,
   verifyCodeConstantTime,
 } from '../../server/modules/handover/verifier.ts';
@@ -1139,13 +1139,25 @@ export async function pgVerifyHandover(
       };
     }
 
-    const candidateHex = computeDemoVerifierDigest(
-      input.code,
-      latestVerifier.saltHex,
-      delivery.id,
-      latestVerifier.generation
-    );
-    const codeMatches = verifyCodeConstantTime(candidateHex, latestVerifier.verifierHex);
+    let codeMatches = false;
+    try {
+      const candidateHex = computeHandoverVerifierDigest({
+        code: input.code,
+        saltHex: latestVerifier.saltHex,
+        deliveryId: delivery.id,
+        generation: latestVerifier.generation,
+        algorithmLabel: latestVerifier.algorithmLabel,
+      });
+      codeMatches = verifyCodeConstantTime(candidateHex, latestVerifier.verifierHex);
+    } catch {
+      return {
+        error: new DomainError(
+          409,
+          'VERIFIER_ALGORITHM_UNSUPPORTED',
+          'Stored handover verifier version is not active. Request a new code via Saa9vi.'
+        ),
+      };
+    }
 
     if (!codeMatches) {
       delivery.wrongCodeAttemptCount += 1;

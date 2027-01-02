@@ -291,15 +291,17 @@ export interface DeliveryEvidence {
   retentionExpiresAt: string;
 }
 
+export type HandoverVerifierAlgorithmLabel = 'hmac-sha256-pepper-v1';
+
 export interface HandoverVerifierRecord {
   id: string;
   deliveryId: string;
   generation: number;
-  /** Unique per-(deliveryId, generation) salt. Exact production KDF pending contract freeze. */
+  /** Unique per-(deliveryId, generation) 16-byte random salt (32 lowercase hex chars). */
   saltHex: string;
-  /** Derived verifier digest; plaintext 6-digit code is never stored on Driver Platform. */
+  /** Derived HMAC-SHA256 verifier digest (DEC-117 Option A); plaintext 6-digit code is never stored. */
   verifierHex: string;
-  algorithmLabel: 'DEMO_ONLY_PENDING_APPROVED_KDF';
+  algorithmLabel: HandoverVerifierAlgorithmLabel;
   expiresAt: string;
   consumedAt: string | null;
   createdAt: string;

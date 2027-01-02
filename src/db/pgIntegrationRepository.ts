@@ -26,7 +26,7 @@ import {
   SetHandoverVerifierCommandSchema,
 } from '../../shared/schemas.ts';
 import { DomainError } from '../../server/modules/auth/rbac.ts';
-import { sha256Hex, verifySignedRequest } from '../../server/modules/signing/hmac.ts';
+import { sha256Hex, verifySignedRequest, type SigningKeyEntry } from '../../server/modules/signing/hmac.ts';
 
 type PgTx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
@@ -172,21 +172,27 @@ async function insertOutboxTx(
  * Zero global locks and zero full-table reads.
  */
 export async function pgVerifyAndRecordSignature(params: {
+  keyIdHeader: string | undefined;
   timestampHeader: string | undefined;
   signatureHeader: string | undefined;
+  method: string;
+  target: string;
   rawBody: string;
   nowMs?: number;
-  secret?: string;
+  keys?: SigningKeyEntry[];
 }): Promise<void> {
   const check = verifySignedRequest({
+    keyIdHeader: params.keyIdHeader,
     timestampHeader: params.timestampHeader,
     signatureHeader: params.signatureHeader,
+    method: params.method,
+    target: params.target,
     rawBody: params.rawBody,
     nowMs: params.nowMs,
     seenSignatures: {},
-    secret: params.secret,
+    keys: params.keys,
   });
-  if (!check.valid || !check.signatureHex) {
+  if (!check.valid || !check.replayKey) {
     throw new DomainError(
       401,
       check.reason ?? 'INVALID_SIGNATURE',
@@ -194,11 +200,10 @@ export async function pgVerifyAndRecordSignature(params: {
     );
   }
 
-  const replayKey = `${Number(params.timestampHeader!.trim())}:${check.signatureHex}`;
   const nowDate = new Date(params.nowMs ?? Date.now());
   const inserted = await db
     .insert(seenSignatures)
-    .values({ replayKey, recordedAt: nowDate })
+    .values({ replayKey: check.replayKey, recordedAt: nowDate })
     .onConflictDoNothing({ target: seenSignatures.replayKey })
     .returning({ replayKey: seenSignatures.replayKey });
 

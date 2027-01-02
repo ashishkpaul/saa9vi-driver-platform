@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { CanonicalEventEnvelope, DemoDatabase } from '../../shared/types.ts';
 import { CanonicalEventEnvelopeSchema } from '../../shared/schemas.ts';
-import { computeDemoVerifierDigest } from '../modules/handover/verifier.ts';
+import { computeHandoverVerifierDigest, HANDOVER_VERIFIER_ALGORITHM_V1 } from '../modules/handover/verifier.ts';
 import { signPayloadHmacSha256 } from '../modules/signing/hmac.ts';
 import { executeCreateCommand, executeSetHandoverVerifierCommand } from '../modules/delivery/service.ts';
 import type { LocalDurableStore } from '../store/db.ts';
@@ -109,7 +109,13 @@ export function simulatePostShippedVerifierFromFakeShipping(store: LocalDurableS
   const code = String(crypto.randomInt(100000, 1000000));
   const nextGen = delivery.currentVerifierGeneration + 1;
   const saltHex = crypto.randomBytes(16).toString('hex');
-  const verifierHex = computeDemoVerifierDigest(code, saltHex, delivery.id, nextGen);
+  const verifierHex = computeHandoverVerifierDigest({
+    code,
+    saltHex,
+    deliveryId: delivery.id,
+    generation: nextGen,
+    algorithmLabel: HANDOVER_VERIFIER_ALGORITHM_V1,
+  });
   const expiresAt = new Date(Date.now() + 6 * 60 * 60 * 1000).toISOString();
 
   const payload = {
@@ -119,13 +125,18 @@ export function simulatePostShippedVerifierFromFakeShipping(store: LocalDurableS
     saltHex,
     verifierHex,
     expiresAt,
-    algorithmLabel: 'DEMO_ONLY_PENDING_APPROVED_KDF' as const,
+    algorithmLabel: HANDOVER_VERIFIER_ALGORITHM_V1,
     correlationId: `sim-ver-${delivery.id}-${nextGen}`,
   };
 
   const rawBody = JSON.stringify(payload);
   const ts = Math.floor(Date.now() / 1000);
-  const _sig = signPayloadHmacSha256(ts, rawBody);
+  const _sig = signPayloadHmacSha256({
+    unixTimestamp: ts,
+    method: 'POST',
+    target: '/api/integration/v1/handover-verifiers',
+    rawBody,
+  });
 
   const result = executeSetHandoverVerifierCommand(store, payload, 'VALID', rawBody);
 

@@ -16,11 +16,11 @@ export const INTEGRATION_CONTRACT = {
   timestampSkewLimitSeconds: 300,
   operations: ['create', 'cancel', 'setHandoverVerifier', 'read'] as const,
   pendingDetails: [
-    'DEC-117 (edu-commerce PR #133, 93eb454; owner acting as Security reviewer, no external audit) approved 5-segment canonical string, X-Signature: v1=<64 lowercase hex>, separate outbound/inbound keys (90d rotation, <=1h revocation), route scopes, and PG replay store',
-    'Confirm exact outbound vs inbound signing secret env var names in each repo PR before coding (DP-04)',
-    'Frozen OpenAPI 3.1 contract, shared JSON Schema fixtures, and signed-push event delivery confirmation',
-    'DEC-117 selected Option A (32-byte shared pepper per env), 0x1F-separated HMAC-SHA256 layout, algorithmLabel hmac-sha256-pepper-v1 (max 2 live versions, 90d rotation), 5 tries / 15-min lock, and 30d purge (Legal still pending). Provisioning/handoff approved: owner/Ops generates 32-byte pepper directly in Secret Manager per env (IAM-scoped, KMS/encrypted transfer if cross-project, never Git/DB/logs/chat)',
-    'Partner #1 OTP ownership confirmed (2 Jan 2027): Saa9vi-owned OTP (ADR-017 §8.1) for Pilot #1 via Saa9vi Rider PWA. PR 3 is unblocked to replace DEMO_ONLY_PENDING_APPROVED_KDF in code/fixtures',
+    'DEC-117 (edu-commerce PR #133, 93eb454; owner acting as Security reviewer, no external audit) 5-segment canonical string, X-Signature: v1=<64 lowercase hex>, dual-key rotation, and shared C2b/Python vectors implemented locally on Driver Platform',
+    'Confirm synchronous HTTP response signing choice (unsigned over TLS vs signed), exact create response JSON shape with edu-commerce C2b, and signed-push event transport (DP-04)',
+    'Frozen OpenAPI 3.1 contract and shared JSON Schema fixtures',
+    'DEC-117 Option A (32-byte shared pepper per env), 0x1F-separated HMAC-SHA256 layout, algorithmLabel hmac-sha256-pepper-v1 (max 2 live versions, 90d rotation), and 5 tries / 15-min lock implemented locally (PR 3). 30d purge still pending Legal sign-off',
+    'Partner #1 OTP ownership confirmed (2 Jan 2027): Saa9vi-owned OTP (ADR-017 §8.1) for Pilot #1 via Saa9vi Rider PWA',
     'Webhook/event delivery endpoint URLs & acknowledgement timeout policy',
   ],
 } as const;
@@ -38,14 +38,14 @@ export const OPEN_GOVERNANCE_GATES: readonly GovernanceGate[] = [
     gate: 'API contract & request signing (DP-04)',
     status: 'PENDING',
     owner: 'Security + Platform + Saa9vi Shipping',
-    requiredClosure: 'DEC-117 (edu-commerce PR #133, 93eb454) approved 5-segment string, v1= prefix, separate keys (90d/<=1h), scopes, and PG replay store (owner acting as Security reviewer). Still open: exact env var names, driver verifier code update to v1= prefix, signed-push transport, and OpenAPI freeze.',
+    requiredClosure: 'DEC-117 5-segment signing, X-Key-Id, X-Signature: v1=<64 lowercase hex>, dual-key rotation, and shared C2b/Python vectors implemented locally on Driver Platform. Still open: synchronous HTTP response signing decision, inbound event env var names, signed-push transport, and OpenAPI freeze.',
   },
   {
     id: 'GATE-03',
     gate: 'Event contract & handover verifier (PR 3)',
     status: 'PENDING',
     owner: 'Security + Partner #1 + Saa9vi Shipping',
-    requiredClosure: 'DEC-117 (PR #133, 93eb454), Secret Manager pepper procedure, and Saa9vi-owned OTP for Pilot #1 Rider PWA (2 Jan 2027) approved. Still open: replacing DEMO_ONLY_PENDING_APPROVED_KDF in PR 3 code/fixtures and Legal sign-off on 30d purge.',
+    requiredClosure: 'PR 3 implemented locally (hmac-sha256-pepper-v1, Option A 32-byte pepper, 0x1F layout, max 2 live versions, fixture/schema updated, conformance tests added). Still open: Legal sign-off on 30d purge and final event contract freeze.',
   },
   {
     id: 'GATE-04',

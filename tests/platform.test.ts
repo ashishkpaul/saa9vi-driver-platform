@@ -28,8 +28,16 @@ import {
   respondToOffer,
   verifyHandoverAction,
 } from '../server/modules/delivery/service.ts';
-import { computeDemoVerifierDigest } from '../server/modules/handover/verifier.ts';
-import { signPayloadHmacSha256, verifySignedRequest } from '../server/modules/signing/hmac.ts';
+import {
+  computeHandoverVerifierDigest,
+  getConfiguredHandoverPeppers,
+  HANDOVER_VERIFIER_ALGORITHM_V1,
+} from '../server/modules/handover/verifier.ts';
+import {
+  canonicalRequestTarget,
+  signPayloadHmacSha256,
+  verifySignedRequest,
+} from '../server/modules/signing/hmac.ts';
 import { deliverEventToFakeSaa9viShipping } from '../server/adapters/fakeSaa9viShipping.ts';
 import { runWorkerCycle } from '../server/modules/worker/processor.ts';
 import {
@@ -304,59 +312,305 @@ test('PR 2 schema strictness rejects unknown top-level/nested keys, enforces E.1
   assert.equal(refusedMap.status, 'BASELINE');
 });
 
-test('HMAC-SHA256 signing enforces skew limit and replay rejection', () => {
-  const secret = crypto.randomBytes(32).toString('hex');
-  const body = JSON.stringify({ hello: 'saa9vi' });
-  const nowSec = 1766900000;
-  const sig = signPayloadHmacSha256(nowSec, body, secret);
+test('DEC-117 HMAC-SHA256 signing matches cross-repo vectors and enforces v1=, skew, key rotation, and replay rejection', () => {
+  // Exact cross-repo vectors matching edu-commerce C2b / Python hmac+hashlib checks
+  const vectorSecret = 'a'.repeat(32);
+  const vectorPrevious = 'b'.repeat(32);
+  const vectorTs = 1767312000;
+  const vectorPostSig = signPayloadHmacSha256({
+    keyId: 'outbound-1',
+    unixTimestamp: vectorTs,
+    method: 'POST',
+    target: '/api/integration/v1/deliveries',
+    rawBody: '{"a":1}',
+    secret: vectorSecret,
+  });
+  assert.equal(
+    vectorPostSig,
+    'v1=00096fa7aa17044e359ded035627fc47acbd7da2848f55bba9eb266d8c2e8f6b'
+  );
+
+  assert.equal(
+    canonicalRequestTarget('/api/integration/v1/deliveries/dr_1?b=2&a=1&a=%7E%20x'),
+    '/api/integration/v1/deliveries/dr_1?a=1&a=~%20x&b=2'
+  );
+  assert.equal(canonicalRequestTarget('/a?b?c=1'), '/a?b%3Fc=1');
+  assert.equal(canonicalRequestTarget('/a?'), '/a');
+
+  const vectorGetSig = signPayloadHmacSha256({
+    keyId: 'outbound-1',
+    unixTimestamp: vectorTs,
+    method: 'GET',
+    target: '/api/integration/v1/deliveries/dr_1?b=2&a=1&a=%7E%20x',
+    rawBody: '',
+    secret: vectorSecret,
+  });
+  assert.equal(
+    vectorGetSig,
+    'v1=79b0d03e030175e161a3452820c9f643b69f2cb162b06b0cfdafca144b89a6c9'
+  );
+
+  const keys = [
+    { keyId: 'outbound-1', secrets: [vectorSecret, vectorPrevious] },
+    { keyId: 'outbound-2', secrets: [vectorSecret] },
+  ];
   const seen: Record<string, string> = {};
 
   const ok = verifySignedRequest({
-    timestampHeader: String(nowSec),
-    signatureHeader: sig,
-    rawBody: body,
-    nowMs: nowSec * 1000,
+    keyIdHeader: 'outbound-1',
+    timestampHeader: String(vectorTs),
+    signatureHeader: vectorPostSig,
+    method: 'POST',
+    target: '/api/integration/v1/deliveries',
+    rawBody: '{"a":1}',
+    nowMs: vectorTs * 1000,
     seenSignatures: seen,
-    secret,
+    keys,
   });
   assert.equal(ok.valid, true);
-  seen[`${nowSec}:${sig}`] = new Date(nowSec * 1000).toISOString();
+  assert.equal(ok.replayKey, `outbound-1:${vectorTs}:${vectorPostSig.slice(3)}`);
+  seen[ok.replayKey!] = new Date(vectorTs * 1000).toISOString();
 
   // Replay rejected
   const replay = verifySignedRequest({
-    timestampHeader: String(nowSec),
-    signatureHeader: sig,
-    rawBody: body,
-    nowMs: nowSec * 1000,
+    keyIdHeader: 'outbound-1',
+    timestampHeader: String(vectorTs),
+    signatureHeader: vectorPostSig,
+    method: 'POST',
+    target: '/api/integration/v1/deliveries',
+    rawBody: '{"a":1}',
+    nowMs: vectorTs * 1000,
     seenSignatures: seen,
-    secret,
+    keys,
   });
   assert.equal(replay.valid, false);
   assert.equal(replay.reason, 'REPLAY_DETECTED');
 
+  // Previous secret under same keyId accepted during rotation
+  const prevSig = signPayloadHmacSha256({
+    keyId: 'outbound-1',
+    unixTimestamp: vectorTs + 1,
+    method: 'POST',
+    target: '/api/integration/v1/deliveries',
+    rawBody: '{"a":1}',
+    secret: vectorPrevious,
+  });
+  const okPrev = verifySignedRequest({
+    keyIdHeader: 'outbound-1',
+    timestampHeader: String(vectorTs + 1),
+    signatureHeader: prevSig,
+    method: 'POST',
+    target: '/api/integration/v1/deliveries',
+    rawBody: '{"a":1}',
+    nowMs: (vectorTs + 1) * 1000,
+    seenSignatures: {},
+    keys,
+  });
+  assert.equal(okPrev.valid, true);
+
+  // Unknown keyId rejected generically without leaking valid keys
+  const unknownKey = verifySignedRequest({
+    keyIdHeader: 'outbound-unknown',
+    timestampHeader: String(vectorTs),
+    signatureHeader: vectorPostSig,
+    method: 'POST',
+    target: '/api/integration/v1/deliveries',
+    rawBody: '{"a":1}',
+    nowMs: vectorTs * 1000,
+    seenSignatures: {},
+    keys,
+  });
+  assert.equal(unknownKey.valid, false);
+  assert.equal(unknownKey.reason, 'INVALID_SIGNATURE');
+
+  // Missing v1= prefix or uppercase hex rejected
+  const bareHex = verifySignedRequest({
+    keyIdHeader: 'outbound-1',
+    timestampHeader: String(vectorTs),
+    signatureHeader: vectorPostSig.slice(3),
+    method: 'POST',
+    target: '/api/integration/v1/deliveries',
+    rawBody: '{"a":1}',
+    nowMs: vectorTs * 1000,
+    seenSignatures: {},
+    keys,
+  });
+  assert.equal(bareHex.valid, false);
+  assert.equal(bareHex.reason, 'INVALID_SIGNATURE');
+
+  const upperHex = verifySignedRequest({
+    keyIdHeader: 'outbound-1',
+    timestampHeader: String(vectorTs),
+    signatureHeader: `v1=${vectorPostSig.slice(3).toUpperCase()}`,
+    method: 'POST',
+    target: '/api/integration/v1/deliveries',
+    rawBody: '{"a":1}',
+    nowMs: vectorTs * 1000,
+    seenSignatures: {},
+    keys,
+  });
+  assert.equal(upperHex.valid, false);
+  assert.equal(upperHex.reason, 'INVALID_SIGNATURE');
+
+  // Non-10-digit timestamp rejected
+  const leadingZero = verifySignedRequest({
+    keyIdHeader: 'outbound-1',
+    timestampHeader: `0${vectorTs}`,
+    signatureHeader: vectorPostSig,
+    method: 'POST',
+    target: '/api/integration/v1/deliveries',
+    rawBody: '{"a":1}',
+    nowMs: vectorTs * 1000,
+    seenSignatures: {},
+    keys,
+  });
+  assert.equal(leadingZero.valid, false);
+  assert.equal(leadingZero.reason, 'INVALID_TIMESTAMP');
+
   // Skew > 300s rejected
   const stale = verifySignedRequest({
-    timestampHeader: String(nowSec),
-    signatureHeader: sig,
-    rawBody: body,
-    nowMs: (nowSec + 305) * 1000,
+    keyIdHeader: 'outbound-1',
+    timestampHeader: String(vectorTs),
+    signatureHeader: vectorPostSig,
+    method: 'POST',
+    target: '/api/integration/v1/deliveries',
+    rawBody: '{"a":1}',
+    nowMs: (vectorTs + 305) * 1000,
     seenSignatures: seen,
-    secret,
+    keys,
   });
   assert.equal(stale.valid, false);
   assert.equal(stale.reason, 'TIMESTAMP_SKEW_EXCEEDED');
 
-  // Tampered body rejected
-  const tampered = verifySignedRequest({
-    timestampHeader: String(nowSec + 1),
-    signatureHeader: sig,
-    rawBody: `${body} `,
-    nowMs: (nowSec + 1) * 1000,
+  // Tampered body or method rejected
+  const tamperedBody = verifySignedRequest({
+    keyIdHeader: 'outbound-1',
+    timestampHeader: String(vectorTs + 1),
+    signatureHeader: vectorPostSig,
+    method: 'POST',
+    target: '/api/integration/v1/deliveries',
+    rawBody: '{"a":1} ',
+    nowMs: (vectorTs + 1) * 1000,
     seenSignatures: {},
-    secret,
+    keys,
   });
-  assert.equal(tampered.valid, false);
-  assert.equal(tampered.reason, 'INVALID_SIGNATURE');
+  assert.equal(tamperedBody.valid, false);
+  assert.equal(tamperedBody.reason, 'INVALID_SIGNATURE');
+
+  const tamperedMethod = verifySignedRequest({
+    keyIdHeader: 'outbound-1',
+    timestampHeader: String(vectorTs),
+    signatureHeader: vectorPostSig,
+    method: 'PUT',
+    target: '/api/integration/v1/deliveries',
+    rawBody: '{"a":1}',
+    nowMs: vectorTs * 1000,
+    seenSignatures: {},
+    keys,
+  });
+  assert.equal(tamperedMethod.valid, false);
+  assert.equal(tamperedMethod.reason, 'INVALID_SIGNATURE');
+});
+
+test('DEC-117 Option A handover verifier enforces exact 0x1F byte layout, pepper rotation cap, and rejects legacy label', () => {
+  const pepperV1 = crypto.randomBytes(32);
+  const pepperV2 = crypto.randomBytes(32);
+  const saltHex = '0123456789abcdef0123456789abcdef';
+  const expectedMsg = Buffer.from(
+    `saa9vi-handover-v1\x1fdel_vec_1\x1f3\x1f${saltHex}\x1f482913`,
+    'utf8'
+  );
+  const expectedDigest = crypto.createHmac('sha256', pepperV1).update(expectedMsg).digest('hex');
+
+  const actualDigest = computeHandoverVerifierDigest({
+    code: '482913',
+    saltHex,
+    deliveryId: 'del_vec_1',
+    generation: 3,
+    algorithmLabel: HANDOVER_VERIFIER_ALGORITHM_V1,
+    pepper: pepperV1,
+  });
+  assert.equal(actualDigest, expectedDigest);
+  assert.match(actualDigest, /^[0-9a-f]{64}$/);
+
+  // Delimiter injection blocked
+  assert.throws(() =>
+    computeHandoverVerifierDigest({
+      code: '482913',
+      saltHex,
+      deliveryId: 'del\x1fbad',
+      generation: 1,
+      pepper: pepperV1,
+    })
+  );
+
+  // Registry supports max 2 live versions during rotation
+  const reg = getConfiguredHandoverPeppers({
+    HANDOVER_VERIFIER_ACTIVE_LABEL: 'hmac-sha256-pepper-v2',
+    HANDOVER_VERIFIER_PEPPER_V1: pepperV2.toString('hex'),
+    HANDOVER_VERIFIER_PREVIOUS_LABEL: 'hmac-sha256-pepper-v1',
+    HANDOVER_VERIFIER_PREVIOUS_PEPPER: pepperV1.toString('hex'),
+  });
+  assert.equal(reg.size, 2);
+  assert.equal(
+    computeHandoverVerifierDigest({
+      code: '482913',
+      saltHex,
+      deliveryId: 'del_vec_1',
+      generation: 3,
+      algorithmLabel: 'hmac-sha256-pepper-v1',
+      pepperRegistry: reg,
+    }),
+    expectedDigest
+  );
+  assert.throws(() =>
+    computeHandoverVerifierDigest({
+      code: '482913',
+      saltHex,
+      deliveryId: 'del_vec_1',
+      generation: 3,
+      algorithmLabel: 'DEMO_ONLY_PENDING_APPROVED_KDF',
+      pepperRegistry: reg,
+    })
+  );
+  const oversized = new Map<string, Buffer>([
+    ['v1', pepperV1],
+    ['v2', pepperV2],
+    ['v3', crypto.randomBytes(32)],
+  ]);
+  assert.throws(() =>
+    computeHandoverVerifierDigest({
+      code: '482913',
+      saltHex,
+      deliveryId: 'del_vec_1',
+      generation: 3,
+      algorithmLabel: 'v1',
+      pepperRegistry: oversized,
+    })
+  );
+
+  // Schema rejects legacy DEMO_ONLY_PENDING_APPROVED_KDF and non-32-char saltHex
+  const legacyCheck = SetHandoverVerifierCommandSchema.safeParse({
+    schemaVersion: 1,
+    deliveryId: 'del_vec_1',
+    verifierGeneration: 1,
+    saltHex,
+    verifierHex: expectedDigest,
+    expiresAt: '2027-01-03T10:00:00.000Z',
+    algorithmLabel: 'DEMO_ONLY_PENDING_APPROVED_KDF',
+  });
+  assert.equal(legacyCheck.success, false);
+
+  const shortSaltCheck = SetHandoverVerifierCommandSchema.safeParse({
+    schemaVersion: 1,
+    deliveryId: 'del_vec_1',
+    verifierGeneration: 1,
+    saltHex: '0123456789abcdef',
+    verifierHex: expectedDigest,
+    expiresAt: '2027-01-03T10:00:00.000Z',
+    algorithmLabel: 'hmac-sha256-pepper-v1',
+  });
+  assert.equal(shortSaltCheck.success, false);
 });
 
 test('Concurrent offer acceptance allows only one active rider assignment', () => {
@@ -441,9 +695,15 @@ test('Handover verifier enforces generation monotonicity, lockout without reset,
       deliveryId: created.deliveryId,
       verifierGeneration: 1,
       saltHex: salt1,
-      verifierHex: computeDemoVerifierDigest(code1, salt1, created.deliveryId, 1),
+      verifierHex: computeHandoverVerifierDigest({
+        code: code1,
+        saltHex: salt1,
+        deliveryId: created.deliveryId,
+        generation: 1,
+        algorithmLabel: HANDOVER_VERIFIER_ALGORITHM_V1,
+      }),
       expiresAt: new Date(Date.now() + 3600_000).toISOString(),
-      algorithmLabel: 'DEMO_ONLY_PENDING_APPROVED_KDF' as const,
+      algorithmLabel: HANDOVER_VERIFIER_ALGORITHM_V1,
     };
     const ver1First = executeSetHandoverVerifierCommand(store, ver1Payload, 'VALID', 'ver-1');
     assert.equal(ver1First.idempotentReplay, false);
@@ -487,9 +747,15 @@ test('Handover verifier enforces generation monotonicity, lockout without reset,
         deliveryId: created.deliveryId,
         verifierGeneration: 2,
         saltHex: salt2,
-        verifierHex: computeDemoVerifierDigest(code2, salt2, created.deliveryId, 2),
+        verifierHex: computeHandoverVerifierDigest({
+          code: code2,
+          saltHex: salt2,
+          deliveryId: created.deliveryId,
+          generation: 2,
+          algorithmLabel: HANDOVER_VERIFIER_ALGORITHM_V1,
+        }),
         expiresAt: new Date(Date.now() + 3600_000).toISOString(),
-        algorithmLabel: 'DEMO_ONLY_PENDING_APPROVED_KDF',
+        algorithmLabel: HANDOVER_VERIFIER_ALGORITHM_V1,
       },
       'VALID',
       'ver-2'
