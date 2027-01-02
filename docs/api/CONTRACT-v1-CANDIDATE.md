@@ -9,7 +9,7 @@
 
 > **Freeze Gate:** Do **not** rename or promote this file to `docs/api/CONTRACT-v1.md` until:
 > 1. Pilot Partner #1 confirms handover OTP ownership (our verifier vs. partner OTP),
-> 2. ~~Security confirms the HMAC-SHA256 signing details (§4) and the peppered handover-verifier construction (§5)~~ — **Owner-approved defaults recorded in `DEC-117` (`edu-commerce` PR `#133`, `93eb454`, acting as Security reviewer; no external audit).** Still open: exact outbound/inbound env var names, pepper provisioning/handoff procedure, Legal sign-off on 30-day verifier purge, and signed-push transport, and
+> 2. ~~Security confirms the HMAC-SHA256 signing details (§4) and the peppered handover-verifier construction (§5)~~ — **Owner-approved defaults recorded in `DEC-117` (`edu-commerce` PR `#133`, `93eb454`, acting as Security reviewer; no external audit); Option A pepper provisioning/handoff procedure approved (2 Jan 2027).** Still open: exact outbound/inbound env var names, Legal sign-off on 30-day verifier purge, and signed-push transport, and
 > 3. The owner explicitly ratifies `docs/adr/ADR-001-boundary.md` and authorizes the freeze.
 
 ---
@@ -87,10 +87,11 @@ All four operations remain gated behind `503 LIVE_INTEGRATION_DISABLED` until co
 - **Approved invariants:** Strictly increasing `(deliveryId, verifierGeneration)` for new codes, single use, expiry, constant-time comparison, delivery-wide wrong-code counter and lockout (5 tries / 15 min), and **never resetting counters or lockouts on resend**.
 - **`DEC-117` Security design (2 Jan 2027, `edu-commerce` PR `#133`, `93eb454`; owner acting as Security reviewer, no external audit):**
   1. **Custody — Option A:** dedicated 32-byte random pepper per environment, separate from signing keys, stored in each side's secret manager (never in DB or logs).
-  2. **Construction & byte layout (UTF-8):** `verifier = HMAC-SHA256(pepper, msg)` → 64 lowercase hex chars, where `msg = "saa9vi-handover-v1" 0x1F deliveryId 0x1F verifierGeneration 0x1F saltHex 0x1F code` (`0x1F` = ASCII unit separator; `verifierGeneration` = base-10 integer string with no leading zeros; `saltHex` = 32 lowercase hex chars / 16 random bytes; `code` = 6 ASCII digits).
-  3. **`algorithmLabel` & rotation:** `hmac-sha256-pepper-v1` (replaces `DEMO_ONLY_PENDING_APPROVED_KDF` in PR 3). Max **2 live versions** during rotation; issued codes verify under their original label until expiry. 90-day scheduled rotation; immediate new label + secret on suspected leak.
-  4. **Retention:** purge/null verifier rows 30 days after terminal state (aligned with proposed `DP-10`; **still subject to Legal sign-off**).
-- **Still blocks PR 3 implementation & freeze:** (a) **Partner #1 confirmation** of OTP ownership (provisional default: Saa9vi-owned per `ADR-017 §8.1`), (b) **pepper provisioning/handoff procedure** named by Owner/Ops before creating real secrets, and (c) replacing the temporary `DEMO_ONLY_PENDING_APPROVED_KDF` literal in `shared/schemas.ts` + `docs/api/fixtures/set-handover-verifier.request.json` once PR 3 is authorized.
+  2. **Provisioning & handoff procedure (owner-approved, 2 Jan 2027):** Owner/Ops generates one 32-byte random pepper per environment (`openssl rand -hex 32`) directly inside **Secret Manager** (separate secrets for dev/staging/prod; never in Git, DB, logs, email, or chat). Both `edu-commerce` and `saa9vi-driver-platform` read from their own IAM-scoped secret entry (if separate cloud projects, transfer once via KMS/encrypted secret-manager copy). Rotate every 90 days with a new `algorithmLabel` (max 2 live versions), and immediately on suspected leak.
+  3. **Construction & byte layout (UTF-8):** `verifier = HMAC-SHA256(pepper, msg)` → 64 lowercase hex chars, where `msg = "saa9vi-handover-v1" 0x1F deliveryId 0x1F verifierGeneration 0x1F saltHex 0x1F code` (`0x1F` = ASCII unit separator; `verifierGeneration` = base-10 integer string with no leading zeros; `saltHex` = 32 lowercase hex chars / 16 random bytes; `code` = 6 ASCII digits).
+  4. **`algorithmLabel` & rotation:** `hmac-sha256-pepper-v1` (replaces `DEMO_ONLY_PENDING_APPROVED_KDF` in PR 3). Max **2 live versions** during rotation; issued codes verify under their original label until expiry. 90-day scheduled rotation; immediate new label + secret on suspected leak.
+  5. **Retention:** purge/null verifier rows 30 days after terminal state (aligned with proposed `DP-10`; **still subject to Legal sign-off**).
+- **Still blocks PR 3 implementation & freeze:** (a) **Partner #1 confirmation** of OTP ownership (provisional default: Saa9vi-owned per `ADR-017 §8.1`), and (b) replacing the temporary `DEMO_ONLY_PENDING_APPROVED_KDF` literal in `shared/schemas.ts` + `docs/api/fixtures/set-handover-verifier.request.json` once PR 3 is authorized.
 
 ---
 
@@ -141,7 +142,7 @@ All four operations remain gated behind `503 LIVE_INTEGRATION_DISABLED` until co
 1. Pilot Partner #1 call answers (Rider PWA vs. API, OTP ownership, live GPS/webhooks, rate card/SLA/distance/cancel cutoff).
 2. ~~Phone forms (`DEC-114`)~~ **Settled for pilot v1:** leading-`0` and bare `91`-prefix numbers stay refused with `PAYLOAD_INVALID` (revisit only if pilot traffic hits them).
 3. ~~Security confirmation on HMAC-SHA256 signing details (§4)~~ **Signed off in `DEC-117` (`edu-commerce` PR `#133`, `93eb454`; owner acting as Security reviewer).** Still open: exact outbound/inbound env var names, Driver Platform `v1=` prefix update, and signed-push transport confirmation.
-4. ~~Security confirmation on handover-verifier custody & byte layout (§5)~~ **Signed off in `DEC-117` (`Option A`, `0x1F` layout, `hmac-sha256-pepper-v1`).** Still open for **PR 3**: pepper provisioning/handoff procedure, Partner #1 OTP ownership, Legal retention sign-off, and replacing `DEMO_ONLY_PENDING_APPROVED_KDF`.
+4. ~~Security confirmation on handover-verifier custody & byte layout (§5)~~ **Signed off in `DEC-117` (`Option A`, `0x1F` layout, `hmac-sha256-pepper-v1`); Secret Manager provisioning/handoff procedure approved (2 Jan 2027).** Still open for **PR 3**: Partner #1 OTP ownership, Legal retention sign-off, and replacing `DEMO_ONLY_PENDING_APPROVED_KDF`.
 5. Owner ratification of `docs/adr/ADR-001-boundary.md` (`DP-01`).
 6. Operations staffing confirmation for `SUPERVISED_SINGLE_PARTNER` mode vs. waiting for automated dispatch (PR 5).
 7. Legal (`DP-10`, coordinate source, retention/masking), Finance (`ADR-018` cap), and `ADR-011` return workflow (`DP-09`).

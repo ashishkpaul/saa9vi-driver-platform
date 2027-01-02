@@ -19,8 +19,8 @@ export const INTEGRATION_CONTRACT = {
     'DEC-117 (edu-commerce PR #133, 93eb454; owner acting as Security reviewer, no external audit) approved 5-segment canonical string, X-Signature: v1=<64 lowercase hex>, separate outbound/inbound keys (90d rotation, <=1h revocation), route scopes, and PG replay store',
     'Confirm exact outbound vs inbound signing secret env var names in each repo PR before coding (DP-04)',
     'Frozen OpenAPI 3.1 contract, shared JSON Schema fixtures, and signed-push event delivery confirmation',
-    'DEC-117 selected Option A (32-byte shared pepper per env), 0x1F-separated HMAC-SHA256 layout, algorithmLabel hmac-sha256-pepper-v1 (max 2 live versions, 90d rotation), 5 tries / 15-min lock, and 30d purge (Legal still pending)',
-    'PR 3 still requires pepper provisioning/handoff procedure, Partner #1 OTP ownership confirmation, and replacing DEMO_ONLY_PENDING_APPROVED_KDF in code/fixtures',
+    'DEC-117 selected Option A (32-byte shared pepper per env), 0x1F-separated HMAC-SHA256 layout, algorithmLabel hmac-sha256-pepper-v1 (max 2 live versions, 90d rotation), 5 tries / 15-min lock, and 30d purge (Legal still pending). Provisioning/handoff approved: owner/Ops generates 32-byte pepper directly in Secret Manager per env (IAM-scoped, KMS/encrypted transfer if cross-project, never Git/DB/logs/chat)',
+    'PR 3 still requires Partner #1 OTP ownership confirmation and replacing DEMO_ONLY_PENDING_APPROVED_KDF in code/fixtures',
     'Webhook/event delivery endpoint URLs & acknowledgement timeout policy',
   ],
 } as const;
@@ -45,7 +45,7 @@ export const OPEN_GOVERNANCE_GATES: readonly GovernanceGate[] = [
     gate: 'Event contract & handover verifier (PR 3)',
     status: 'PENDING',
     owner: 'Security + Partner #1 + Saa9vi Shipping',
-    requiredClosure: 'DEC-117 (PR #133, 93eb454) approved Option A pepper, 0x1F layout, hmac-sha256-pepper-v1, 5 tries/15-min lock, and 30d purge (Legal pending). Still open: pepper provisioning/handoff procedure, Partner #1 OTP ownership, and replacing DEMO_ONLY_PENDING_APPROVED_KDF.',
+    requiredClosure: 'DEC-117 (PR #133, 93eb454) approved Option A pepper, 0x1F layout, hmac-sha256-pepper-v1, 5 tries/15-min lock, and 30d purge (Legal pending). Pepper provisioning/handoff procedure approved (Secret Manager per env, IAM-scoped, never Git/DB/logs/chat; 90d rotation, max 2 labels). Still open: Partner #1 OTP ownership and replacing DEMO_ONLY_PENDING_APPROVED_KDF.',
   },
   {
     id: 'GATE-04',
