@@ -9,7 +9,7 @@
 
 > **Freeze Gate:** Do **not** rename or promote this file to `docs/api/CONTRACT-v1.md` until:
 > 1. Pilot Partner #1 confirms handover OTP ownership (our verifier vs. partner OTP),
-> 2. Security confirms the HMAC-SHA256 signing details (§4) and the peppered handover-verifier construction (§5), and
+> 2. ~~Security confirms the HMAC-SHA256 signing details (§4) and the peppered handover-verifier construction (§5)~~ — **Owner-approved defaults recorded in `DEC-117` (`edu-commerce` PR `#133`, `93eb454`, acting as Security reviewer; no external audit).** Still open: exact outbound/inbound env var names, pepper provisioning/handoff procedure, Legal sign-off on 30-day verifier purge, and signed-push transport, and
 > 3. The owner explicitly ratifies `docs/adr/ADR-001-boundary.md` and authorizes the freeze.
 
 ---
@@ -65,28 +65,32 @@ All four operations remain gated behind `503 LIVE_INTEGRATION_DISABLED` until co
 
 ---
 
-## 4. Request Signing — DRAFT (Pending Security Confirmation)
+## 4. Request Signing — `DEC-117` Owner Security Sign-Off (Contract Still Draft)
 
-**Candidate baseline (NOT frozen until Security signs off):**
-- Algorithm: `HMAC-SHA256` with constant-time comparison (`crypto.timingSafeEqual`).
-- Separate key pairs for **outbound Saa9vi → Driver Platform** commands and **inbound Driver Platform → Saa9vi** events (never share one secret across both directions).
-- Headers: `X-Key-Id`, `X-Timestamp` (integer unix seconds, max `±300 s` skew, atomic replay protection), `X-Signature` (lowercase `hex`).
-- Dual-key rotation: `current` + `previous` active signing secrets (matching Saa9vi's `DEC-106` env naming).
-- **Canonical signing string (draft — Security to confirm exact details before freeze):**
+**Signed off on 2 Jan 2027 (`DEC-117`, `edu-commerce` PR `#133`, commit `93eb454`; owner acting as Security reviewer, no external audit).** Code implementation and `CONTRACT-v1.md` freeze remain gated on the remaining open items below:
+- **Algorithm & comparison:** `HMAC-SHA256` with constant-time comparison (`crypto.timingSafeEqual`).
+- **Separate key pairs per direction:** outbound Saa9vi → Driver Platform commands and inbound Driver Platform → Saa9vi events (never share one secret). Dual-key rotation (`current` + `previous`), ≥ 32 random bytes stored in a secret manager, startup-validated, never in DB or logs.
+- **Rotation & revocation:** 90-day rotation interval; emergency revocation target ≤ 1 hour.
+- **Scopes:** outbound key limited to the 4 `/api/integration/v1/*` routes; inbound key limited to the single Saa9vi events endpoint.
+- **Headers:** `X-Key-Id` (unknown key IDs refused generically without listing valid keys), `X-Timestamp` (10-digit Unix seconds, max `±300 s` skew), and **`X-Signature: v1=<64 lowercase hex>`** on both repositories *(Driver Platform code/fixtures must update from plain hex to the `v1=` prefix before live traffic)*. `Idempotency-Key` is **not** part of the signed string (covered via `dispatchRequestId` in the signed body).
+- **Canonical signing string (5 dot-separated segments):**
   `<keyId>.<timestamp>.<method>.<path-with-canonical-query>.<sha256-hex-of-exact-raw-body>`
-  - Must explicitly pin down: **5 segments** (`<path-with-canonical-query>`) vs. **6 segments** (`<path>.<canonical query>`), query-string normalization/inclusion rule, **`v1=` prefix vs. plain lowercase hex** on `X-Signature`, using SHA-256 hex digest of the exact raw body (preferred over embedding raw body bytes), and credential scopes/revocation SLA.
+  - `method` uppercase; `path` exactly as sent (no normalization); if a query exists, append `?` + params sorted by key then value with uppercase percent-encoding (no trailing `?` when absent); body digest is lowercase SHA-256 hex of the exact wire bytes.
+- **Replay store:** **PostgreSQL** (`eventId` inbound; `Idempotency-Key` + raw-body hash outbound). Redis remains reserved for ephemeral presence (`DP-11d`).
+- **Still open before coding/freeze:** exact outbound and inbound env var names in each repo PR, signed-push event transport confirmation, and frozen OpenAPI 3.1 contract.
 
 ---
 
-## 5. Handover Verifier — DRAFT (Pending Security Confirmation & Partner #1 Call)
+## 5. Handover Verifier — `DEC-117` Design Signed Off (PR 3 Still Blocked on Partner #1 & Provisioning)
 
-- **Plaintext code is never received from Saa9vi and never stored** by the Driver Platform (the Driver Platform receives it only ephemerally in memory when the rider enters it for verification). Riders never receive the expected code.
-- **Approved invariants:** Strictly increasing `(deliveryId, verifierGeneration)` for new codes, single use, expiry, constant-time comparison, delivery-wide wrong-code counter and lockout (default 5 tries / 15 min), and **never resetting counters or lockouts on resend**.
-- **Critical Security gaps to close before freeze (BLOCK PR 3):**
-  1. **Offline brute-force protection:** A 6-digit numeric code has only `1,000,000` possibilities, so a slow hash alone (`scrypt`) **can still be brute-forced offline if the database leaks**. Require a **server-side secret/pepper held outside the database** (HMAC with secret manager/KMS secret, optionally paired with a memory-hard KDF), with versioned `algorithmLabel`.
-  2. **Key custody & sharing (undefined — blocks PR 3):** `ADR-017 §8.1` has Saa9vi compute an HMAC using a per-delivery salt and a server-side secret, and the Driver Platform must recompute it when the rider enters the code — meaning **both sides must share the secret** (unless the architecture switches to an asymmetric/remote check). Security must define: who owns the secret, how it is provisioned/shared between Saa9vi and Driver Platform, how rotation works without breaking active deliveries, and the **exact byte layout** binding `salt`, `deliveryId`, and `verifierGeneration` (candidate proposal in `edu-commerce` PR `#131`: `"saa9vi-handover-v1" 0x1F deliveryId 0x1F verifierGeneration 0x1F saltHex 0x1F code`, `saltHex` = 32 lowercase hex chars).
-- **Do not implement PR 3 or freeze the fixture as-is** until Security closes both items above. *(`docs/api/fixtures/set-handover-verifier.request.json` temporarily retains the schema's `DEMO_ONLY_PENDING_APPROVED_KDF` literal so tests stay green; **must be replaced in PR 3** before freezing `CONTRACT-v1.md`.)*
-- **Partner #1 dependency:** Provisional default is Saa9vi-owned OTP (`ADR-017`). If Pilot Partner #1 requires generating its own OTP via API, amend this section before freezing.
+- **Plaintext code is never received from Saa9vi and never stored** by the Driver Platform (received only ephemerally in memory when the rider enters it for verification). Operations staff and riders never receive the plaintext code, salt, or verifier.
+- **Approved invariants:** Strictly increasing `(deliveryId, verifierGeneration)` for new codes, single use, expiry, constant-time comparison, delivery-wide wrong-code counter and lockout (5 tries / 15 min), and **never resetting counters or lockouts on resend**.
+- **`DEC-117` Security design (2 Jan 2027, `edu-commerce` PR `#133`, `93eb454`; owner acting as Security reviewer, no external audit):**
+  1. **Custody — Option A:** dedicated 32-byte random pepper per environment, separate from signing keys, stored in each side's secret manager (never in DB or logs).
+  2. **Construction & byte layout (UTF-8):** `verifier = HMAC-SHA256(pepper, msg)` → 64 lowercase hex chars, where `msg = "saa9vi-handover-v1" 0x1F deliveryId 0x1F verifierGeneration 0x1F saltHex 0x1F code` (`0x1F` = ASCII unit separator; `verifierGeneration` = base-10 integer string with no leading zeros; `saltHex` = 32 lowercase hex chars / 16 random bytes; `code` = 6 ASCII digits).
+  3. **`algorithmLabel` & rotation:** `hmac-sha256-pepper-v1` (replaces `DEMO_ONLY_PENDING_APPROVED_KDF` in PR 3). Max **2 live versions** during rotation; issued codes verify under their original label until expiry. 90-day scheduled rotation; immediate new label + secret on suspected leak.
+  4. **Retention:** purge/null verifier rows 30 days after terminal state (aligned with proposed `DP-10`; **still subject to Legal sign-off**).
+- **Still blocks PR 3 implementation & freeze:** (a) **Partner #1 confirmation** of OTP ownership (provisional default: Saa9vi-owned per `ADR-017 §8.1`), (b) **pepper provisioning/handoff procedure** named by Owner/Ops before creating real secrets, and (c) replacing the temporary `DEMO_ONLY_PENDING_APPROVED_KDF` literal in `shared/schemas.ts` + `docs/api/fixtures/set-handover-verifier.request.json` once PR 3 is authorized.
 
 ---
 
@@ -136,8 +140,8 @@ All four operations remain gated behind `503 LIVE_INTEGRATION_DISABLED` until co
 
 1. Pilot Partner #1 call answers (Rider PWA vs. API, OTP ownership, live GPS/webhooks, rate card/SLA/distance/cancel cutoff).
 2. ~~Phone forms (`DEC-114`)~~ **Settled for pilot v1:** leading-`0` and bare `91`-prefix numbers stay refused with `PAYLOAD_INVALID` (revisit only if pilot traffic hits them).
-3. Security confirmation on HMAC-SHA256 query-string/body-digest canonical string and separate outbound/inbound keys (§4).
-4. Security confirmation on handover-verifier **key custody/sharing/rotation**, peppered HMAC/KDF construction, and exact byte layout binding salt, `deliveryId`, and `verifierGeneration` (§5 — **blocks PR 3**).
+3. ~~Security confirmation on HMAC-SHA256 signing details (§4)~~ **Signed off in `DEC-117` (`edu-commerce` PR `#133`, `93eb454`; owner acting as Security reviewer).** Still open: exact outbound/inbound env var names, Driver Platform `v1=` prefix update, and signed-push transport confirmation.
+4. ~~Security confirmation on handover-verifier custody & byte layout (§5)~~ **Signed off in `DEC-117` (`Option A`, `0x1F` layout, `hmac-sha256-pepper-v1`).** Still open for **PR 3**: pepper provisioning/handoff procedure, Partner #1 OTP ownership, Legal retention sign-off, and replacing `DEMO_ONLY_PENDING_APPROVED_KDF`.
 5. Owner ratification of `docs/adr/ADR-001-boundary.md` (`DP-01`).
 6. Operations staffing confirmation for `SUPERVISED_SINGLE_PARTNER` mode vs. waiting for automated dispatch (PR 5).
 7. Legal (`DP-10`, coordinate source, retention/masking), Finance (`ADR-018` cap), and `ADR-011` return workflow (`DP-09`).
