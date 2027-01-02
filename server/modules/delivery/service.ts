@@ -314,12 +314,14 @@ export function executeCreateCommand(
       }
       const existingDelivery = db.deliveries.find((d) => d.dispatchRequestId === input.dispatchRequestId);
       if (existingDelivery) {
+        const existingZone = db.zones.find((z) => z.id === existingDelivery.operationalZoneId);
         return {
           ok: {
             idempotentReplay: true,
             deliveryId: existingDelivery.id,
             dispatchRequestId: existingDelivery.dispatchRequestId,
             state: existingDelivery.state,
+            operationalZoneCode: existingZone?.code ?? existingDelivery.operationalZoneId,
             lifecycleCursor: existingDelivery.lifecycleCursor,
           },
         };

@@ -9,6 +9,7 @@ import express from 'express';
 import { eq, inArray, sql } from 'drizzle-orm';
 import type { DecodedIdToken } from 'firebase-admin/auth';
 import { createApiRouter } from '../server/app.ts';
+import { CreateDeliveryResponseSchema } from '../shared/schemas.ts';
 import {
   checkDatabaseHealth,
   closePool,
@@ -1252,6 +1253,7 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
       assert.equal(replayed.body.error.code, 'REPLAY_DETECTED');
       assert.equal(accepted.body.state, 'QUEUED');
       assert.equal(accepted.body.idempotentReplay, false);
+      assert.equal(CreateDeliveryResponseSchema.safeParse(accepted.body).success, true);
       const createdDeliveryId = String(accepted.body.deliveryId);
       createdIntegrationDeliveryIds.push(createdDeliveryId);
       createdCommandIdempotencyKeys.push(`${createdDeliveryId}:gen:1`, `${createdDeliveryId}:gen:2`);
@@ -1271,6 +1273,8 @@ describe('PostgreSQL Authentication, Persistence, Security & Worker Integration'
       assert.equal(idemp.status, 200);
       assert.equal(idemp.body.idempotentReplay, true);
       assert.equal(idemp.body.deliveryId, createdDeliveryId);
+      assert.equal(idemp.body.operationalZoneCode, accepted.body.operationalZoneCode);
+      assert.equal(CreateDeliveryResponseSchema.safeParse(idemp.body).success, true);
 
       // 5. Fresh valid signature + modified payload -> 409 IDEMPOTENCY_CONFLICT + audit
       const conflict = await signedPost('/api/integration/v1/deliveries', {

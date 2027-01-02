@@ -287,12 +287,18 @@ export async function pgExecuteCreateCommand(
         .limit(1);
 
       if (existingDelivery) {
+        const [existingZone] = await tx
+          .select({ code: operationalZones.code })
+          .from(operationalZones)
+          .where(eq(operationalZones.id, existingDelivery.operationalZoneId))
+          .limit(1);
         return {
           ok: {
             idempotentReplay: true,
             deliveryId: existingDelivery.id,
             dispatchRequestId: existingDelivery.dispatchRequestId,
             state: existingDelivery.state as DeliveryState,
+            operationalZoneCode: existingZone?.code ?? existingDelivery.operationalZoneId,
             lifecycleCursor: existingDelivery.lifecycleCursor,
           },
         };
@@ -381,12 +387,18 @@ export async function pgExecuteCreateCommand(
         .where(eq(deliveriesTable.dispatchRequestId, input.dispatchRequestId))
         .limit(1);
       if (concurrentDelivery) {
+        const [concurrentZone] = await tx
+          .select({ code: operationalZones.code })
+          .from(operationalZones)
+          .where(eq(operationalZones.id, concurrentDelivery.operationalZoneId))
+          .limit(1);
         return {
           ok: {
             idempotentReplay: true,
             deliveryId: concurrentDelivery.id,
             dispatchRequestId: concurrentDelivery.dispatchRequestId,
             state: concurrentDelivery.state as DeliveryState,
+            operationalZoneCode: concurrentZone?.code ?? concurrentDelivery.operationalZoneId,
             lifecycleCursor: concurrentDelivery.lifecycleCursor,
           },
         };

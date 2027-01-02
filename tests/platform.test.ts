@@ -71,6 +71,7 @@ import {
   CancelDeliveryCommandSchema,
   CanonicalEventEnvelopeSchema,
   CreateDeliveryCommandSchema,
+  CreateDeliveryResponseSchema,
   SetHandoverVerifierCommandSchema,
 } from '../shared/schemas.ts';
 
@@ -248,11 +249,53 @@ test('PR 2 schema strictness rejects unknown top-level/nested keys, enforces E.1
     fs.readFileSync(path.join(process.cwd(), 'docs/api/fixtures/event-envelope.delivery-cancel-refused-v1.json'), 'utf8')
   );
 
+  const create202Fixture = JSON.parse(
+    fs.readFileSync(path.join(process.cwd(), 'docs/api/fixtures/create-delivery.response-202.json'), 'utf8')
+  );
+  const create200Fixture = JSON.parse(
+    fs.readFileSync(path.join(process.cwd(), 'docs/api/fixtures/create-delivery.response-200-replay.json'), 'utf8')
+  );
+
   assert.equal(CreateDeliveryCommandSchema.safeParse(createFixture).success, true);
+  assert.equal(CreateDeliveryResponseSchema.safeParse(create202Fixture).success, true);
+  assert.equal(CreateDeliveryResponseSchema.safeParse(create200Fixture).success, true);
   assert.equal(CancelDeliveryCommandSchema.safeParse(cancelFixture).success, true);
   assert.equal(SetHandoverVerifierCommandSchema.safeParse(verifierFixture).success, true);
   assert.equal(CanonicalEventEnvelopeSchema.safeParse(assignedEventFixture).success, true);
   assert.equal(CanonicalEventEnvelopeSchema.safeParse(refusedEventFixture).success, true);
+
+  // Strict response contract rejects provisional DISPATCH_RECEIPT_V1 fields and missing operationalZoneCode
+  assert.equal(
+    CreateDeliveryResponseSchema.safeParse({
+      contractVersion: 'DISPATCH_RECEIPT_V1',
+      dispatchRequestId: 'dr_1',
+      providerReference: 'del_1',
+      receivedAt: '2027-01-02T10:00:00.000Z',
+      duplicate: false,
+    }).success,
+    false
+  );
+  assert.equal(
+    CreateDeliveryResponseSchema.safeParse({
+      idempotentReplay: true,
+      deliveryId: 'del_1',
+      dispatchRequestId: 'dr_1',
+      state: 'QUEUED',
+      lifecycleCursor: 1,
+    }).success,
+    false
+  );
+
+  // Runtime executeCreateCommand returns the exact locked 6-field shape on both new and replay
+  withTempStore((store) => {
+    const first = executeCreateCommand(store, createFixture, 'VALID', JSON.stringify(createFixture));
+    const replay = executeCreateCommand(store, createFixture, 'VALID', JSON.stringify(createFixture));
+    assert.equal(CreateDeliveryResponseSchema.safeParse(first).success, true);
+    assert.equal(CreateDeliveryResponseSchema.safeParse(replay).success, true);
+    assert.equal(first.idempotentReplay, false);
+    assert.equal(replay.idempotentReplay, true);
+    assert.equal(replay.operationalZoneCode, first.operationalZoneCode);
+  });
 
   // quoteRef accepts nullable string (DEC-108)
   assert.equal(CreateDeliveryCommandSchema.safeParse({ ...createFixture, quoteRef: 'qt_reserved_1' }).success, true);

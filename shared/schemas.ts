@@ -35,6 +35,28 @@ export const CreateDeliveryCommandSchema = z.object({
   correlationId: z.string().trim().min(2).max(120).optional(),
 }).strict();
 
+/** Locked v1 DTO for `create` HTTP 202 (new) and 200 (idempotent replay) responses. */
+export const CreateDeliveryResponseSchema = z.object({
+  idempotentReplay: z.boolean(),
+  deliveryId: z.string().min(1),
+  dispatchRequestId: z.string().min(3).max(120),
+  state: z.enum([
+    'QUEUED',
+    'ASSIGNING',
+    'ACCEPTED',
+    'CANCEL_REQUESTED',
+    'PICKED_UP',
+    'OUT_FOR_DELIVERY',
+    'ATTEMPT_FAILED',
+    'DELIVERED',
+    'RETURNED',
+    'FAILED',
+    'CANCELLED',
+  ]),
+  operationalZoneCode: z.string().min(1),
+  lifecycleCursor: z.number().int().positive(),
+}).strict();
+
 /** Candidate v1 DTO for `cancel` operation (one-shot per dispatchRequestId; refusal is final). */
 export const CancelDeliveryCommandSchema = z.object({
   schemaVersion: z.literal(1).default(1),

@@ -9,7 +9,7 @@
 
 > **Freeze Gate:** Do **not** rename or promote this file to `docs/api/CONTRACT-v1.md` until:
 > 1. ~~Pilot Partner #1 confirms handover OTP ownership~~ — **Confirmed (2 Jan 2027): Saa9vi-owned OTP (`ADR-017 §8.1`) for Pilot #1 via the Saa9vi Rider PWA.** *(External partner-owned OTP requires a future v2/adapter ADR.)*
-> 2. ~~Security confirms the HMAC-SHA256 signing details (§4) and the peppered handover-verifier construction (§5)~~ — **Owner-approved defaults recorded in `DEC-117` (`edu-commerce` PR `#133`, `93eb454`, acting as Security reviewer; no external audit); Option A pepper provisioning/handoff procedure approved (2 Jan 2027). Driver Platform signing (`v1=`, 5-segment) and PR 3 (`hmac-sha256-pepper-v1`) are implemented locally.** Still open before freeze: synchronous HTTP response signing decision, `create` response JSON shape sync with C2b, inbound event env var names, Legal sign-off on 30-day verifier purge, and signed-push transport, and
+> 2. ~~Security confirms the HMAC-SHA256 signing details (§4) and the peppered handover-verifier construction (§5)~~ — **Owner-approved defaults recorded in `DEC-117` (`edu-commerce` PR `#133`, `93eb454`, acting as Security reviewer; no external audit); Option A pepper provisioning/handoff procedure approved (2 Jan 2027). Driver Platform signing (`v1=`, 5-segment), PR 3 (`hmac-sha256-pepper-v1`), synchronous response-signing decision (unsigned over TLS), locked `create` response shape (`202`/`200`), and §7 retry sync (`6`) are updated locally.** Still open before freeze: inbound event env var names, Legal sign-off on 30-day verifier purge, and signed-push transport, and
 > 3. ~~The owner explicitly ratifies `docs/adr/ADR-001-boundary.md`~~ — **Accepted by owner (`ashishkpaul`, 2 Jan 2027; commit SHA pending push to GitHub `main`).** Separate explicit owner authorization is still required to freeze `CONTRACT-v1.md`.
 
 ---
@@ -39,9 +39,12 @@ All four operations remain gated behind `503 LIVE_INTEGRATION_DISABLED` until co
 - Idempotency payload-hash comparison (`requestHashSha256`) uses the SHA-256 hex digest of the **exact raw HTTP request body**.
 - **Retry requirement:** Saa9vi Shipping must persist and resend the **byte-identical stored body** on every retry (no regenerated timestamps, correlation IDs, or re-serialized key order). If Security/Saa9vi prefer canonical JSON field hashing instead of raw-body hashing, pin that choice before freezing `CONTRACT-v1.md`.
 
-### Create Receipt Semantics (`DEC-106`, `DEC-111`)
+### Create Receipt Semantics & Locked Response Shape (`DEC-106`, `DEC-111`)
 
-- A verified `202` (new) or `200` (idempotent replay) response from `POST /api/integration/v1/deliveries` means the Driver Platform has **durably accepted** the dispatch request (`QUEUED`). On the Saa9vi side, this sets `dispatchStatus = ACCEPTED`.
+- A verified `202 Accepted` (new) or `200 OK` (idempotent replay) response from `POST /api/integration/v1/deliveries` means the Driver Platform has **durably accepted** the dispatch request (`QUEUED`). On the Saa9vi side, this sets `dispatchStatus = ACCEPTED`.
+- **Exact JSON shape (identical for both `202` and `200`, enforced by strict `CreateDeliveryResponseSchema` and fixtures `create-delivery.response-202.json` / `create-delivery.response-200-replay.json`):**
+  `{ "idempotentReplay": boolean, "deliveryId": string, "dispatchRequestId": string, "state": DeliveryState, "operationalZoneCode": string, "lifecycleCursor": number }`
+  - `edu-commerce` C2b must align its provisional `DISPATCH_RECEIPT_V1` parser and fake-driver status code (`201` → `202` new / `200` replay) to this exact shape before live traffic.
 - **`DELIVERY_ASSIGNED_V1` is assignment/tracking evidence only** and **never** changes `dispatchStatus` on the Saa9vi side.
 
 ---
@@ -76,8 +79,9 @@ All four operations remain gated behind `503 LIVE_INTEGRATION_DISABLED` until co
 - **Canonical signing string (5 dot-separated segments):**
   `<keyId>.<timestamp>.<method>.<path-with-canonical-query>.<sha256-hex-of-exact-raw-body>`
   - `method` uppercase; `path` exactly as sent (no normalization); if a query exists, append `?` + params sorted by key then value with uppercase RFC 3986 percent-encoding (no trailing `?` when absent); body digest is lowercase SHA-256 hex of the exact wire bytes.
+- **Synchronous HTTP response signing decision (2 Jan 2027):** **Unsigned over TLS 1.2+** (responses rely on verified server TLS certificates, HMAC-authenticated outbound requests, and exact echoed `dispatchRequestId` correlation). Do **not** keep or introduce the legacy `<timestamp>.<rawBody>` response-signature scheme. Any future requirement for signed synchronous responses must use a dedicated `DEC-117` amendment (5-segment `v1=` format with a separate key).
 - **Replay store:** **PostgreSQL** (`eventId` inbound; `Idempotency-Key` + raw-body hash outbound). Redis remains reserved for ephemeral presence (`DP-11d`).
-- **Still open before freeze:** synchronous HTTP response signing decision (unsigned over TLS vs. signed), inbound event env var names, signed-push event transport confirmation, and frozen OpenAPI 3.1 contract.
+- **Still open before freeze:** inbound event env var names, signed-push event transport confirmation, and frozen OpenAPI 3.1 contract.
 
 ---
 
@@ -118,7 +122,7 @@ All four operations remain gated behind `503 LIVE_INTEGRATION_DISABLED` until co
 |---|---|---|
 | Idempotency record retention | `30 days` | Safe **only** because `deliveries.dispatch_request_id` remains **permanently `UNIQUE`** in PostgreSQL so a late replay can never create a duplicate delivery. |
 | Outbound Driver → Saa9vi webhook timeout | `10 s` | Configurable at cutover; external calls never run inside DB transactions. |
-| Outbound Driver → Saa9vi max retries | `5` (exponential backoff → quarantine/DLQ) | **Separate** from Saa9vi's own outbound sender retry count (`8`). |
+| Outbound Driver → Saa9vi max retries | `5` (exponential backoff → quarantine/DLQ) | **Separate** from Saa9vi's own outbound sender retry count (`6` attempts; backoff `[30, 120, 600, 1800, 7200]` s per approved C2b policy). |
 | Pilot dispatch mode | `SUPERVISED_SINGLE_PARTNER` (provisional) | Because automated dispatch (Section D / PR 5) is not yet built, supervised mode requires a **named Operations owner** starting each offer until PR 5 lands. |
 
 ---
@@ -141,7 +145,7 @@ All four operations remain gated behind `503 LIVE_INTEGRATION_DISABLED` until co
 
 1. ~~Pilot Partner #1 OTP ownership~~ **Confirmed (2 Jan 2027): Saa9vi-owned OTP (`ADR-017 §8.1`) for Pilot #1 Rider PWA.** *(Still open for pilot ops: live GPS/webhooks, rate card/SLA/distance/cancel cutoff for any external fleet partner.)*
 2. ~~Phone forms (`DEC-114`)~~ **Settled for pilot v1:** leading-`0` and bare `91`-prefix numbers stay refused with `PAYLOAD_INVALID` (revisit only if pilot traffic hits them).
-3. ~~Security confirmation on HMAC-SHA256 signing details (§4)~~ **Signed off in `DEC-117` (`edu-commerce` PR `#133`, `93eb454`; owner acting as Security reviewer) and implemented locally in Driver Platform (`v1=`, 5-segment, dual-key rotation, C2b/Python vectors).** Still open: synchronous HTTP response signing decision, inbound event env var names, and signed-push transport confirmation.
+3. ~~Security confirmation on HMAC-SHA256 signing details (§4)~~ **Signed off in `DEC-117` (`edu-commerce` PR `#133`, `93eb454`; owner acting as Security reviewer), implemented locally in Driver Platform (`v1=`, 5-segment, dual-key rotation, C2b/Python vectors), synchronous HTTP responses decided as unsigned over TLS (echoing `dispatchRequestId`), and `create` `202`/`200` JSON response shape locked.** Still open: inbound event env var names and signed-push transport confirmation.
 4. ~~Security confirmation on handover-verifier custody & byte layout (§5)~~ **Signed off in `DEC-117` (`Option A`, `0x1F` layout, `hmac-sha256-pepper-v1`), Secret Manager procedure & Saa9vi-owned OTP confirmed, and PR 3 implemented locally (2 Jan 2027).** Still open before freeze: Legal retention sign-off on 30-day purge.
 5. ~~Owner ratification of `docs/adr/ADR-001-boundary.md` (`DP-01`)~~ **Accepted by owner (`ashishkpaul`, 2 Jan 2027; commit SHA pending push to GitHub `main`).**
 6. Operations staffing confirmation for `SUPERVISED_SINGLE_PARTNER` mode vs. waiting for automated dispatch (PR 5).
