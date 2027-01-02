@@ -60,14 +60,14 @@ export const OPEN_GOVERNANCE_GATES: readonly GovernanceGate[] = [
     gate: 'edu-commerce dispatch plugin (C2b & PR D)',
     status: 'PLAN_ONLY',
     owner: 'Saa9vi Commerce Owner',
-    requiredClosure: 'A, B, C1, C2a, #128, and #129 complete; C2b and PR D stay blocked until Stage 0 freeze. Rebuild worker RequestContext marker after JobQueue deserialize.',
+    requiredClosure: 'A, B, C1, C2a, #128, #129, #130, and #131 (2fe2a00, DEC-116: dr_<uuid>, full-qty v1 review rule, ManageSellerDispatch off base role until pilot) merged; C2b and PR D stay blocked until Stage 0 freeze. Rebuild worker RequestContext marker after JobQueue deserialize.',
   },
   {
     id: 'GATE-06',
     gate: 'Return workflow (ADR-011 §8)',
     status: 'PENDING',
     owner: 'Saa9vi Commerce / Operations',
-    requiredClosure: 'Specify receipt/condition check, explicit restock (avoid blind Shipped->Cancelled auto-restock), and refund authority. RETURNED remains evidence-only.',
+    requiredClosure: 'ADR-011 §8 direction accepted in DEC-116 (PR #131, 2fe2a00): receipt/condition check, explicit restock (no blind Shipped->Cancelled auto-restock), seller Razorpay refund. Nothing built; delivery-fee bearer (ADR-018), refund SLA, and disputes stay open. RETURNED remains evidence-only.',
   },
   {
     id: 'GATE-07',

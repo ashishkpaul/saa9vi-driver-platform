@@ -64,11 +64,10 @@
     - **`DEC-111` (strictness & semantics):** v1 rejects unknown fields (top-level & nested) with `quoteRef` explicitly declared; `create` response means durably accepted (`202` new, `200` replay); `DELIVERY_ASSIGNED_V1` is evidence only; `DELIVERY_CANCEL_REFUSED_V1` fires once per refused cancel; reused idempotency key with a different payload returns `409 IDEMPOTENCY_CONFLICT` on `create`, `cancel`, and `setHandoverVerifier` (with `200` replay on identical `(deliveryId, verifierGeneration)`).
     - **`DEC-112` (allowlist):** Saa9vi's commercial zone config is authoritative; Driver Platform operational zone is defense in depth; Operations checklist recorded in `docs/api/CONTRACT-v1-CANDIDATE.md` §8.
     - **`DEC-113` (accepted via merged PR #125):** Direct single-leg local delivery is the only v1 workflow; two-leg hub and courier shipping are separate gated designs; automated dispatch is a milestone before scaling past one supervised partner.
-    - **`DEC-114` (accepted via merged PR #126):** Saa9vi converts bare 10-digit Indian mobiles (`^[6-9]\d{9}$`) to `+91...` before sending and passes valid E.164 unchanged; leading-`0` and bare `91`-prefix forms stay undecided and refused with `PAYLOAD_INVALID`. Driver Platform validates E.164 only.
+    - **`DEC-114` (accepted via merged PR #126; confirmed for pilot v1 in PR #129):** Saa9vi converts bare 10-digit Indian mobiles (`^[6-9]\d{9}$`) to `+91...` before sending and passes valid E.164 unchanged; leading-`0` and bare `91`-prefix forms stay **refused for pilot v1** with `PAYLOAD_INVALID` (revisit only if pilot traffic hits them). Driver Platform validates E.164 only.
   - **Still open before freezing `CONTRACT-v1.md`:**
     - Pilot Partner #1 call (Rider PWA vs. API, OTP ownership, live GPS/webhooks, rate card/SLA/distance/cancel cutoff).
-    - Owner decision on leading-`0` and bare `91`-prefix phone forms (left undecided and refused by `DEC-114`).
-    - Security confirmation on HMAC-SHA256 canonical signing string (query string + SHA-256 body digest + `timingSafeEqual` + separate outbound/inbound keys) and peppered handover-verifier construction + replacing `DEMO_ONLY_PENDING_APPROVED_KDF` fixture/schema literal.
+    - Security confirmation on 5-segment HMAC-SHA256 canonical signing string (`v1=` prefix, SHA-256 body digest, `timingSafeEqual`, separate outbound/inbound keys) and peppered handover-verifier construction + replacing `DEMO_ONLY_PENDING_APPROVED_KDF` fixture/schema literal.
     - Operations staffing sign-off for `SUPERVISED_SINGLE_PARTNER` mode vs. waiting for PR 5 automated dispatch.
 
 - [ ] **DP-04 — Freeze request-signing & credential security** *(pending Security confirmation; draft in `CONTRACT-v1-CANDIDATE.md` §4)*
@@ -124,8 +123,8 @@
 ## P2 — Legal & Commercial Policy Gates
 
 - [ ] **DP-09 — Define the return workflow (`ADR-011`)**
-  - Obtain `ADR-011` decisions for return authority, stock restoration, and refund handling.
-  - Until approved, keep `DELIVERY_RETURNED_V1` strictly evidence-only and verify it cannot cause a Vendure commercial transition.
+  - **`DEC-116` (`edu-commerce` PR `#131`, merged `2fe2a00`):** `ADR-011 §8` return workflow accepted as written (no auto-cancel/refund on `DELIVERY_RETURNED_V1`, seller receipt/condition check, explicit restock instead of blind `Shipped → Cancelled` auto-restock, seller Razorpay `createRefund`). Nothing is built yet; delivery-fee bearer (`ADR-018`), refund SLA, and disputes remain open.
+  - Until implemented and closed, keep `DELIVERY_RETURNED_V1` strictly evidence-only and verify it cannot cause a Vendure commercial transition.
 
 - [ ] **DP-10 — Approve privacy & retention**
   - Obtain Legal approval for location consent/notice, 15-minute drop masking, proposed 30-day purge, evidence retention, statutory exceptions, deletion verification, and PII-minimized logs/events.
@@ -171,4 +170,4 @@
 - `docs/api/CONTRACT-v1-CANDIDATE.md` — Stage 0 candidate draft (NOT frozen)
 - `docs/api/CONTRACT-PENDING.md` — active pending integration contract status
 - `docs/production-readiness-gates.md` — cutover gate status and verified Cloud SQL schema state
-- `edu-commerce` PR #124 (merged, `DEC-107`–`DEC-112`), PR #125 (merged, `DEC-113`), PR #126 (merged, `DEC-114`), PR #128 (hygiene), and PR #129 (zone/enrolment API plan + Security review note) — cross-repo alignment decisions
+- `edu-commerce` PR #124 (merged, `DEC-107`–`DEC-112`), PR #125 (merged, `DEC-113`), PR #126 (merged, `DEC-114`), PR #128 (merged, hygiene), PR #129 (merged, zone/enrolment API plan + Security review note + `DEC-114` pilot v1 confirmation), PR #130 (merged, operator/seller zone & enrolment API, `DEC-115`), PR #131 (merged `2fe2a00`, post-merge docs alignment + `DEC-116`: `ADR-011 §8` return workflow accepted, full-quantity v1 review rule, `ManageSellerDispatch` kept off base role until pilot, `dispatchRequestId` = `dr_<uuid>`), and PR #132 (merged, basic GitHub Actions CI `.github/workflows/ci.yml` + `.nvmrc` `22` running typecheck, default tests, and `build:server`; PostgreSQL/e2e skip in CI; branch protection on `edu-commerce` `main` requires `Typecheck, default tests, build:server`) — cross-repo alignment decisions.

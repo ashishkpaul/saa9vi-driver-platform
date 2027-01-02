@@ -1,0 +1,311 @@
+Still on the docs-alignment PR: the Security note and ADR-017 edits are done. I'm now on the edu-commerce ADR-001 scope note and the ADR-011 fixes, then the roadmap row.
+
+Still on the docs-alignment PR: the Security note and ADR-017 edits are done. I'm now applying the ADR-011 fixes, including a clearly marked *Proposed* return-workflow rule. After that come the ADR-001 scope note, the roadmap update, the doc test, then the commit and draft PR.
+
+Now apply the ADR-011 edits.
+
+All the doc edits are applied: ADR-011 with the marked *Proposed* return rule, the ADR-001 scope note and the roadmap update. I'm running the review-context-map test and a link check now. Then I'll commit, push and open the draft PR.
+
+Draft PR #131 is open: https://github.com/ashishkpaul/edu-commerce/pull/131 (docs only).
+
+**Verification on main (`10d41d4`)**
+- #128, #129 and #130 are all on `origin/main`.
+- The repo has no CI: no workflows, 0 check-runs. Evidence stays author-run.
+- `build:server` succeeds (6.7 s).
+- On the PR branch, the review-context-map test passes 13/13 and every relative link in the changed docs resolves.
+
+**What the PR changes**
+- **Security note:** section numbering fixed, the `?` and duplicate-key rules added, and the domain-separated verifier recorded as a proposal.
+- **ADR-017:** payload and signing wording aligned to the driver's candidate contract.
+- **ADR-001:** scope note.
+- **ADR-011:** corrections plus a **Proposed** return workflow.
+- **Roadmap:** #128, #129 and #130 marked merged. The `RequestContext.serialize()` worker-marker reminder is added.
+- **Register:** changelog row added.
+
+**Not touched:** code, migrations, env vars, driver calls, seller-owner roles, `ManageSellerDispatch`. C2b and PR D stay blocked.
+
+**I need your decision on these**
+1. The ADR-011 §8 return rule: no auto-cancel or refund on `DELIVERY_RETURNED_V1`, a seller receipt check, an explicit restock, and a seller Razorpay refund.
+2. Partial fulfilment: ADR-011 §7 says the full quantity must be delivered before a review. §8 says the delivered portion is enough. I flagged this and did not pick one.
+3. Request-signing details (5 vs 6 segments, `v1=` prefix) and who holds the handover-verifier key. Both need Security.
+4. Whether to split the signing-secret env names into outbound and inbound.
+5. How `ManageSellerDispatch` reaches seller roles, given that `reconcileSellerOwnerRoles` resets them.
+6. The driver repo still calls leading-0 and bare-91 phones "undecided". DEC-114 refuses them for pilot v1.
+7. I changed ADR-017's request-id wording from `fulfillmentId:attempt` to an opaque `dr_<uuid>`, matching the driver contract. Please confirm you want that.
+
+Draft PR #131 is open. It's docs only and covers the ADR, roadmap and register edits you asked for. C2b and PR D stay blocked, and I didn't touch code, migrations, env vars, seller-owner roles or `ManageSellerDispatch`.
+
+**Checks**
+- **Main:** #128, #129 and #130 are all on `origin/main` at `10d41d4`.
+- **CI:** the repo has none (no workflows, 0 check-runs), so the evidence is author-run.
+- **Build:** `build:server` succeeds in 6.7 s.
+- **PR branch:** the review-context-map test passes 13/13, and every relative link in the changed docs resolves.
+
+**What I need you to decide** (nothing below counts as accepted just because #131 merges):
+1. The proposed ADR-011 §8 return workflow.
+2. Whether a partly delivered line is reviewable for the delivered portion (§8) or only once the full quantity is delivered (§7). I flagged the conflict and didn't pick one.
+3. Request-signing details and who holds the handover-verifier key. Both need Security.
+4. Whether to split the signing-secret env names into outbound and inbound.
+5. How `ManageSellerDispatch` reaches seller roles, given that `reconcileSellerOwnerRoles` resets them.
+6. The driver repo's candidate contract still calls leading-0 and bare-91 phones "undecided". DEC-114 refuses them for pilot v1.
+7. I changed ADR-017's request-id wording from `fulfillmentId:attempt` to an opaque `dr_<uuid>`, matching the driver contract. Please confirm.
+
+PR: https://github.com/ashishkpaul/edu-commerce/pull/131
+
+
+ashish@todo:/mnt/120G/prod/lcos
+$ git show f7801d09d3705ee696df08bb28cade7802985ba8
+commit f7801d09d3705ee696df08bb28cade7802985ba8 (HEAD -> pr-131)
+Author: Claude <noreply@anthropic.com>
+Date:   Sat Jan 2 07:33:38 2027 +0530
+
+    docs: post-merge alignment of dispatch security note, ADR-017, ADR-011, ADR-001, roadmap
+    
+    Documentation only. No code, migrations, env vars, driver calls, seller-owner
+    roles or ManageSellerDispatch changes.
+    
+    - Security note: section numbering fixed; unencoded "?" forbidden in <path>,
+      duplicate query keys sorted by (key, value); domain-separated verifier
+      proposal; outbound/inbound signing-secret env split recorded as a proposal.
+    - ADR-017: section 8.3 payload aligned to the strict v1 candidate; signing
+      string marked superseded-pending-Security; driver ADR-001 vs this repo's
+      ADR-001 qualified; Option A vs B cross-reference.
+    - ADR-001: scope note distinguishing it from the driver platform's ADR-001.
+    - ADR-011: heading, calculator name, shipFromPostalCode derivation, version
+      note, evidence-level cross-reference, closed gate removed, contradictory
+      Alternatives sentence fixed, partial-fulfilment contradiction flagged, and a
+      clearly marked PROPOSED return-workflow rule (not accepted).
+    - Roadmap: #128/#129/#130 marked merged; C2b and PR D stay blocked; JobQueue
+      worker-marker reminder added.
+    - Register changelog row.
+    
+    Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+    Claude-Session: https://claude.ai/code/session_01YB4uRgywN3UwNdrRsAuPY6
+
+diff --git a/docs/adr/ADR-001-seller-channel-tenancy.md b/docs/adr/ADR-001-seller-channel-tenancy.md
+index 22010a1..a70959c 100644
+--- a/docs/adr/ADR-001-seller-channel-tenancy.md
++++ b/docs/adr/ADR-001-seller-channel-tenancy.md
+@@ -5,6 +5,8 @@
+ **Owners:** Product / Architecture  
+ **Releases:** 1.0–1.2
+ 
++> **Scope note:** this is the edu-commerce ADR-001 (Seller/Channel tenancy and plugin boundaries). The separate `saa9vi-driver-platform` repository has its own ADR-001 (the facts-only boundary) with its own numbering; references to "ADR-001" for the driver platform name that repository explicitly.
++
+ ---
+ 
+ ## Context
+diff --git a/docs/adr/ADR-011-physical-goods.md b/docs/adr/ADR-011-physical-goods.md
+index ae976db..13737c7 100644
+--- a/docs/adr/ADR-011-physical-goods.md
++++ b/docs/adr/ADR-011-physical-goods.md
+@@ -26,6 +26,8 @@ Physical goods differ from services in ways that touch every layer: stock, shipp
+ 
+ ### What Vendure provides (verified against core `master`)
+ 
++*Version note: the installed version is 3.9.0 (`apps/server/package.json`). The checks below were made against core `master` in December 2026; [ADR-013](ADR-013-storefront-deployment-and-channel-resolution.md) records its split-behaviour checks on 3.8.2/3.8.3. Re-confirm any behaviour you rely on against the installed 3.9.0 when coding.*
++
+ - Shipping eligibility is evaluated by `ShippingEligibilityChecker.check(ctx, order, args, method)` — the fourth `method` argument lets a checker know **which** ShippingMethod is being tested.
+ - `ShippingMethodService.getActiveShippingMethods(ctx)` filters methods **only by the active Channel**. Items cannot be removed from the default Channel (`error.items-cannot-be-removed-from-default-channel`), so a seller's ShippingMethod is always visible to default-channel requests.
+ - `StockLocation`, `ShippingMethod` and `PaymentMethod` are `ChannelAware`. `TaxCategory`, `TaxRate` and `Zone` are **not** — tax configuration is global.
+@@ -60,7 +62,7 @@ Physical goods differ from services in ways that touch every layer: stock, shipp
+ - Physical goods are **prepaid only** in 1.x. Same seller-merchant Razorpay path as `PREPAID_SERVICE` (ARCH-006/007), zero commission (ADR-002).
+ - No postpaid/enquiry flow for physical goods. Cash on delivery is **not** in scope (open gate).
+ 
+-### 3. Checkout runs in the seller Channel
++### 3. Checkout: Default Channel aggregate, split into seller Channel Orders
+ 
+ - Prepaid orders are paid either (a) in the Default Channel against the aggregate Order, which is then split into seller Channel Orders (marketplace checkout, ADR-013), or (b) directly in the seller Channel on an optional seller storefront. The earlier rule that every prepaid order is created and paid in the seller Channel is superseded for marketplace checkout.
+ - Reason: `PaymentMethod` is `ChannelAware` and seller Razorpay methods are assigned to the seller Channel only, so a Default Channel aggregate cannot resolve a seller's merchant; marketplace checkout therefore needs a marketplace `PaymentMethod` in the Default Channel (ADR-013 §2). The same applies to shipping (§4).
+@@ -72,11 +74,11 @@ Physical goods differ from services in ways that touch every layer: stock, shipp
+ Shipping has two distinct layers that must not be conflated:
+ 
+ **Shipping options (seller-defined, 1.x):**
+-- Each seller owns ShippingMethods in their own Channel; the platform does not operate a shared courier method. Under [ADR-016](ADR-016-delivery-promise.md) the provisioned method uses the `seller-delivery-estimate-calculator`, which keeps the rate-0 behaviour and adds the delivery estimate.
++- Each seller owns ShippingMethods in their own Channel; the platform does not operate a shared courier method. Today provisioning creates the method with the rate-0 `default-shipping-calculator` (`seller-provisioning.service.ts`). Under [ADR-016](ADR-016-delivery-promise.md) (accepted as a direction, not yet built) the provisioned method will use the `seller-delivery-estimate-calculator`, which keeps the rate-0 behaviour and adds the delivery estimate.
+ - Checkers (`SellerScopedShippingEligibilityChecker`) enforce seller scoping; calculators determine rates. Checkers may additionally enforce destination zone, weight, facets, or other seller-defined constraints.
+ - The Pinelab Shipping Extensions plugin (weight, country, facets, distance checkers) is an **implementation reference only**, not a required dependency or a carrier-dispatch integration.
+ - **Defence in depth:** `SellerScopedShippingEligibilityChecker` uses the `method` argument and returns `false` unless the method's seller Channel matches the `sellerChannelId` of at least one order line (ADR-013 §4), and the shipping-line assignment strategy limits the line to that seller's lines. For location-bound listings the checker also requires the delivery address to lie within the seller's reach radius (ADR-014 §4.1). For an order that holds one seller's lines this prevents a Default Channel request from offering seller B's methods on seller A's order.
+-- Provisioned default (rate 0, `default-shipping-calculator`) is a *placeholder*. A seller cannot publish a `PHYSICAL_GOODS` listing until they set `shippingConfiguredAt` (explicit confirmation that rates are intentional, including "free shipping").
++- The provisioned default (rate 0; `default-shipping-calculator` today, `seller-delivery-estimate-calculator` once ADR-016 is built) is a *placeholder*. A seller cannot publish a `PHYSICAL_GOODS` listing until they set `shippingConfiguredAt` (explicit confirmation that rates are intentional, including "free shipping").
+ 
+ **Carrier fulfillment (1.x — seller-managed only):**
+ - In 1.x, sellers create Vendure Fulfillments and record shipment details using `manual-fulfillment`. Carrier API integration, label purchasing, tracking webhooks, and automated delivery-state updates are **deferred** (their technical design is proposed in [ADR-017](ADR-017-automated-fulfilment-integration.md); money questions in [ADR-018](ADR-018-platform-delivery-fees-and-settlement.md)).
+@@ -89,7 +91,7 @@ Shipping has two distinct layers that must not be conflated:
+ 
+ - `PHYSICAL_GOODS` variants must set `trackInventory = TRUE` explicitly (not `INHERIT`; provisioned Channels have `trackInventory: false`).
+ - Stock lives in the seller's provisioned StockLocation via the default `MultiChannelStockLocationStrategy`. The seller-owner Role has `ReadStockLocation` only (no create/update), so the provisioned location is the only one in 1.x; stock levels are edited through Product variants.
+-- Ship-from details (postal code) are seller custom fields (`shipFromPostalCode`); Vendure's StockLocation has no address. *(Proposed, ADR-017: when provider dispatch is adopted, `shipFromPostalCode` becomes derived from a validated `SellerPickupProfile`, which also holds the pickup address and contact phone.)*
++- Ship-from details (postal code) are seller custom fields (`shipFromPostalCode`); Vendure's StockLocation has no address. *(Direction in [ADR-017](ADR-017-automated-fulfilment-integration.md) §3: when provider dispatch is adopted, `shipFromPostalCode` is derived from the validated `SellerPickupProfile`, which also holds the pickup address and contact phone, and is no longer entered separately. This is implemented: `SellerPickupProfileService` writes `shipFromPostalCode` from the profile's postal code.)*
+ 
+ ### 6. Tax
+ 
+@@ -109,6 +111,9 @@ Shipping has two distinct layers that must not be conflated:
+ - For review eligibility, eligibility is evaluated per OrderLine and quantity: the full purchased quantity of the OrderLine must be covered by FulfillmentLines whose Fulfillment is in `Delivered`. Vendure's `order-utils.ts` helpers (`orderItemsAreDelivered`, `orderItemsArePartiallyDelivered`) work at whole-Order level, so per-line coverage must be implemented in `ReviewsPlugin`: for each OrderLine, sum `FulfillmentLine.quantity` over non-cancelled Fulfillments in `Delivered` and compare with the quantity purchased. Do not use the aggregate Order state.
+ - For a multi-seller aggregate checkout (ADR-013), evaluate the split seller Order/line, not the aggregate Default Channel Order state.
+ - Whether buyer confirmation of delivery is required before review eligibility is an **open gate** (ADR-004).
++- When provider dispatch is adopted, `Delivered` can carry stronger evidence than seller-reported delivery (handover code, provider event). The evidence levels are defined in [ADR-017](ADR-017-automated-fulfilment-integration.md) §5, which also sets the minimum level for review eligibility (provider lanes need at least `CARRIER_REPORTED`; the manual lane stays `SELLER_REPORTED`). This ADR's 1.x wording (seller-reported) therefore applies only to `manual-fulfillment`.
++
++**Partial fulfilment versus full-quantity coverage (flagged, not resolved):** this section and §8 disagree. §7 requires the *full purchased quantity* of an OrderLine to be covered by `Delivered` FulfillmentLines before review eligibility, whereas §8 says a partly delivered line is eligible *for the fulfilled portion*. The two cannot both hold. The implementation (`ReviewsPlugin`) should not be built to either reading until the Product owner decides (see Open gates).
+ 
+ ### 8. Reviews and returns
+ 
+@@ -119,11 +124,18 @@ Shipping has two distinct layers that must not be conflated:
+   3. For multi-seller aggregate checkout (ADR-013), evaluate the split seller Order/line, not the aggregate Order state.
+ - In 1.x with `manual-fulfillment`, `Delivered` represents seller-reported delivery. This is recorded as such; it does not preclude requiring buyer confirmation in a later release.
+ - Label: **"Verified Purchase"** — payment is Saa9vi-visible. Do not label a postpaid transaction "Verified Purchase".
+-- Partial fulfillment: if only part of the quantity is `Delivered`, review eligibility applies only to the fulfilled portion. Evaluate per FulfillmentLine quantity coverage, not the OrderLine quantity alone.
++- Partial fulfillment: if only part of the quantity is `Delivered`, review eligibility applies only to the fulfilled portion. Evaluate per FulfillmentLine quantity coverage, not the OrderLine quantity alone. *(Contradicts requirement 2 above and §7, which require the full quantity; open gate, see §7.)*
+ 
+ **Returns and refunds:**
+ - Returns and refunds in 1.x are **seller-managed** using Vendure refunds executed through the seller Razorpay handler (`createRefund`, RazorpayCommercePlugin). Platform-mediated returns, dispute handling and refund SLAs are an open gate.
+ 
++**Proposed — return workflow for shipped orders (for owner review; not accepted, not implemented):**
++- A `DELIVERY_RETURNED_V1` provider event (ADR-017, `DRIVER-SERVICE-CONTRACT-AMENDMENT.md`) records return evidence and alerts Operations and the seller. It must **not** automatically cancel the order, cancel the Fulfillment, or issue a refund.
++- The seller checks receipt and condition of the returned goods and records the outcome. Only then may a refund be issued.
++- Restocking is an explicit seller/operator action (a stock adjustment with a reason), not a side effect of a blind `Shipped → Cancelled` transition. Returned stock may be damaged or missing and must not be re-sold automatically.
++- A refund is a Vendure refund executed through the seller's Razorpay handler (`createRefund`, RazorpayCommercePlugin), initiated by the seller after the check above. Refund amounts and who bears the delivery fee are Finance questions (ADR-018) and are not decided here.
++- Returns that are buyer-initiated after a successful delivery (the consumer-rules questions) stay with the open gates below.
++
+ ### 9. Seller readiness
+ 
+ `SellerReadinessPolicy` gains `canListPhysicalGoods`, true only when all hold: `canAcceptPrepaidPayments`; seller `status = ACTIVE`; a StockLocation exists in the Channel; `shipFromPostalCode` set; `shippingConfiguredAt` set; the seller's categories (ADR-012) allow `PHYSICAL_GOODS`; and, once ADR-015 is accepted, the seller's tax profile is verified and permits the listing (ADR-015 §1–2).
+@@ -132,7 +144,7 @@ Shipping has two distinct layers that must not be conflated:
+ 
+ ## Alternatives considered
+ 
+-- **Default-channel checkout by overriding native payment/shipping resolution:** rejected — seller PaymentMethods are not visible in the Default Channel and cannot be removed from it. ADR-013 keeps native resolution instead: a marketplace `PaymentMethod` in the Default Channel, and per-seller ShippingMethods assigned to both the Default Channel and the seller Channel.
++- **Default-channel checkout by overriding native payment/shipping resolution:** rejected — seller PaymentMethods are assigned only to the seller Channel, so a Default Channel checkout cannot resolve them, while seller ShippingMethods are always visible to Default Channel requests (items cannot be removed from the Default Channel). ADR-013 keeps native resolution instead: a marketplace `PaymentMethod` in the Default Channel, and per-seller ShippingMethods assigned to both the Default Channel and the seller Channel.
+ - **Adopt Vendure's multi-vendor order splitting (`OrderSellerStrategy`):** adopted via ADR-013. `setOrderLineSellerChannel` / `splitOrder` are used; the earlier "deferred" position is superseded.
+ - **Register `MixedFulfillmentPlugin` now:** rejected, then the plugin was deleted (DEC-064) — duplicates classification, unverified auto-fulfillment trigger.
+ - **Platform-operated shipping:** rejected — conflicts with zero-commission, seller-merchant model.
+@@ -171,7 +183,8 @@ Shipping has two distinct layers that must not be conflated:
+ | E-commerce consumer rules: return policy display, grievance contact, seller details | Legal |
+ | Courier integration, weight/dimension rating, pincode serviceability (carrier fulfillment layer deferred from 1.x) | Product/Engineering |
+ | Returns/refund SLA and dispute handling | Product/Support |
+-| Whether `fulfillmentType` is retired | Architecture |
+ | Secure digital delivery (signed URLs, per-customer download limits) and evaluation of the Vendure digital-products example plugin (reference code in `dev-server/example-plugins/digital-products`, not an installable package; no community plugin by that name) | Engineering |
+ | Physical goods review: whether seller/admin `manual-fulfillment` `Delivered` is sufficient, or carrier-confirmed / buyer-confirmed delivery is required | Product |
+ | Partial-shipment review UX (communicate per-line eligibility to buyer) | Product/Engineering |
++| Partial fulfilment: is a partly delivered line reviewable for the delivered portion (§8) or only after the full quantity is delivered (§7)? | Product |
++| Return workflow for shipped orders (proposed in §8) | Product/Support/Finance |
+diff --git a/docs/adr/ADR-017-automated-fulfilment-integration.md b/docs/adr/ADR-017-automated-fulfilment-integration.md
+index bb6fb1e..d5ce59b 100644
+--- a/docs/adr/ADR-017-automated-fulfilment-integration.md
++++ b/docs/adr/ADR-017-automated-fulfilment-integration.md
+@@ -174,7 +174,7 @@ The principle: **the code is known only to the buyer and the verifier, never to
+ 1. **Generation.** Saa9vi generates a 6-digit code with a cryptographically secure generator (`crypto.randomInt(100000, 1000000)`; the upper bound is exclusive) when the Fulfillment becomes `Shipped` (pickup confirmed), not earlier. The driver service today uses `Math.random`, which is not suitable.
+ 2. **Buyer delivery.** Shown on the buyer's Order page and sent by **email**, which avoids an SMS sender registration for the pilot. A buyer-initiated resend is rate-limited. Operations staff cannot read the code.
+ 3. **At rest.** In a plugin-owned `DeliveryHandoverCode` record, encrypted with an application key, with expiry, attempt count and status. It is **not** a Fulfillment custom field, so it cannot leak through an API that exposes custom fields.
+-4. **To the verifier.** Saa9vi sends the driver service an **HMAC-SHA256** of the code with a per-delivery salt and a server-side secret, never the code. bcrypt adds nothing here: a 6-digit space is exhausted whatever the hash cost. The driver service verifies what the rider enters and **never returns the hash or the code to the rider's app**. Protection comes from the rider's app never holding it, plus the limits below.
++4. **To the verifier.** Saa9vi sends the driver service an **HMAC-SHA256** of the code with a per-delivery salt and a server-side secret, never the code. bcrypt adds nothing here: a 6-digit space is exhausted whatever the hash cost. The driver service verifies what the rider enters and **never returns the hash or the code to the rider's app**. Protection comes from the rider's app never holding it, plus the limits below. **Key custody is not settled:** recomputing the HMAC when the rider enters the code means both sides hold the secret (Option A) unless the check is made remotely by Saa9vi (Option B). Both options, the byte layout proposal and the questions for Security are in the [Security review note](../implementation/DISPATCH-SECURITY-REVIEW-NOTE.md) section 2. Until Security chooses, this item states the intent, not a frozen design.
+ 5. **Limits.** Single use, expiry, maximum **5** wrong attempts, then a 15-minute lock; lock events are visible to operations.
+ 6. **Result.** A correct entry produces `VERIFIED_HANDOVER` evidence with the code check as the proof and the proximity result (item 6 of the table) as a supplementary signal.
+ 7. **Guest buyers** get the code by email only.
+@@ -194,11 +194,11 @@ Two points for Legal, not decided here: (a) the Digital Personal Data Protection
+ 
+ Saa9vi cannot make these changes. They are the checklist the pilot depends on, kept deliberately small:
+ 
+-1. **Service-to-service dispatch API (owner direction approved, Option C, 25 Dec 2026).** Provide a dedicated route for dispatch creation and cancellation, authenticated with scoped service credentials and signed requests with timestamps. It must not require a human JWT and must never give the driver service Vendure credentials. Require `dispatchRequestId` as the idempotency key and return a durable dispatch reference. The route must call the same internal delivery-creation service as other entry points; it must not duplicate dispatch logic. Final request/response schema, credential rotation/revocation and signature replay policy remain engineering contract work. Extend `CreateDeliveryDto` (today: seller order id, channel id, pickup and drop latitude and longitude, seller name and address, expected times) with `dispatchRequestId` (the idempotency key, equal to `fulfillmentId:attempt`), contact name and phone for both ends, address lines, landmark, city, pincode, `coordSource` and `coordAccuracyM`. Coordinates stay **required** in v1 (resolved by section 8.4 or by geocoding): riders navigate by them and the proximity check needs them; if neither exists the dispatch fails in Saa9vi before any call.
++1. **Service-to-service dispatch API (owner direction approved, Option C, 25 Dec 2026).** Provide a dedicated route for dispatch creation and cancellation, authenticated with scoped service credentials and signed requests with timestamps. It must not require a human JWT and must never give the driver service Vendure credentials. Require `dispatchRequestId` as the idempotency key and return a durable dispatch reference. The route must call the same internal delivery-creation service as other entry points; it must not duplicate dispatch logic. Final request/response schema, credential rotation/revocation and signature replay policy remain engineering contract work. The request body is the strict v1 candidate in [the alignment page](../implementation/DISPATCH-DRIVER-CONTRACT-ALIGNMENT.md) and `CONTRACT-v1-CANDIDATE.md` section 3 of the Driver Platform *(candidate, not frozen; this paragraph replaces the earlier field list, which is retired)*: unknown fields are rejected (`.strict()`, including inside `pickup`, `drop` and `location`); `schemaVersion: 1`; `dispatchRequestId` (the idempotency key: an opaque `dr_<uuid>` generated by Saa9vi and stored, not `fulfillmentId:attempt`); prefixed opaque `saa9viFulfillmentRef` (`ful_<id>`) and `channelId` (`ch_<token>`); `saa9viZoneId` (the Saa9vi zone code, equal to the Driver Platform zone's `saa9viDispatchZoneRef`); `pincode`, `distanceKm`; for `pickup` and `drop`: `label`, E.164 `phone` (DEC-114 conversion on the Saa9vi side), a single flat `addressLine` of at most 240 characters (Saa9vi joins the address lines with `", "` and refuses a longer result with `PAYLOAD_INVALID`, never truncating), `pincode`, `location` as `{lat, lng, accuracyM?}` or `null`, and `coordSource` (`BUYER_PIN`, `GEOCODED` or `MISSING`); optional `maxDeliveryAttempts` (1 to 5; effective limit is the lower of the request and the zone), `acceptanceWindowMinutes`, `constraintsNote`, `correlationId`; and a reserved `quoteRef` (null in v1, DEC-108). **Not sent:** `orderId`, `itemCount`, `requestedAt`, `providerLane` (DEC-107). Landmark and city travel inside `addressLine`; a separate `coordAccuracyM` is not in v1 (the optional `accuracyM` inside `location` stays empty until the coordinate source is approved under the Legal gate). Coordinates stay **required** in v1 (resolved by section 8.4 or by geocoding): riders navigate by them and the proximity check needs them; if neither exists the dispatch fails in Saa9vi before any call.
+ 2. **Trigger.** The driver service does not itself listen for `PaymentSettled`; that dispatch comes from a Vendure-side webhook mapping described in its ADR-008. Saa9vi does **not** wire that mapping. Dispatch happens only when Saa9vi creates the delivery at Fulfillment creation.
+ 3. **Handover code.** Accept the HMAC from Saa9vi and stop generating or storing a plaintext code for Saa9vi-created deliveries; raise the attempt limit to 5; use a secure generator for any code it still creates itself; never return code or hash to the rider app.
+ 4. **Proximity.** Apply the rule in item 6 of the table using `coordSource` and `coordAccuracyM`. Remove the `BYPASS_GEO` path rather than gating it on `NODE_ENV`, because an environment check can be mis-set.
+-5. **Outbound webhooks.** Use one canonical, versioned event contract across driver code, driver ADR-009 and Saa9vi. Sign each event with HMAC-SHA256 over `timestamp + "." + raw body` (headers `X-Signature` and `X-Timestamp`), include a unique `externalEventId`, and require signatures/timestamps with no environment opt-out. The service never logs a submitted secret. Canonical names and the complete envelope remain an open contract gate; the proposed names and mappings are in [the amendment draft](../implementation/DRIVER-SERVICE-CONTRACT-AMENDMENT.md#34-event-contract).
++5. **Outbound webhooks.** Use one canonical, versioned event contract across driver code, driver ADR-009 and Saa9vi. Sign each event with HMAC-SHA256 (headers `X-Key-Id`, `X-Timestamp`, `X-Signature`). The earlier signing string `timestamp + "." + raw body` is **superseded by the five-segment candidate** `<keyId>.<timestamp>.<method>.<path-with-canonical-query>.<sha256-hex-of-exact-raw-body>` in the Driver Platform's `CONTRACT-v1-CANDIDATE.md` section 4, **pending Security sign-off** ([Security review note](../implementation/DISPATCH-SECURITY-REVIEW-NOTE.md)); until that sign-off neither string is frozen. Include a unique `externalEventId`, and require signatures/timestamps with no environment opt-out. The service never logs a submitted secret. Canonical names and the complete envelope remain an open contract gate; the proposed names and mappings are in [the amendment draft](../implementation/DRIVER-SERVICE-CONTRACT-AMENDMENT.md#34-event-contract).
+ 6. **Facts only.** The driver service never accesses Vendure credentials, APIs or Fulfillment state. It reports signed delivery facts; Saa9vi verifies those facts and owns all Fulfillment transitions. This profile applies only to Saa9vi-created deliveries and requires formal acceptance as an amendment to the driver repository's ADR-012.
+ 7. **Retention.** The 30-day purge and the 15-minute rider-app masking from section 8.2.
+ 
+@@ -267,7 +267,7 @@ Closed by section 8 and the owner direction recorded 25 Dec 2026: handover-code
+ 
+ | Gate | Owner | Blocks |
+ |---|---|---|
+-| **Driver Platform acceptance of ADR-001 and the cross-repository integration contract** in `ashishkpaul/saa9vi-driver-platform`. This supersedes the earlier ADR-012 amendment gate: `driver-micro-services` was used as read-only reference and as the target of a proposed ADR-012 profile (driver PR #1, open, never accepted); the active driver-platform repository is `saa9vi-driver-platform`. Saa9vi owner direction (Option A, 25 Dec 2026) stands: the driver platform reports facts only and never touches Vendure, and ADR-001 decision item 3 states the same boundary. The Saa9vi owner must separately confirm whether ADR-001 acceptance closes the Option A direction. This Saa9vi documentation decision does not alter the external repository. Draft: [DRIVER-SERVICE-CONTRACT-AMENDMENT](../implementation/DRIVER-SERVICE-CONTRACT-AMENDMENT.md) | Driver-repository owner / Architecture | Any code that consumes delivery events; local-hub lane |
++| **Driver Platform acceptance of *its own* ADR-001 (`saa9vi-driver-platform/docs/adr/ADR-001-boundary.md`, the facts-only boundary; not this repository's ADR-001, which is seller and Channel tenancy) and the cross-repository integration contract** in `ashishkpaul/saa9vi-driver-platform`. This supersedes the earlier ADR-012 amendment gate: `driver-micro-services` was used as read-only reference and as the target of a proposed ADR-012 profile (driver PR #1, open, never accepted); the active driver-platform repository is `saa9vi-driver-platform`. Saa9vi owner direction (Option A, 25 Dec 2026) stands: the driver platform reports facts only and never touches Vendure, and the Driver Platform's ADR-001 decision item 3 states the same boundary. The Saa9vi owner must separately confirm whether the Driver Platform's ADR-001 acceptance closes the Option A direction. This Saa9vi documentation decision does not alter the external repository. Draft: [DRIVER-SERVICE-CONTRACT-AMENDMENT](../implementation/DRIVER-SERVICE-CONTRACT-AMENDMENT.md) | Driver-repository owner / Architecture | Any code that consumes delivery events; local-hub lane |
+ | Finalize and implement the dedicated service-to-service dispatch API contract: scoped credentials, signed timestamped requests, create/cancel scopes, `dispatchRequestId` idempotency and durable dispatch reference | Engineering | Dispatch job |
+ | Agree and publish one canonical, versioned event envelope and event-name mapping across driver code, its ADR-009 and Saa9vi | Driver / Saa9vi Engineering | Inbox mapping |
+ | ~~Veto spike on a scratch server with the installed Vendure~~ **Done 26 Dec 2026**: the rules under section 4 item 4 held on 3.9.0, including that `Created → Pending` is allowed and both `Cancelled` moves are refused for people (results: amendment draft §4) | Engineering | Closed |
+diff --git a/docs/governance/DECISION-REGISTER.md b/docs/governance/DECISION-REGISTER.md
+index 44af2fb..6339642 100644
+--- a/docs/governance/DECISION-REGISTER.md
++++ b/docs/governance/DECISION-REGISTER.md
+@@ -251,6 +251,7 @@
+ | 2026-12-30 | Meaning of `dispatchStatus = ACCEPTED` clarified (provider durably accepted the request; rider acceptance is separate evidence); PR C coordinates fail closed, instant-delivery direction parked, env var names confirmed. Documentation only; no code authorised | DEC-106 |
+ | 2026-12-31 | Lane versus partner (Saa9vi picks the lane, the Driver Platform picks partner and driver; Saa9vi-owned drivers are a Saa9vi-owned fleet partner), live checkout quote out of v1 with `quoteRef` reserved, and wire naming direction recorded; contract-alignment document added. Documentation only; no code authorised | DEC-107, DEC-108, DEC-109 |
+ | 2026-12-31 | Contract limits and formats, strictness and create/cancel semantics, and the two-allowlist rule recorded; alignment page updated. Documentation only; no code authorised | DEC-110, DEC-111, DEC-112 |
++| 2027-01-02 | Post-merge documentation alignment (docs only, no code): Security note numbering and signing/verifier proposals; ADR-017 §8.3 payload and signing wording aligned to the driver contract candidate; edu-commerce ADR-001 scope note; ADR-011 corrections plus a clearly marked proposed return-workflow rule (not accepted); roadmap status refreshed. Proposals need owner sign-off | — |
+ | 2027-01-02 | Operator and seller dispatch zone and enrolment API implemented (draft PR) under the approved plan; production behaviour unchanged until a zone is enabled and a seller approved | DEC-115 |
+ | 2027-01-01 | Delivery workflows (direct local, two-leg hub, courier) and the automated-dispatch milestone proposed in ADR-024 sections 3.4 to 3.6. Documentation only; no code authorised | DEC-113 (accepted by merge of #125) |
+ | 2027-01-01 | Domestic phone rule recorded and the direct-delivery direction note and C2b builder notes added to the alignment page. Documentation only; no code authorised | DEC-114 |
+diff --git a/docs/implementation/DISPATCH-SECURITY-REVIEW-NOTE.md b/docs/implementation/DISPATCH-SECURITY-REVIEW-NOTE.md
+index 33f3194..874d0ac 100644
+--- a/docs/implementation/DISPATCH-SECURITY-REVIEW-NOTE.md
++++ b/docs/implementation/DISPATCH-SECURITY-REVIEW-NOTE.md
+@@ -20,25 +20,26 @@ The Driver Platform's string is stronger: it binds the method, path and query, s
+ 
+ ### 1.2 Proposal for Security to confirm
+ 
+-1. HMAC-SHA256 over the Driver Platform's five-segment string `<keyId>.<timestamp>.<method>.<path-with-canonical-query>.<sha256 hex of the exact raw body>` (the path and canonical query are ONE segment, joined with `?` when a query exists; see the two byte-layout questions in section 1.4), compared in constant time. Saa9vi changes its signer, verifier and the fake driver to this string in the C2b preparation (one place, `signing/`, with its own tests).
+-2. Exact rules to pin down: method upper-case; path exactly as sent, no normalisation; the query string is sorted by key then value, percent-encoded uppercase, and empty when absent; the body digest is over the bytes on the wire, never a re-serialised object; timestamps are ten-digit Unix seconds; signature encoding is lowercase hex with a fixed `v1=` prefix so a future scheme can coexist (Security to choose prefix or none, then both sides copy it).
++1. HMAC-SHA256 over the Driver Platform's five-segment string `<keyId>.<timestamp>.<method>.<path-with-canonical-query>.<sha256 hex of the exact raw body>` (the path and canonical query are ONE segment, joined with `?` when a query exists; see the two byte-layout questions in section 1.3), compared in constant time. Saa9vi changes its signer, verifier and the fake driver to this string in the C2b preparation (one place, `signing/`, with its own tests).
++2. Exact rules to pin down: method upper-case; path exactly as sent, no normalisation; the canonical query is built from the decoded pairs, sorted by key and then by value (so duplicate keys, for example `a=2&a=1`, become `a=1&a=2`), percent-encoded with uppercase hex, and empty when absent; the body digest is over the bytes on the wire, never a re-serialised object; timestamps are ten-digit Unix seconds; signature encoding is lowercase hex with a fixed `v1=` prefix so a future scheme can coexist (Security to choose prefix or none, then both sides copy it).
+ 3. Two independent key pairs: Saa9vi to Driver Platform commands, and Driver Platform to Saa9vi events. One secret is never used in both directions. Secrets are at least 32 random bytes, generated by a secret manager, never in the database, never in logs.
+ 4. Rotation with `current` and `previous` accepted for a bounded overlap. Key ids in the header select the key; an unknown key id is refused without revealing which keys exist.
+ 5. Replay: a timestamp outside 300 seconds is refused; within the window, an event id (inbound) or `Idempotency-Key` plus payload hash (outbound) is stored and a repeat is answered from the store, not reprocessed.
+ 6. Credential scopes: the outbound key may call only the four integration endpoints; it cannot read partner dashboards. The inbound key can only post events to one Saa9vi endpoint. A revocation target time (for example "within one hour") should be named.
+ 7. Secrets are read only from configuration (`DISPATCH_LOCAL_HUB_SIGNING_SECRET` and `..._PREVIOUS` are the names already on record, nothing implemented), validated at startup, never defaulted.
++   **Proposal, not decided:** because item 3 requires separate keys per direction, once Security approves that, the single `DISPATCH_LOCAL_HUB_SIGNING_SECRET` and `..._PREVIOUS` names on record would be split into outbound and inbound names (for example `DISPATCH_LOCAL_HUB_OUTBOUND_SIGNING_SECRET[_PREVIOUS]` and `DISPATCH_LOCAL_HUB_INBOUND_SIGNING_SECRET[_PREVIOUS]`, with matching key ids). Env names need the owner's approval, as DEC-105 did for the current ones; nothing is implemented.
+ 
+-### 1.4 Two byte-layout questions both repositories must answer identically
++### 1.3 Two byte-layout questions both repositories must answer identically
+ 
+ Both repositories must copy the answers verbatim, because a one-character difference makes every signature fail. Security (or the owner, if Security delegates) should answer each in one line:
+ 
+-- **(a) Segment count.** The Driver Platform draft has **five** dot-separated segments, with `<path-with-canonical-query>` as a single segment. An earlier reading of it, and an earlier version of this note, treated the path and the canonical query as two separate segments, which makes **six**. Proposed answer: five segments, the path and canonical query together as one segment formed as `<path>?<canonical query>` when a query exists and `<path>` alone when it does not (no trailing `?`). The question is one of fact: which string do the two sides sign? Because `?` cannot occur inside a path that was sent unencoded, five segments stay unambiguous.
++- **(a) Segment count.** The Driver Platform draft has **five** dot-separated segments, with `<path-with-canonical-query>` as a single segment. An earlier reading of it, and an earlier version of this note, treated the path and the canonical query as two separate segments, which makes **six**. Proposed answer: five segments, the path and canonical query together as one segment formed as `<path>?<canonical query>` when a query exists and `<path>` alone when it does not (no trailing `?`). The question is one of fact: which string do the two sides sign? A literal, unencoded `?` is **forbidden inside `<path>`** (a `?` in a path must be sent as `%3F`); the first `?` therefore always starts the query, and five segments stay unambiguous. A request whose raw path contains `?` beyond the query separator is refused before signing is checked.
+ - **(b) Signature encoding.** Saa9vi's provisional signer sends `x-signature: v1=<64 lowercase hex>`. The Driver Platform draft says lowercase hex with no prefix. Options: plain lowercase hex (simplest, matches the draft) or a fixed `v1=` prefix (lets a future scheme coexist). Proposed answer: keep a single fixed `v1=` prefix on both sides only if Security wants future algorithm agility; otherwise plain lowercase hex. Either way one side changes, and the fixtures on both sides must show the same header bytes.
+ 
+ Also pin down in the same answer: header name case (HTTP headers are case-insensitive; the fixtures use `X-Key-Id`, `X-Timestamp`, `X-Signature`), and whether `Idempotency-Key` is signed (it is not part of the string today; it is protected because the body carries `dispatchRequestId`).
+ 
+-### 1.3 Questions for Security
+-- Confirm the string, the query canonicalisation and the encoding, or state the changes, and answer the two byte-layout questions in section 1.4 (segment count, signature prefix).
++### 1.4 Questions for Security
++- Confirm the string, the query canonicalisation and the encoding, or state the changes, and answer the two byte-layout questions in section 1.3 (segment count, signature prefix).
+ - Does Security want a sha256 body digest (proposed) or the raw body in the signed string?
+ - Required revocation time and rotation interval?
+ - Is a replay store in PostgreSQL acceptable, or does Security want Redis with expiry?
+@@ -65,7 +66,7 @@ Recommendation (for Security to accept or overturn): **A**, with a dedicated pep
+ ### 2.3 Questions for Security
+ 1. A or B? If A, who generates the pepper and how is it handed to the other side?
+ 2. Rotation interval and the emergency-rotation procedure; how many `algorithmLabel` versions may be live at once.
+-3. The exact byte layout: the concatenation and encoding of `salt` and `code` (proposal: `salt` is 16 random bytes sent as base64url; the message is the ASCII six digits; the output is the full 32-byte digest, hex).
++3. The exact byte layout. **Proposal, for Security to confirm or replace:** bind the verifier to the delivery and the generation so a hash cannot be replayed for another delivery or an older code: `verifier = HMAC-SHA256(pepper, "saa9vi-handover-v1" 0x1F deliveryId 0x1F verifierGeneration 0x1F saltHex 0x1F code)`, where `0x1F` is the ASCII unit separator, `deliveryId` is the Driver Platform's delivery reference exactly as sent, `verifierGeneration` is the decimal integer without padding, `saltHex` is 16 random bytes as 32 lowercase hex characters, the same encoding as the Driver Platform candidate's `saltHex` field (its schema accepts 16 to 128 hex characters; Security should pin the exact length), and `code` is the six ASCII digits. Each component is validated not to contain `0x1F`. The output is the full 32-byte digest as lowercase hex. The fixed first string is the domain-separation label and is also the `algorithmLabel` carried in the request, so a later scheme uses a new label.
+ 4. Lock and attempt limits: confirm 5 wrong entries then 15 minutes, counted per delivery and not reset on resend.
+ 5. Whether operations staff may ever view a code (ADR-017 says no).
+ 6. Retention of verifier rows after a terminal status.
+diff --git a/docs/implementation/FULFILMENT-DISPATCH-ROADMAP.md b/docs/implementation/FULFILMENT-DISPATCH-ROADMAP.md
+index a528235..445aaeb 100644
+--- a/docs/implementation/FULFILMENT-DISPATCH-ROADMAP.md
++++ b/docs/implementation/FULFILMENT-DISPATCH-ROADMAP.md
+@@ -1,6 +1,6 @@
+ # Fulfilment dispatch: delivery roadmap (PR A to PR D, driver repository, pilot gates)
+ 
+-**Status:** Roadmap of 29 Dec 2026, status column refreshed 1 Jan 2027 (PR A, B, C1 and C2a are merged). **Documentation only.** This roadmap **authorises no code**. Each step below needs its own plan and the owner's explicit approval before coding starts. It does not authorise payment implementation, Finance or Legal approvals, or any production release.
++**Status:** Roadmap of 29 Dec 2026, status column refreshed 2 Jan 2027 (PR A, B, C1, C2a and the zone and enrolment API are merged; #128 and #129 also merged). **Documentation only.** This roadmap **authorises no code**. Each step below needs its own plan and the owner's explicit approval before coding starts. It does not authorise payment implementation, Finance or Legal approvals, or any production release.
+ 
+ **Purpose:** one page that shows the order of work, what each step proves, and what stays gated, so reviews of individual PRs can be judged against the same finish line. It sits on top of [ADR-017](../adr/ADR-017-automated-fulfilment-integration.md), [ADR-020](../adr/ADR-020-fulfilment-dispatch-plugin.md), [DEC-101](../governance/DECISION-REGISTER.md) (with Amendment 1), the [foundation plan](FULFILMENT-DISPATCH-FOUNDATION-PLAN.md) and the [driver-service contract amendment](DRIVER-SERVICE-CONTRACT-AMENDMENT.md). If this page disagrees with one of them, the ADR or decision register wins and this page is corrected.
+ 
+@@ -28,10 +28,12 @@ The dispatch work on the Saa9vi side is "done" for engineering purposes when all
+ | **PR C1** | Provider contracts, signing, client and the fake driver server | Criterion items 3 and 4 against a fake | **Merged** (#122) |
+ | **PR C2a** | `DispatchRequest`, seller enrolment and audit tables, eligibility service, ShippingMethod mapping guard, create-time dispatch request with no sending | Criterion items 1 and 2 | **Merged** (#123) |
+ | **PR C2b** | Queue, worker, claim, recovery task, provider wiring, env vars (`DISPATCH_ENABLED`, `DISPATCH_LOCAL_HUB_*`), sending to the fake driver, retries, FAILED with an event | Criterion items 3 and 4 end to end | **Not approved, and blocked** until the Stage 0 contract freeze (signing details, handover-verifier derivation, Partner #1 OTP ownership, driver-repository ADR-001 ratification). The builder notes are in [the alignment page](DISPATCH-DRIVER-CONTRACT-ALIGNMENT.md) section 8.3 |
+-| **Operator and seller zone and enrolment API** | GraphQL to enable zones and enrol sellers, with audit; closes the first-write enrolment race | Zones and sellers can be enabled without the database | **Plan approved (DEC-115); implemented in draft PR #130**, awaiting review. See [the plan](DISPATCH-ZONE-ENROLMENT-API-PLAN.md) |
++| **Operator and seller zone and enrolment API** | GraphQL to enable zones and enrol sellers, with audit; closes the first-write enrolment race | Zones and sellers can be enabled without the database | **Merged** (#130, 2 Jan 2027; plan approved as DEC-115). See [the plan](DISPATCH-ZONE-ENROLMENT-API-PLAN.md). Its plan (#129) and the related hygiene changes (#128: OTP concurrency spec on a throwaway database, fresh-database runbook section) are also merged |
+ | **PR D** | Signed inbound events: inbox table, signature and replay checks, event-to-transition mapping, duplicate and out-of-order handling, FAILED and CANCEL_REQUESTED rules | Criterion items 5 to 8 | Needs the event contract from section 4; own plan and approval |
+ | **PR E** (later) | Evidence levels in review eligibility, handover code, operator screens and the audited operator action for FAILED | Operating the pilot | Operations UI deferred to PR E (owner decision 29 Dec 2026); proposed Dashboard scope in section 4.1 |
+ 
++**Reminder for PR C2b and PR D (Vendure `JobQueue`):** job data holds IDs or `ctx.serialize()`. `RequestContext.serialize()` does **not** carry the system-worker marker that the PR B Fulfillment veto recognises. Job code must rebuild the `RequestContext` and then attach the worker marker itself, and must never expect the marker to survive serialisation. Add a test that a rebuilt context without the marker is still vetoed.
++
+ Rules already decided and not reopened here: PR A and PR B are authorised independently; PR A is completed and reviewed before PR B can be authorised; PR C comes later; no global environment variable in PR A or PR B; production behaviour is unchanged until each step is approved.
+ 
+ ## 3. Test shape per step (summary)

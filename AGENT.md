@@ -113,7 +113,7 @@ Statuses below are derived from the repository's current governance and producti
 
 - [ ] **DP-01 — Ratify `saa9vi-driver-platform/ADR-001`.** Obtain repository-owner acceptance of `docs/adr/ADR-001-boundary.md` (distinct from accepted `edu-commerce/ADR-001`); record approving owner, date, accepted commit SHA and superseding ADR/decision references. ADR acceptance alone does not enable live integration.
 - [ ] **DP-02 — Resolve dispatch and cancellation semantics.** Reconcile the event/state mapping with `DEC-106`/`DEC-111` (`DELIVERY_ASSIGNED_V1` evidence-only; `DELIVERY_CANCEL_REFUSED_V1` once per refused cancel) and confirm final alignment with `edu-commerce` `ADR-017 §8 item 8` acknowledgement-first cancellation (also align `ADR-017 §8.3` payload/signing refs).
-- [ ] **DP-03 — Freeze the API contract (`docs/api/CONTRACT-v1.md`).** Promote from `CONTRACT-v1-CANDIDATE.md` only after Partner #1 call, Security sign-off (`DP-04`, PR 3), `DP-01`, and remaining `DEC-114` phone-form decisions close.
+- [ ] **DP-03 — Freeze the API contract (`docs/api/CONTRACT-v1.md`).** Promote from `CONTRACT-v1-CANDIDATE.md` only after Partner #1 call, Security sign-off (`DP-04`, PR 3), and `DP-01` close. (`DEC-114` phone forms are settled for pilot v1: leading-`0` and bare `91`-prefix stay refused.)
 - [ ] **DP-04 — Freeze request-signing and credential security.** Confirm the 5-segment canonical string, `v1=` prefix vs. plain lowercase hex, separate outbound/inbound secret env names and scopes, dual-key rotation/revocation SLA, PostgreSQL replay store, and shared HMAC test vectors.
 - [ ] **DP-05 — Freeze the event contract.** Approve the envelope, JSON Schemas, canonical event catalogue, event-to-Saa9vi mapping, signatures, ordering, delivery guarantees, deduplication and quarantine rules. Ensure consumers never infer commercial transitions merely from event names.
 
@@ -131,7 +131,7 @@ Statuses below are derived from the repository's current governance and producti
 
 ### P2 — Legal and commercial policy gates
 
-- [ ] **DP-09 — Define the return workflow (`ADR-011 §8`).** Specify seller receipt/condition confirmation, explicit restock (avoid blind `Shipped → Cancelled` auto-restock in Vendure), and refund authority. Until then, keep `DELIVERY_RETURNED_V1` evidence-only and prove it cannot cause a Vendure commercial transition.
+- [ ] **DP-09 — Define the return workflow (`ADR-011 §8`).** Direction accepted in `DEC-116` (`edu-commerce` PR `#131`, `2fe2a00`): seller receipt/condition confirmation, explicit restock (avoid blind `Shipped → Cancelled` auto-restock in Vendure), and seller Razorpay refund authority. Nothing is built yet; delivery-fee bearer (`ADR-018`), refund SLA, and disputes remain open. Keep `DELIVERY_RETURNED_V1` evidence-only and prove it cannot cause a Vendure commercial transition.
 - [ ] **DP-10 — Approve privacy and retention.** Obtain Legal approval for location consent/notice, 15-minute masking, proposed 30-day purge, evidence retention, statutory exceptions, deletion verification and PII-minimised logs/events. Add automated tests only against the approved policy.
 
 ### P3 — Controlled pilot
@@ -189,7 +189,7 @@ Never claim a test passed without its actual output. A successful build, CI run,
 As of 1 January 2027 (see `roadmap.md` for full PR tracking):
 
 - **5-PR split:** PR 1 (`4bdaecb`, candidate contract draft), PR 2 (strict schemas, `setHandoverVerifier` replay), PR 4 (`c7be830`, `0002_nullable_provider_lane.sql` + partner-required eligibility), and PR 5 (`autoDispatch` policy + `PresenceStore` interface, defaulting `false`) are complete locally/on `main`. **PR 3** remains blocked on Security (`DP-04`/KDF/secret custody) and Partner #1 OTP ownership.
-- **Cross-repo decisions (`edu-commerce`):** `DEC-107`–`DEC-114` merged (PR #124, #125, #126); `#128` (hygiene) and `#129` (operator API plan + Security review note) are drafted. `C2b` and `PR D` remain blocked until Stage 0 freeze.
+- **Cross-repo decisions (`edu-commerce`):** `DEC-107`–`DEC-116` merged (PR #124, #125, #126, #128 hygiene, #129 plan + Security note, #130 operator/seller zone & enrolment API, and #131 at `2fe2a00` aligning `ADR-001`, `ADR-011`, `ADR-017`, Security note, and recording `DEC-116`: `ADR-011 §8` return workflow accepted as written, full-quantity v1 review rule, `ManageSellerDispatch` off base role until pilot, `dispatchRequestId` = `dr_<uuid>`). Basic CI (PR #132, `.github/workflows/ci.yml` + `.nvmrc` `22`: typecheck, default tests, `build:server`; PostgreSQL/e2e skip) is merged and required by branch protection on `edu-commerce` `main`. `C2b` and `PR D` remain blocked until Stage 0 freeze.
 - `saa9vi-driver-platform/ADR-001` is still **Proposed** (distinct from accepted `edu-commerce/ADR-001`).
 - `CONTRACT-PENDING.md` and `CONTRACT-v1-CANDIDATE.md` remain active/draft; live integration is **disabled** (`503 LIVE_INTEGRATION_DISABLED`).
 - `docs/production-readiness-gates.md` says production cutover is **NOT APPROVED**.
@@ -197,7 +197,7 @@ As of 1 January 2027 (see `roadmap.md` for full PR tracking):
 - Cloud SQL development schema parity has been verified, but baseline (`0000`+`0001`) and `0002_nullable_provider_lane.sql` apply remain pending under `DP-11a`.
 - Firebase structural checks exist; owner confirmation, browser sign-in and IAM checks remain pending (`DP-11b`).
 - Existing 100-row cross-region performance measurements are explicitly not production acceptance; the 10,000+ staging benchmark remains open (`DP-11c`).
-- Managed Redis (`DP-11d`), production evidence object storage, Legal policy approval (`DP-10`), `ADR-011 §8` returns (`DP-09`), and application DR testing (`DP-11e`) remain open.
+- Managed Redis (`DP-11d`), production evidence object storage, Legal policy approval (`DP-10`), `ADR-011 §8` return implementation/fee bearer/refund SLA/disputes (`DP-09`, direction accepted in `DEC-116`), and application DR testing (`DP-11e`) remain open.
 
 These are dated status observations, not permanent facts. Re-read the repository before acting and update this section only when new evidence is committed or formally approved.
 
